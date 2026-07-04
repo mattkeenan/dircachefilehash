@@ -81,7 +81,7 @@ func FormatHumanSize(bytes int64) string {
 	// So we divide by 10 to get the unit index
 	unitIndex := (bitLen - 1) / 10
 
-	units := []string{"B", "KB", "MB", "GB", "TB", "PB", "EB"}
+	units := []string{"B", "kB", "MB", "GB", "TB", "PB", "EB"}
 	if unitIndex >= len(units) {
 		unitIndex = len(units) - 1
 	}

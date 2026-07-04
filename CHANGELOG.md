@@ -4,6 +4,21 @@ Per-task record of changes to dircachefilehash, maintained through the CWF workf
 
 Pre-CWF history — organised by release version under Keep a Changelog / Semantic Versioning, plus the earlier rejected-design log — is preserved in [`docs/changelog-old.md`](docs/changelog-old.md).
 
+## Task 31: Format sizes with SI-correct kB not KB
+
+### Status: Complete (completed 2026-07-04, ~1 session vs the `<1 hour` / Low estimate — within estimate). Top-level bugfix; 0 decomposition signals. Reported from live `dcfh dupes --fs-dedupe` output printing `9.4 KB`.
+### Impact: Human-readable byte sizes now use the SI-correct lowercase kilo prefix (`kB`) instead of `KB`, across every output path — `dcfh dupes`/fs-dedupe, `status`/`update` summaries and interactive tree, and `snapshot` verbose logging. Larger units (`MB`/`GB`/…) and the `B` base unit are unchanged. Display-only: no on-disk format, config, or flag change, and `ParseHumanSize` is untouched (it upper-cases input, so `kB`/`KB`/`k`/`K` all still parse). 3 one-character production edits + 3 regression tests.
+
+### Changes
+- **Root cause — three duplicate formatters**: the kilobyte label is produced by three byte-identical implementations that had drifted; the bug lived in all three. Fixed each: `FormatHumanSize` units table (`pkg/human_size.go`, `"KB"`→`"kB"`; TUI + hash progress), `formatFileSize` (`cmd/dcfh/common.go`, `"KMGTPE"`→`"kMGTPE"`; the reported fs-dedupe/status path), and `formatSize` (`pkg/snapshot.go`, same; snapshot verbose path).
+- **Plan-review catch**: the manual survey found two formatters; three of the four design/impl plan-review subagents independently surfaced the third (`formatSize`), which would otherwise have been left printing `KB` on the snapshot path and re-reported.
+- **Tests**: new `pkg/human_size_test.go` (`FormatHumanSize` `kB` + boundary; `ParseHumanSize` decoupling pin), new `cmd/dcfh/common_test.go` (`formatFileSize`), extended `pkg/snapshot_test.go` (`formatSize`). Each pins `kB` at 9400 bytes and the k→M boundary (1024→`kB`, 1048576→`MB`), covering both the divide-loop and `bits.Len64` unit algorithms.
+
+### Notable
+- **End-to-end verification**: beyond unit tests, `dcfh snapshot create -vv` on a 60-file repo rendered `Copying main.idx (9.0 kB)` — confirming the fix through the real CLI, not just the formatter functions.
+- **Security**: both exec-phase `cwf-security-reviewer-changeset` runs → **no findings** (display-only literal change; no injection/secret/env/prompt surface).
+- **Follow-up (BACKLOG, Low)**: consolidate the three duplicate formatters into one. Deferred because it is *not* a no-op — the divide-loop and `bits.Len64` implementations must be parity-checked across the 1024-boundary before the duplicates can be deleted.
+
 ## Task 30: Graceful interrupt when storage stalls hash workers
 
 ### Status: Complete (completed 2026-06-21, ~2.75h wall-clock vs the `<1 day` / Low–Medium estimate — within estimate). Top-level bugfix; 1 decomposition signal (independence only — both fixes ship together). Triggered by a live incident: a btrfs volume on a budget SATA SSD stalled mid-`dcfh status`, and ^C could not break the hang.

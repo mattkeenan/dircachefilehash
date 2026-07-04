@@ -601,3 +601,25 @@ func TestSnapshotRepository_RemoveNonexistentSnapshot(t *testing.T) {
 		t.Errorf("RemoveSnapshot should not fail on nonexistent snapshot, got: %v", err)
 	}
 }
+
+// TestFormatSize_UsesLowercaseKilo pins the SI-correct `kB` label for the
+// snapshot formatter and the k->M unit boundary.
+func TestFormatSize_UsesLowercaseKilo(t *testing.T) {
+	cases := []struct {
+		bytes int64
+		want  string
+	}{
+		{9400, "kB"},
+		{1024, "kB"},
+		{1048576, "MB"},
+	}
+	for _, tc := range cases {
+		got := formatSize(tc.bytes)
+		if !strings.Contains(got, tc.want) {
+			t.Errorf("formatSize(%d) = %q, want unit %q", tc.bytes, got, tc.want)
+		}
+		if strings.Contains(got, "KB") {
+			t.Errorf("formatSize(%d) = %q, must not contain uppercase KB", tc.bytes, got)
+		}
+	}
+}

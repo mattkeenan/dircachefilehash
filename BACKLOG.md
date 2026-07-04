@@ -363,3 +363,13 @@ Add a config knob that caps the volume of dirty data written between `fdatasync`
 **Kernel note (verified)**: the durability unit on Linux is the *file* (`fsync`/`fdatasync`); there is no safe per-page durable sync (`sync_file_range` writes no metadata, doesn't flush write caches, documented-dangerous on CoW/btrfs). So intermediate barriers must be real `fdatasync`, and the residual stall is filesystem-transaction-granularity with no userspace I/O-isolation lever on btrfs.
 
 **Priority**: Medium. **Source**: live incident triage 2026-06-21.
+
+## Task: Consolidate three duplicate byte-size formatters into one
+
+### Task-Type: chore
+### Priority: Low
+### Identified in: Task 31 (kB fix)
+
+Three near-identical byte-size formatters exist: FormatHumanSize (pkg/human_size.go, canonical, exported), formatFileSize (cmd/dcfh/common.go), and formatSize (pkg/snapshot.go). formatFileSize and formatSize are byte-identical; both re-implement FormatHumanSize. This duplication let the KB->kB bug (task 31) hide in two copies after the third was noticed. Fold both private copies into FormatHumanSize and repoint their ~11 call sites, deleting the duplicates.
+
+NOT a no-op: the two private copies use a divide-loop while FormatHumanSize uses bits.Len64. Verify output parity across the 1024-boundary (e.g. 1023/1024/1048575/1048576) BEFORE collapsing, since the two algorithms can differ at power-of-1024 edges.
