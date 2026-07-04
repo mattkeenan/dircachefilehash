@@ -57,15 +57,30 @@ func (hp *hashPool) Run(ctx context.Context) error {
 		}()
 	}
 
-	wg.Wait()
-	close(hp.output)
-	close(errCh)
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
 
-	// Return the first error, if any
-	for err := range errCh {
-		return err
+	select {
+	case <-done:
+		close(hp.output)
+		close(errCh)
+		// Return the first error, if any
+		for err := range errCh {
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		// Cancelled: a worker may be parked inside an uninterruptible/slow
+		// read() it cannot break out of (ctx is only checked between reads).
+		// Stop *waiting* on it rather than hang the pipeline. Leave hp.output
+		// OPEN — a late-returning worker still selects on ctx.Done() in its
+		// send (see worker()) and won't send, so closing here would risk
+		// send-on-closed; the only consumer (reorderBuffer) has already
+		// returned on ctx. Safe because dcfh is a one-shot CLI: the abandoned
+		// worker and this done-goroutine die with the process. A long-lived
+		// consumer would leak one set per cancel and must revisit this.
+		return ctx.Err()
 	}
-	return nil
 }
 
 // worker processes entries from the input channel until it is closed or the
@@ -112,8 +127,8 @@ func (hp *hashPool) hashEntry(ctx context.Context, pe *PipelineEntry, buffer []b
 		return fmt.Errorf("failed to get relative path: %w", err)
 	}
 
-	if hashPreReadHook != nil {
-		hashPreReadHook(relPath)
+	if hook := hashPreReadHook.Load(); hook != nil {
+		(*hook)(relPath)
 	}
 
 	// Check for symlink — hash target path, not target contents

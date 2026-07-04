@@ -1,6 +1,9 @@
 package dircachefilehash
 
-import "os"
+import (
+	"os"
+	"sync/atomic"
+)
 
 // Fault-injection seams for failure-path tests. These wrap the os-level
 // primitives on the atomic index-replacement path and a pre-hash hook on the
@@ -13,7 +16,15 @@ var (
 	fsSync     = (*os.File).Sync // method expression: func(*os.File) error
 )
 
-// hashPreReadHook, when non-nil, is invoked by hashEntry just before the file is
-// read, with the entry's relative path. Test-only injection point (nil in
+// hashPreReadHook, when set, is invoked by hashEntry just before the file is
+// read, with the entry's relative path. Test-only injection point (unset in
 // production); used to mutate a file deterministically between scan and hash.
-var hashPreReadHook func(relPath string)
+//
+// Stored atomically (unlike the fs* seams above) because a hash worker may be
+// abandoned on cancel — hashPool.Run stops joining workers once ctx is
+// cancelled, so a late worker can loop back and read this seam concurrently
+// with a test's teardown that restores it. Plain-var access would then be a
+// data race under -race even though production never assigns it. The fs* seams
+// need no such treatment: they sit on the write/rename stage, which is always
+// joined before Run returns.
+var hashPreReadHook atomic.Pointer[func(relPath string)]

@@ -335,3 +335,31 @@ runRecoveryRebuild writes with EditInPlace/Force, so PromoteRepairedIndex prints
 ### Identified in: Task 28 retrospective (j-retrospective.md)
 
 The per-entry interactive fsck mode is deferred by design: RunFix returns the typed ErrManualModeUnimplemented fail-closed (no write) when FixMode==Manual. Implement it as a FixRequest mode if user demand warrants. Auto-fix mode is fully shipped.
+
+## Task: Chunked index writes with fsync barriers
+
+### Task-Type: feature
+### Priority: Medium
+### Identified in: live incident triage 2026-06-21
+
+Add a config knob that caps the volume of dirty data written between `fdatasync` barriers when writing an index file, so a budget/DRAM-less drive is fed metered commits instead of one oversized burst.
+
+**Problem**: `TempIndexWriter` accumulates the whole index (e.g. a ~181 MB `cache.idx` from `dcfh status`) and issues a single `fsSync` at `Close` before the atomic rename (`pkg/temp_index_writer.go:205`). On a DRAM-less SSD that one commit is a thundering herd the controller cannot absorb; on btrfs it lands as one transaction/log commit. Observed 2026-06-21 on an SPCC SATA SSD: `btrfs-transacti` parked in `wbt_wait` (block-layer writeback throttle) under `btrfs_submit_dev_bio`, with the whole box's fsync traffic (sqlite, grafana, thunderbird, plus dcfh) serialised behind it past the 120 s `hung_task` threshold. SMART clean — write-latency, not media failure.
+
+**Knob** (`[performance]` config + flag), approx bytes between fsync barriers:
+- `-1` = current behaviour: no intermediate sync, single `fsSync` at `Close` (default).
+- `X` (> 0) = `fdatasync` the temp fd every ~X bytes during the write. Boundary lands on whole-entry/whole-batch granularity.
+- `0` = sync after each `writev` batch (gentlest).
+
+**Active ingredient is the fsync barrier, not the writev granularity.** Smaller `writev` calls alone change nothing — same dirty pages, same single commit. The barrier is what (a) bounds the peak dirty set so the drive never gets the full burst, (b) bounds the worst-case single-commit duration — the difference between a multi-second D-state and a multi-minute one, which is what trips `hung_task` — and (c) self-paces the whole pipeline: while the writer fsyncs a chunk, the bounded channels stall the hash workers, rate-limiting the operation to what the drive sustains.
+
+**Compatible with the atomic-rename design**: intermediate `fdatasync` hits the *temp* file (not yet live); the final `fsSync` at `Close` still provides whole-file durability before the rename, so crash-safety is unchanged. Implementation: thread a byte counter through `runWriteStage` / `WriteSerialised`, `fdatasync(fd)` when it crosses X.
+
+**Scope — best with the hand we're dealt, not a free lunch**:
+- Does NOT break btrfs's "fsync commits the world" coupling — each barrier is still a transaction commit that can drag in other apps' dirty metadata (trades one big stall for several smaller ones). That coupling is owned by the operator via FS/mount choice (`data=ordered`, btrfs log/commit, `discard=async`).
+- Cannot rescue a genuinely wedged bio — owned by the operator via drive choice. The knob just stops dcfh from being the straw.
+- Trades throughput for burst-politeness; pairs with `ionice -c3 dcfh ...` and the task-30 graceful-interrupt work (shorter D-state windows → ^C lands sooner).
+
+**Kernel note (verified)**: the durability unit on Linux is the *file* (`fsync`/`fdatasync`); there is no safe per-page durable sync (`sync_file_range` writes no metadata, doesn't flush write caches, documented-dangerous on CoW/btrfs). So intermediate barriers must be real `fdatasync`, and the residual stall is filesystem-transaction-granularity with no userspace I/O-isolation lever on btrfs.
+
+**Priority**: Medium. **Source**: live incident triage 2026-06-21.

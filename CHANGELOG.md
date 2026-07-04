@@ -4,6 +4,23 @@ Per-task record of changes to dircachefilehash, maintained through the CWF workf
 
 Pre-CWF history — organised by release version under Keep a Changelog / Semantic Versioning, plus the earlier rejected-design log — is preserved in [`docs/changelog-old.md`](docs/changelog-old.md).
 
+## Task 30: Graceful interrupt when storage stalls hash workers
+
+### Status: Complete (completed 2026-06-21, ~2.75h wall-clock vs the `<1 day` / Low–Medium estimate — within estimate). Top-level bugfix; 1 decomposition signal (independence only — both fixes ship together). Triggered by a live incident: a btrfs volume on a budget SATA SSD stalled mid-`dcfh status`, and ^C could not break the hang.
+### Impact: `dcfh` now exits promptly on Ctrl-C when a hash worker is parked in a slow/erroring `file.Read()`, instead of hanging behind the stalled pipeline. Two independent fixes; 72 insertions / 17 deletions across three production files. No on-disk format change, no config/flag surface, no CLI behaviour change beyond the new prompt-exit path and a second-^C force-quit escape. Honest hard-limit caveat retained: neither fix interrupts a thread genuinely stuck in uninterruptible D-state — they convert "infinite hang" into "exits as soon as the kernel releases the thread".
+
+### Changes
+- **Defect 1 — pipeline join (`pkg/hash_pool.go`)**: `hashPool.Run` now moves `wg.Wait()` into a goroutine closing a `done` channel and `select`s `done` vs `ctx.Done()`. On cancel it returns `ctx.Err()` and leaves `hp.output` **open** — a late-returning worker still selects on `ctx.Done()` in its send, so there is no send-on-closed; the only consumer has already returned on ctx. Safe because dcfh is a one-shot CLI (process exit reaps the abandoned worker); the inline comment carries the long-lived-consumer caveat.
+- **Defect 2 — signal escalation (`cmd/dcfh/root.go`)**: replaced single-shot `signal.NotifyContext` with `context.WithCancel` + `signal.Notify` on a buffered(≥2) channel driving a new pure `handleSignals(sigCh, cancel, notify, exit)`. First signal cancels + prints `interrupting… press Ctrl-C again to force-quit`; second `os.Exit(130)`. `setupSignalContext` keeps its signature, so `dcfh.go` wiring is unchanged.
+- **Test-seam hardening (`pkg/io_seam.go`)**: `hashPreReadHook` moved from a plain `func(string)` var to `atomic.Pointer[func(relPath string)]` — a `-race` correctness fix forced by defect 1 (an abandoned worker can read the seam after `runUpdate` returns, racing test teardown). Production value stays `nil`, never assigned outside `_test.go`; the index-write-override invariant is preserved.
+- **Tests**: new `pkg/hash_pool_cancel_test.go` (TC-1, parks a worker on a non-ctx release channel, cancels, asserts return-not-hang); extended `cmd/dcfh/signal_test.go` (TC-2/TC-3, two-stage `handleSignals` over fake channel + capturing exit); `pkg/fault_inject_test.go` `withHashPreReadHook` rewritten to atomic store/restore.
+
+### Notable
+- **All 5 success criteria met**: SC1 (TC-1 returns, not hangs), SC2 (two-stage signal; `handleSignals` 100% cover), SC3 (TC-4 — `main.idx` intact at 80104 bytes after mid-update interrupt), SC4 (no send-on-closed under `-race`), SC5 (build + plain + race + `golangci-lint` 0 + `govulncheck` 0).
+- **Exec-time `-race` regression (deviation D1)**: defect 1's abandon-on-cancel silently revoked the latent "`runUpdate` returns ⟹ all workers quiesced" invariant that `TestScanEdge_MidScanCancel` leaned on, surfacing a hard `-race` failure (pre-change passes 3/3, post-change fails ~2/3). Diagnosed and fixed within the phase via the atomic seam; a `ctx` pre-check was considered and rejected (narrows but cannot eliminate the race — no happens-before). Lesson: an abandon-on-cancel design revokes the join⟹quiesced guarantee test harnesses rely on; any test-controlled global a leaked worker can still touch must be synchronised even when the production value is inert.
+- **Security**: both exec-phase `cwf-security-reviewer-changeset` runs → **no findings**. Two category-(e) pattern-risks (abandon-worker goroutine leak; force-exit-on-2nd-signal bypassing deferred cleanup) are safe under the one-shot-CLI + atomic-rename invariants and documented inline.
+- **Out of scope**: write-path/`fsync` D-state stalls (the same FS stall can park the write stage) — operator-owned, partially addressed by the separate "Chunked index writes (cap bytes-per-writev)" BACKLOG item (Medium, from the same incident triage).
+
 ## Task 29: Upgrade CwF from v1.1.189 to v1.1.201
 
 ### Status: Complete (completed 2026-06-14, ~1.25h wall-clock vs the `<1 day` / Low estimate — within estimate). Top-level chore; 0 decomposition signals.

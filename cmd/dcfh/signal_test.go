@@ -462,6 +462,90 @@ func TestSignalHandlingTiming(t *testing.T) {
 	}
 }
 
+// TestHandleSignals_TwoStage is the defect-2 unit (SC2): the first signal
+// cancels (graceful) and the second force-exits with status 130. It drives the
+// pure handleSignals over fake seams — a buffered signal channel, a capturing
+// cancel, and a capturing exit — so no real signal or os.Exit is involved.
+//
+// The real os.Exit never returns; here the injected exit records the code and
+// closes a channel so the test can synchronise on the force-exit without
+// terminating the test binary.
+func TestHandleSignals_TwoStage(t *testing.T) {
+	sigCh := make(chan os.Signal, 2)
+
+	var mu sync.Mutex
+	var notifyCalled, cancelCalled bool
+	notify := func() { mu.Lock(); notifyCalled = true; mu.Unlock() }
+	cancel := func() { mu.Lock(); cancelCalled = true; mu.Unlock() }
+
+	exited := make(chan int, 1)
+	exit := func(code int) { exited <- code }
+
+	go handleSignals(sigCh, cancel, notify, exit)
+
+	// First signal → graceful: notify + cancel, no exit.
+	sigCh <- syscall.SIGINT
+	deadline := time.After(2 * time.Second)
+	for {
+		mu.Lock()
+		got := notifyCalled && cancelCalled
+		mu.Unlock()
+		if got {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("first signal did not trigger notify+cancel")
+		case code := <-exited:
+			t.Fatalf("first signal force-exited (code %d); expected graceful only", code)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+
+	// Second signal → force-exit 130.
+	sigCh <- syscall.SIGINT
+	select {
+	case code := <-exited:
+		if code != 130 {
+			t.Errorf("force-exit code = %d, want 130", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("second signal did not force-exit")
+	}
+}
+
+// TestHandleSignals_FirstSignalGracefulOnly (SC2) guards against an accidental
+// single-stage force-exit: one signal must cancel but never exit.
+func TestHandleSignals_FirstSignalGracefulOnly(t *testing.T) {
+	sigCh := make(chan os.Signal, 2)
+
+	var mu sync.Mutex
+	var cancelCalled bool
+	cancel := func() { mu.Lock(); cancelCalled = true; mu.Unlock() }
+	notify := func() {}
+
+	exited := make(chan int, 1)
+	exit := func(code int) { exited <- code }
+
+	go handleSignals(sigCh, cancel, notify, exit)
+
+	sigCh <- syscall.SIGINT
+
+	// Allow the handler to process the first signal, then assert cancel fired
+	// and exit did not.
+	select {
+	case code := <-exited:
+		t.Fatalf("single signal force-exited (code %d); expected graceful only", code)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !cancelCalled {
+		t.Error("single signal did not cancel the context")
+	}
+}
+
 // TestSignalHandlingRaceCondition specifically tests for the hash job submission race
 func TestSignalHandlingRaceCondition(t *testing.T) {
 	if testing.Short() {

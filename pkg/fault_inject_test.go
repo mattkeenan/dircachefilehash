@@ -41,8 +41,13 @@ func withSyncFault(t *testing.T, err error) {
 }
 
 // withHashPreReadHook installs a pre-hash hook invoked by hashEntry with each
-// entry's relative path, just before the file is read.
+// entry's relative path, just before the file is read. The seam is an
+// atomic.Pointer (see io_seam.go) — an abandoned hash worker may read it after
+// a cancelled scan, concurrently with this restore — so it is stored/restored
+// atomically rather than through the plain-assignment swapFn used for fs* seams.
 func withHashPreReadHook(t *testing.T, hook func(relPath string)) {
 	t.Helper()
-	swapFn(t, &hashPreReadHook, hook)
+	prev := hashPreReadHook.Load()
+	hashPreReadHook.Store(&hook)
+	t.Cleanup(func() { hashPreReadHook.Store(prev) })
 }

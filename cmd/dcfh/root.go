@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/signal"
 	"path/filepath"
 	"syscall"
@@ -218,8 +219,36 @@ func applyViperDefaults(cmd *cobra.Command) {
 	}
 }
 
-// setupSignalContext creates a context that is cancelled on SIGINT, SIGTERM, or SIGPIPE.
-// Used in main() to wire signal handling into cobra's context.
+// handleSignals implements two-stage interrupt handling: the first signal
+// cancels the context (graceful shutdown) and prints a notice; a second signal
+// force-exits with status 130 (128 + SIGINT). Factored as a pure function over
+// injected seams (notify, exit) so the two-stage logic is unit-testable without
+// real signals or a real process exit.
+//
+// The two-stage behaviour applies to any registered signal (SIGINT/SIGTERM/
+// SIGPIPE) in any order: the first of any cancels, the second of any
+// force-exits. This preserves the existing three-signal set; a benign SIGPIPE
+// could in principle consume the first slot, but Go's runtime already
+// special-cases SIGPIPE on background FDs, so that is rare in practice.
+func handleSignals(sigCh <-chan os.Signal, cancel context.CancelFunc, notify func(), exit func(int)) {
+	<-sigCh
+	notify()
+	cancel()
+	<-sigCh
+	exit(130) // 128 + SIGINT
+}
+
+// setupSignalContext creates a context that is cancelled on the first SIGINT,
+// SIGTERM, or SIGPIPE; a second such signal force-exits the process. Used in
+// main() to wire signal handling into cobra's context. The returned cancel is
+// safe to call from the deferred caller as well as the signal goroutine
+// (context.CancelFunc is idempotent).
 func setupSignalContext() (context.Context, context.CancelFunc) {
-	return signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGPIPE)
+	ctx, cancel := context.WithCancel(context.Background())
+	ch := make(chan os.Signal, 2) // buffered >=2 so a fast second ^C isn't dropped
+	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM, syscall.SIGPIPE)
+	go handleSignals(ch, cancel,
+		func() { fmt.Fprintln(os.Stderr, "interrupting… press Ctrl-C again to force-quit") },
+		os.Exit)
+	return ctx, cancel
 }
