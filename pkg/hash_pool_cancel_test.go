@@ -42,7 +42,8 @@ func TestHashPool_CancelAbandonsBlockedWorker(t *testing.T) {
 	cancel()  // first Ctrl-C equivalent
 
 	select {
-	case <-done:
+	case err := <-done:
+		_ = err // a cancellation error is expected; only promptness is under test
 		// Returned promptly — defect 1 fixed. The abandoned worker is still
 		// blocked on release; free it so it exits cleanly (no leaked goroutine
 		// for -race or subsequent tests).

@@ -4,6 +4,37 @@ Per-task record of changes to dircachefilehash, maintained through the CWF workf
 
 Pre-CWF history — organised by release version under Keep a Changelog / Semantic Versioning, plus the earlier rejected-design log — is preserved in [`docs/changelog-old.md`](docs/changelog-old.md).
 
+## Task 32: Unify status onto the generic diff engine
+
+### Status: Complete (completed 2026-11-14, planning opened 2026-08-12; implementation and testing ran in about two sessions against the `<1 day` estimate, so it overran). Top-level feature. It met 3 of the decomposition signals, but was kept as one task because the concerns land in a single route.
+### Impact: `dcfh status` and `dcfh diff` now run through one route (`runDiffLike`), and bare `dcfh diff` is byte-for-byte `dcfh status`. `diff` picks up the status flag surface. The task also fixes a segfault in `dcfh diff main <path>.idx` that is present in shipped code. The on-disk format is unchanged. Two library signatures change (see below). The toolchain moves to go1.27.4, and the `go` floor to 1.26.0.
+
+### Changes
+- **Segfault fix (KD12)**: `dcfh diff main <path>.idx` read freed memory. File refs now go through the memoised `loadIndexShared`, and their results are detached (`strings.Clone`) before the mapping can go away. An arbitrary `.idx` stays mapped for the `MetaStore`'s lifetime. Two spellings of the same path get two mappings. A directory, FIFO or device given as a ref is now rejected with a clear error. A missing file's inner error now reads `stat <p>`; `errors.Is(err, fs.ErrNotExist)` is unchanged.
+- **Ref vocabulary**: `filesystem` is now an alias for `fs-scan`, so a file literally named `filesystem` needs `./filesystem`. `--json` labels show `filesystem` as `fs-scan`; paths and tags are echoed unchanged. `dcfhfind` and `Fix` now reject virtual refs with a clear error. Previously `dcfhfind cache+main` failed with an empty-path error.
+- **`dcfh diff`**: gains the filter flags, `--print`/`--ignore` scope markers, `--no-ignore-file` and `--interactive-tree`. The tree works for any ref pair and shows the right-hand ref. The `left..right` range form is CLI-only and keyword-only: an argument containing `/`, including a snapshot tag with `/`, is not a range, so use the two-argument form. When the right-hand ref is cheaper to open it now opens first (`os.SameFile`), and `fs-scan` on both sides is rejected.
+- **`snapshot status --vs`**: now accepts any ref from the vocabulary, checked against an explicit allow-list. A typo, `scan`, `all`, a path or an empty value is rejected with a message listing the vocabulary.
+- **Scope markers**: a root flag inside a `--print`/`--ignore` tail segment used to be silently dropped. It is now rejected.
+- **Library**: `Repo.PostRunTree` gains a variadic `...TreeOption` (`WithTreeRef`). Callers compile unchanged, but **external `Repo` implementers must add the parameter**. The design said otherwise, which was wrong. `DiffRequest.Paths` is removed. `repoCore.Diff` is now a thin alias over `DiffRefs`, which folds in `VerboseEnter` and `CleanStatus`.
+- **Rendering**: both human renderers sanitise entry paths with `SanitiseLabel`.
+- **Snapshot IDs**: `ResolveSnapshotID` takes the exact-ID shortcut only for a single path component other than `.` or `..`. Before this, `snapshot:../../x` could resolve outside `MetaDir`. Tags containing `/` still resolve through the tag lookup.
+- **Toolchain**: go1.27.4, `go` floor 1.26.0 (`golang.org/x/net` v0.60.0), and go-git v5.19.1 (GO-2026-5496).
+
+### Notable
+- **Tests**: 1348 test lines added. Coverage went from 67.3% to 69.0% in `pkg` and from 23.2% to 32.6% in `cmd/dcfh`. Each fix was mutation-checked: removing the clone, the ordering or the snapshot guard makes its test fail. A baseline worktree reproduced the SIGSEGV before the fix.
+- **Security**: the changeset was larger than the review helper's cap, so the review was run manually. It found one low issue, the snapshot-ID escape, which is fixed in this task.
+- **Accepted residuals**: a mapped `.idx` truncated in place raises SIGBUS. Under `--interactive-tree` that leaves the terminal in raw mode until `reset`. A file ref that changes between the diff and the tree open gives a tree from a newer revision than the report.
+- **Follow-ups (BACKLOG)**: nine items:
+  - per-call override leak on a reused `Repo`
+  - a swallowed override error
+  - inert `.dcfh/config` defaults
+  - deprecating `DiffRequest`
+  - memo and fd retention
+  - the `OpenRef` closer
+  - `LoadIndexFileMmap`
+  - the SIGBUS raw terminal
+  - `RefTypeScan` containment
+
 ## Task 31: Format sizes with SI-correct kB not KB
 
 ### Status: Complete (completed 2026-07-04, ~1 session vs the `<1 hour` / Low estimate — within estimate). Top-level bugfix; 0 decomposition signals. Reported from live `dcfh dupes --fs-dedupe` output printing `9.4 KB`.

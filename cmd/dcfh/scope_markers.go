@@ -112,9 +112,31 @@ func parseTailSegment(args []string) (dcfh.FilterOptions, error) {
 		return dcfh.FilterOptions{}, err
 	}
 	if extras := fs.Args(); len(extras) > 0 {
-		return dcfh.FilterOptions{}, fmt.Errorf("unexpected positional args: %v", extras)
+		return dcfh.FilterOptions{}, fmt.Errorf("unexpected positional args %q: positional arguments must precede the first --print/--ignore marker", extras)
+	}
+	// Root flags are bound to throwaways here, so one in a tail segment
+	// would be silently discarded — and --meta-dir picks which repo is
+	// opened and written. Reject rather than operate on the wrong repo.
+	roots := rootPersistentFlagNames()
+	var misplaced []string
+	fs.Visit(func(f *pflag.Flag) {
+		if roots[f.Name] {
+			misplaced = append(misplaced, "--"+f.Name)
+		}
+	})
+	if len(misplaced) > 0 {
+		return dcfh.FilterOptions{}, fmt.Errorf("global flags %q must precede the first --print/--ignore marker", misplaced)
 	}
 	return BuildFilterOptions(state)
+}
+
+// rootPersistentFlagNames returns the names of the root persistent flags.
+func rootPersistentFlagNames() map[string]bool {
+	fs := pflag.NewFlagSet("root-names", pflag.ContinueOnError)
+	registerThrowawayRootPersistentFlags(fs)
+	names := make(map[string]bool)
+	fs.VisitAll(func(f *pflag.Flag) { names[f.Name] = true })
+	return names
 }
 
 // resolveScopes is the canonical RunE preamble for scope-marker

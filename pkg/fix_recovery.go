@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 )
 
@@ -122,8 +123,8 @@ func orderedSourcePaths(metaDir string, namedRefPaths []string) ([]string, error
 	// ScanForTimestampedCacheFiles is chronological ascending; reverse for
 	// newest-first so the newest cache wins the precedence keep-first.
 	reversed := make([]string, 0, len(timestamped))
-	for i := len(timestamped) - 1; i >= 0; i-- {
-		reversed = append(reversed, timestamped[i])
+	for _, t := range slices.Backward(timestamped) {
+		reversed = append(reversed, t)
 	}
 
 	// Slot the named refs into the precedence ladder by basename.

@@ -116,6 +116,10 @@ var ErrManualModeUnimplemented = errors.New("manual (interactive) fix mode is no
 // recombined. Any abs/resolve error rejects the write (fail-closed). It reuses
 // hasPathPrefix (wire_handler.go).
 func confineWriteDest(dest, root string) (string, error) {
+	// filepath.Abs("") is the cwd, which would confine as the root itself.
+	if dest == "" {
+		return "", fmt.Errorf("write destination is empty")
+	}
 	absDest, err := filepath.Abs(dest)
 	if err != nil {
 		return "", fmt.Errorf("cannot resolve write destination %q: %w", dest, err)

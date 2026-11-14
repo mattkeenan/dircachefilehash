@@ -61,8 +61,8 @@ func (ms *MetaStore) scanRun() *ScanRun {
 
 // applyOverridesToScanRun applies command-line flags through
 // ms.ApplyConfigOverrides and propagates the resolved instrument values
-// to sr. The verb helpers (runStatus / runUpdate / runFindDuplicates)
-// share this opener; nil sr is a no-op so non-Repo callers that don't
+// to sr. The verb helpers (runUpdate / runFindDuplicates, and the
+// test-only runStatus) share this opener; nil sr is a no-op so non-Repo callers that don't
 // need a ScanRun can still pass flags through.
 func (ms *MetaStore) applyOverridesToScanRun(sr *ScanRun, flags map[string]string) {
 	res, _ := ms.ApplyConfigOverrides(flags)

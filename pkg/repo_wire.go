@@ -9,6 +9,11 @@ import (
 // wireRepo implements Repo for ssh:// roots. The shared verbs (Diff,
 // Apply, …) come from the embedded repoCore; wireRepo only adds the
 // session that owns the ssh dial.
+//
+// PostRunTree is inherited and never reaches the wire: repoCore's version
+// opens with a nil ScanRun and rejects fs-scan after mapping it to
+// cache+main, so it can only read invoker-side index files — the walker
+// and hasher are never called (pinned by TestPostRunTree_FsScanRefDoesNotScan).
 type wireRepo struct {
 	repoCore
 	session *wireSession

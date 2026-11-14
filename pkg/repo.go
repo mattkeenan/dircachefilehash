@@ -64,8 +64,9 @@ type RepoStats struct {
 	TotalSize int64 `json:"total_size"`
 }
 
-// DiffRequest selects what Diff should compare against the filesystem.
-// Empty Paths means "entire repository".
+// DiffRequest selects what Diff should compare against the filesystem;
+// Diff always covers the entire repository. Diff is DiffRefs over the
+// default (main, fs-scan) pair.
 //
 // Prints/Ignores carry --print/--ignore scope segments (see
 // BuildPrintIgnoreTree); Ignores additionally short-circuit the scan
@@ -79,11 +80,9 @@ type RepoStats struct {
 //
 // Diff is a structured delta, not a listing — it reports which entries
 // were added, modified, or deleted relative to the baseline index. The
-// CLI surface is still `dcfh status`; only the internal primitive is
-// named Diff to reflect the return shape.
+// CLI surface is `dcfh status` (≡ `dcfh diff main..filesystem`).
 type DiffRequest struct {
 	Options      Options         `json:"options"`
-	Paths        []string        `json:"paths,omitempty"`
 	Prints       []FilterOptions `json:"prints,omitempty"`
 	Ignores      []FilterOptions `json:"ignores,omitempty"`
 	NoIgnoreFile bool            `json:"no_ignore_file,omitempty"`
@@ -164,6 +163,26 @@ type UpdateResult struct {
 	DeletedSizes map[string]int64 `json:"deleted_sizes,omitempty"`
 }
 
+// TreeOption configures PostRunTree.
+type TreeOption func(*treeConfig)
+
+type treeConfig struct {
+	ref IndexRef
+}
+
+// WithTreeRef sources the tree from ref instead of the merged index. Pass
+// the IndexRef the diff already resolved, not a selector to re-parse:
+// `scan`/`all` glob transient files and could resolve differently after
+// the run. fs-scan maps to cache+main, which post-refresh is the scanned
+// state, so the tree never walks the filesystem.
+//
+// Argv-provenance invariant: a RefTypeFile ref's Path comes from
+// resolveOneSelector's unconfined fall-through, exactly as
+// DiffRefsRequest.Left/Right does. Never build one from wire input.
+func WithTreeRef(ref IndexRef) TreeOption {
+	return func(c *treeConfig) { c.ref = ref }
+}
+
 // Repo is the transport-neutral surface that every CLI command uses.
 // Implementations: localRepo wrapping a MetaStore; the MetaStore's
 // walker/hasher pair is swapped to the wire-backed pair for ssh:// roots.
@@ -190,13 +209,14 @@ type Repo interface {
 	// acts on the invoker-side MetaDir (remote-fix semantics are out of scope).
 	Fix(ctx context.Context, req FixRequest) (*FixResult, error)
 
-	// PostRunTree builds the read-only interactive-tree view from the
-	// post-run merged index (an index-file read, not a filesystem walk)
-	// labelled by cs. Intended to be called by the local CLI behind the
-	// TTY/non-JSON guard after Diff/Apply completes. For a wireRepo this
-	// reads the local invoker-side state, so the viewer is scoped to
-	// local-TTY use (the call-site guard enforces this).
-	PostRunTree(ctx context.Context, cs ChangeSet) (*Tree, error)
+	// PostRunTree builds the read-only interactive-tree view, labelled by
+	// cs, from an index read — never a filesystem walk. The source defaults
+	// to the post-run merged index (cache+main); WithTreeRef selects another
+	// ref, e.g. a diff's right side. Intended to be called by the local CLI
+	// behind the TTY/non-JSON guard after Diff/Apply completes. For a
+	// wireRepo this reads the local invoker-side state, so the viewer is
+	// scoped to local-TTY use (the call-site guard enforces this).
+	PostRunTree(ctx context.Context, cs ChangeSet, opts ...TreeOption) (*Tree, error)
 
 	Snapshots() SnapshotRepo
 	Config() ConfigRepo

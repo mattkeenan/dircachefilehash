@@ -75,8 +75,8 @@ elided for brevity.
 | `pkg/pipeline_update.go` | The four-stage update pipeline (`pkg/pipeline_update.go:9`); main-index rename at `pkg/pipeline_update.go:193`. |
 | `pkg/comparison_sink.go` | The two sinks: `scanWriteSink` (canonical write) and `diffComparisonSink` (delta capture). Distinction documented at `pkg/comparison_sink.go:1`. |
 | `pkg/callback.go` | `HwangLinCallback` — the per-row hook interface the merge fires for added / modified / deleted paths. The active implementation is `sinkCallbackAdapter` in `pkg/comparison_sink.go`. |
-| `pkg/diff.go` | `Diff()` — the function `Repo.Diff` and `dc.Status` both delegate to (`pkg/diff.go:8`). |
-| `pkg/openref.go` | `OpenRef()` and the `IndexRef` vocabulary (Main / Cache / Merged / FsScan). |
+| `pkg/diff.go` | `Diff()` — the engine `Repo.DiffRefs` (and `Repo.Diff`, a thin alias over it for main..fs-scan) runs. Also owns open order and the return-boundary `strings.Clone` that lets a result outlive `Close`. |
+| `pkg/openref.go` | `OpenRef()` / `openRefSkiplist()`, the `IndexRef` type vocabulary (main / cache / cache+main / fs-scan / snapshot / scan / file) and `CanonicalName`. Every arm is memo-backed. |
 | `pkg/temp_index_writer.go` | `TempIndexWriter` — the write-only target the pipeline drains into before the atomic rename. |
 | `pkg/algorithm_hash_manager.go` | Cookie-based hash submission + completion ordering. |
 | `pkg/metastore.go` | The `MetaStore` struct definition, constructors, and high-level helpers (`CreateMetaStore`). |
@@ -212,7 +212,8 @@ sees the old file in full or the new file in full. Canonical sites:
 ### 8. Status writes cache.idx
 
 This deserves its own metaphor because it surprises everyone. `Status`
-is *not* read-only. It is `Diff(main, fs-scan)`, and materialising the
+is *not* read-only. It is `Diff(main, fs-scan)` — on the CLI,
+`dcfh status` ≡ `dcfh diff main..filesystem` — and materialising the
 fs-scan side requires hashing files whose metadata changed. Those
 hashes are too expensive to throw away, so they get written to
 `cache.idx`. A subsequent `status` finds the same entries in cache and
@@ -231,7 +232,7 @@ guarantee.
 command goes through it. There are two implementations:
 
 - `localRepo` (`pkg/repo_local.go`) — wraps a `MetaStore`. Its
-  methods currently delegate back to `dc.Status` / `dc.Update` etc.
+  methods delegate to the package verbs (`Diff`, `runUpdate`, …)
   rather than implementing fresh logic, so for now `Repo` and
   `MetaStore` are two public faces of the same code.
 - A future colocated wrapper (Phase 3 in the migration plan) will proxy

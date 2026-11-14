@@ -552,9 +552,15 @@ func ResolveSnapshotID(metaDir, idOrTag string) (string, error) {
 	sr := NewSnapshotRepository(metaDir)
 
 	// Fast path: directory name == snapshot ID, so an exact-ID lookup is a
-	// single stat — no need to load every snapshot's metadata.json.
-	if _, err := os.Stat(filepath.Join(sr.SnapshotsDir, idOrTag, "metadata.json")); err == nil {
-		return idOrTag, nil
+	// single stat — no need to load every snapshot's metadata.json. Only a
+	// single path component may be an ID: "../x" would otherwise be joined
+	// and returned verbatim, resolving outside SnapshotsDir. Anything else
+	// falls through to the tag lookup, which returns real directory names
+	// (tags are free-form and may contain '/').
+	if idOrTag != "." && idOrTag != ".." && filepath.Base(idOrTag) == idOrTag {
+		if _, err := os.Stat(filepath.Join(sr.SnapshotsDir, idOrTag, "metadata.json")); err == nil {
+			return idOrTag, nil
+		}
 	}
 
 	// Slow path: tag lookup — load all metadata, return the newest match.

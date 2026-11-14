@@ -2,6 +2,7 @@ package dircachefilehash
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -207,6 +208,9 @@ func buildTreeFromEntries(entries []treeEntry, cs ChangeSet) *Tree {
 // count-only (not counted in Files/Bytes); every other category counts
 // one live file with its current size.
 func leafStats(size int64, cat Category) Stats {
+	// Sizes come from arbitrary index files now (KD10); a corrupt negative
+	// FileSize must not subtract from its ancestors.
+	size = max(size, 0)
 	switch cat {
 	case Added:
 		return Stats{Files: 1, Bytes: size, Added: 1, AddedBytes: size}
@@ -231,17 +235,26 @@ func aggregate(n *Node) Stats {
 	for _, c := range n.Children {
 		cs := aggregate(c)
 		s.Files += cs.Files
-		s.Bytes += cs.Bytes
+		s.Bytes = satAdd(s.Bytes, cs.Bytes)
 		s.Added += cs.Added
 		s.Modified += cs.Modified
 		s.Deleted += cs.Deleted
 		s.Unchanged += cs.Unchanged
-		s.AddedBytes += cs.AddedBytes
-		s.ModifiedBytes += cs.ModifiedBytes
-		s.DeletedBytes += cs.DeletedBytes
+		s.AddedBytes = satAdd(s.AddedBytes, cs.AddedBytes)
+		s.ModifiedBytes = satAdd(s.ModifiedBytes, cs.ModifiedBytes)
+		s.DeletedBytes = satAdd(s.DeletedBytes, cs.DeletedBytes)
 	}
 	n.Stats = s
 	return s
+}
+
+// satAdd adds two non-negative byte totals, saturating at MaxInt64 so a few
+// near-max sizes from a crafted index cannot wrap an ancestor negative.
+func satAdd(a, b int64) int64 {
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
 }
 
 // sortChildren orders every directory's children name-ascending with a
@@ -278,6 +291,9 @@ func sliceToSet(paths []string) map[string]bool {
 // ALLOWLIST (a rune is kept only if safeRune accepts it), not a
 // blocklist of known-bad sequences — so it also neutralises bytes
 // outside any enumerated escape set.
+//
+// It is not a copy: the fast path returns s itself, so a clean label still
+// aliases the index mapping it came from.
 func sanitiseLabel(s string) string {
 	if labelClean(s) {
 		return s

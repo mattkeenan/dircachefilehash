@@ -84,6 +84,41 @@ func TestConfineWriteDest_AcceptAndReject(t *testing.T) {
 	}
 }
 
+// filepath.Abs("") is the cwd; an empty dest must not confine as the root.
+func TestConfineWriteDest_RejectsEmpty(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	if _, err := confineWriteDest("", root); err == nil {
+		t.Error("empty dest accepted, want rejection")
+	}
+}
+
+// FR3/NFR4: the confinement error echoes the selector byte-for-byte. IndexRef
+// .Path is never normalised; this pins it against a later "fix" that does.
+func TestRunFix_ConfinementErrorEchoesPathVerbatim(t *testing.T) {
+	root := t.TempDir()
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	for _, sel := range []string{"../backups/a..b.idx", "rel.idx"} {
+		ref, err := ParseIndexRef(root, sel)
+		if err != nil {
+			t.Fatalf("%s: %v", sel, err)
+		}
+		req := FixRequest{
+			Mode:     FixModeAuto,
+			Commands: []FixCommand{{Op: FixOpEntryRemove, Paths: []string{"a.txt"}}},
+			Flags:    FixEntryFlags{Quiet: true, EditInPlace: true, Force: true},
+		}
+		_, err = RunFix(context.Background(), []IndexRef{ref}, req, root, os.Stderr)
+		if err == nil {
+			t.Fatalf("%s: expected confinement error", sel)
+		}
+		if !strings.Contains(err.Error(), fmt.Sprintf("%q", sel)) {
+			t.Errorf("%s: error does not echo the selector verbatim: %v", sel, err)
+		}
+	}
+}
+
 func TestConfineWriteDir_AncestorOutsideRoot(t *testing.T) {
 	root := t.TempDir()
 	// A not-yet-created multi-component dir under root is accepted (deepest

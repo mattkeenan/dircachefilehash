@@ -30,26 +30,26 @@ func ResolveIndexSelectors(metaDir string, selectors []string) ([]IndexRef, erro
 		if err != nil {
 			return nil, err
 		}
+		// Virtual refs (cache+main, fs-scan, snapshot) have no file to
+		// iterate. Silently dropping one would make `dcfhfind main
+		// filesystem` search only main and exit 0.
+		for _, r := range refs {
+			if r.Path == "" {
+				return nil, fmt.Errorf("selector %q names a virtual source (%s), not an index file", sel, r.Type)
+			}
+		}
 		out = append(out, refs...)
 	}
 
 	seen := make(map[string]bool, len(out))
 	filtered := out[:0]
 	for _, r := range out {
-		key := r.Path
-		if key == "" {
-			// Virtual refs (cache+main, fs-scan, snapshot) carry no path —
-			// dedupe on (Type, SnapshotID) instead.
-			key = r.Type + ":" + r.SnapshotID
-		}
-		if seen[key] {
+		if seen[r.Path] {
 			continue
 		}
-		seen[key] = true
-		if r.Path != "" {
-			if _, err := os.Stat(r.Path); os.IsNotExist(err) {
-				continue
-			}
+		seen[r.Path] = true
+		if _, err := os.Stat(r.Path); os.IsNotExist(err) {
+			continue
 		}
 		filtered = append(filtered, r)
 	}
@@ -114,7 +114,7 @@ func resolveOneSelector(metaDir, sel string) ([]IndexRef, error) {
 		return refs, nil
 	case "cache+main":
 		return []IndexRef{{Type: RefTypeCacheMain}}, nil
-	case "fs-scan":
+	case "fs-scan", "filesystem":
 		return []IndexRef{{Type: RefTypeFsScan}}, nil
 	}
 

@@ -43,9 +43,8 @@ func TestParseIndexRef(t *testing.T) {
 }
 
 // TestDiff_MainVsFsScan_MatchesStatus pins the canonical case: Diff(main,
-// fs-scan) must produce exactly the same StatusResult as runStatus. Phase 1
-// implements this via delegation; Phase 2 will reroute through the generic
-// engine, and this test guards equivalence across that change.
+// fs-scan) must produce exactly the same StatusResult as the test-only
+// runStatus helper (the pre-task-32 production status path).
 func TestDiff_MainVsFsScan_MatchesStatus(t *testing.T) {
 	ms := setupDiffRepo(t)
 	defer func() { _ = ms.Close() }()
@@ -127,6 +126,135 @@ func TestDiff_CacheMainVsMain(t *testing.T) {
 	}
 	if len(diffSR.Modified) != len(statusSR.Modified) {
 		t.Errorf("Modified count: got %d, want %d", len(diffSR.Modified), len(statusSR.Modified))
+	}
+}
+
+// setupPrimedDiffRepo returns a repo whose cache.idx exists (primed by a
+// clean status run) and whose tree then gains added.txt and a modified
+// a.txt, so the next fs-scan rewrites cache.idx.
+func setupPrimedDiffRepo(t *testing.T) *MetaStore {
+	t.Helper()
+	ms := setupDiffRepo(t)
+	t.Cleanup(func() { _ = ms.Close() })
+	if _, err := Diff(context.Background(), ms, ms.scanRun(), IndexRef{Type: RefTypeMain}, IndexRef{Type: RefTypeFsScan}, nil); err != nil {
+		t.Fatalf("prime: %v", err)
+	}
+	if _, err := os.Stat(ms.CacheFile); err != nil {
+		t.Fatalf("prime did not create cache.idx: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ms.RootDir, "added.txt"), []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ms.RootDir, "a.txt"), []byte("modified content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return ms
+}
+
+func statIdentity(t *testing.T, path string) (os.FileInfo, []byte) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path) //nolint:gosec // G304: test path
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info, data
+}
+
+// KD7: no scan runs when the diff is rejected, so cache.idx keeps its inode.
+func TestDiff_RejectsFsScanBothSides(t *testing.T) {
+	ms := setupPrimedDiffRepo(t)
+	before, _ := statIdentity(t, ms.CacheFile)
+	_, err := Diff(context.Background(), ms, ms.scanRun(), IndexRef{Type: RefTypeFsScan}, IndexRef{Type: RefTypeFsScan}, nil)
+	if err == nil {
+		t.Fatal("expected error for fs-scan on both sides")
+	}
+	after, _ := statIdentity(t, ms.CacheFile)
+	if !os.SameFile(before, after) {
+		t.Error("cache.idx was rewritten: a scan ran before the rejection")
+	}
+}
+
+// KD6: a non-cache right opens before an fs-scan left, so a bad right ref
+// fails without the scan having written cache.idx.
+func TestDiff_BadRightRefLeavesCacheUntouched(t *testing.T) {
+	ms := setupPrimedDiffRepo(t)
+	before, beforeData := statIdentity(t, ms.CacheFile)
+	_, err := Diff(context.Background(), ms, ms.scanRun(), IndexRef{Type: RefTypeFsScan}, IndexRef{Type: RefTypeSnapshot, SnapshotID: "bogus"}, nil)
+	if err == nil {
+		t.Fatal("expected error for snapshot:bogus")
+	}
+	after, afterData := statIdentity(t, ms.CacheFile)
+	if !os.SameFile(before, after) || string(beforeData) != string(afterData) {
+		t.Error("cache.idx changed: the scan ran before the bad right ref was opened")
+	}
+}
+
+// KD6 exception: a cache-derived right opens after the scan and so sees the
+// refreshed cache. Expected sets are hand-written: post-refresh, fs-scan is
+// {a, added, b, sub/c} and the sparse cache delta is {a, added}.
+func TestDiff_FsScanVsCacheDerived(t *testing.T) {
+	cases := []struct {
+		name        string
+		right       func(ms *MetaStore) IndexRef
+		wantDeleted []string
+	}{
+		{"cache", func(*MetaStore) IndexRef { return IndexRef{Type: RefTypeCache} }, []string{"b.txt", "sub/c.txt"}},
+		{"cache+main", func(*MetaStore) IndexRef { return IndexRef{Type: RefTypeCacheMain} }, nil},
+		{"cache.idx by path", func(ms *MetaStore) IndexRef {
+			// A different spelling of the same file: identity must be dev/ino.
+			return IndexRef{Type: RefTypeFile, Path: filepath.Join(ms.MetaDir, "..", ".dcfh", "cache.idx")}
+		}, []string{"b.txt", "sub/c.txt"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ms := setupPrimedDiffRepo(t)
+			right := c.right(ms)
+			if rightOpensFirst(ms, IndexRef{Type: RefTypeFsScan}, right) {
+				t.Fatal("cache-derived right would open first; exception branch not taken")
+			}
+			got, err := Diff(context.Background(), ms, ms.scanRun(), IndexRef{Type: RefTypeFsScan}, right, nil)
+			if err != nil {
+				t.Fatalf("diff: %v", err)
+			}
+			deleted := slices.Sorted(slices.Values(got.Deleted))
+			if len(got.Added) != 0 || len(got.Modified) != 0 || !slices.Equal(deleted, c.wantDeleted) {
+				t.Errorf("got added=%v modified=%v deleted=%v; want deleted=%v only", got.Added, got.Modified, deleted, c.wantDeleted)
+			}
+		})
+	}
+}
+
+// diff cache filesystem: the left cache opens first, before the refresh, so
+// it is the primed (empty) delta and every on-disk path is Added.
+func TestDiff_CacheVsFsScanUnchanged(t *testing.T) {
+	ms := setupPrimedDiffRepo(t)
+	got, err := Diff(context.Background(), ms, ms.scanRun(), IndexRef{Type: RefTypeCache}, IndexRef{Type: RefTypeFsScan}, nil)
+	if err != nil {
+		t.Fatalf("diff: %v", err)
+	}
+	added := slices.Sorted(slices.Values(got.Added))
+	want := []string{"a.txt", "added.txt", "b.txt", "sub/c.txt"}
+	if !slices.Equal(added, want) || len(got.Deleted) != 0 {
+		t.Errorf("got added=%v deleted=%v; want added=%v", added, got.Deleted, want)
+	}
+}
+
+// Fresh repo, no cache.idx yet: the stat fails, so the given order is kept
+// and the scan creates cache.idx before the file side opens.
+func TestDiff_FsScanVsCachePathFreshRepo(t *testing.T) {
+	ms := setupDiffRepo(t)
+	defer func() { _ = ms.Close() }()
+	if _, err := os.Stat(ms.CacheFile); !os.IsNotExist(err) {
+		t.Fatalf("precondition: cache.idx should not exist yet (err=%v)", err)
+	}
+	t.Chdir(ms.RootDir)
+	right := IndexRef{Type: RefTypeFile, Path: filepath.Join(".dcfh", "cache.idx")}
+	if _, err := Diff(context.Background(), ms, ms.scanRun(), IndexRef{Type: RefTypeFsScan}, right, nil); err != nil {
+		t.Fatalf("diff filesystem .dcfh/cache.idx on a fresh repo: %v", err)
 	}
 }
 

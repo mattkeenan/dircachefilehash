@@ -92,7 +92,7 @@ go test -v ./pkg/...  # verbose output
 - `dcfh dupes` - Find duplicate files
 - `dcfh snapshot <subcommand>` - Create and manage index state snapshots (create, list, forget, remove, status)
 - `dcfh config` - Get and set repository configuration options
-- `dcfh diff <left-ref> <right-ref>` - Compare any two index references
+- `dcfh diff [<left>..<right> | <left> <right>]` - Compare any two index references (`main`, `cache`, `cache+main`, `fs-scan`/`filesystem`, `snapshot:<id-or-tag>`, `<path>.idx`). Bare `dcfh diff` ≡ `dcfh diff main..filesystem` ≡ `dcfh status`, byte-for-byte (shared `runDiffLike` route). Takes the same filter flags, `--print`/`--ignore` scope markers and `--interactive-tree` as `status`. `..` ranges are CLI-only and keyword-only (no `/`; exactly one `..`) — not a `dcfhfind`, `--vs` or wire concept
 - `dcfh subrepo <subcommand>` - Discover and manage nested repositories (find, add)
 - `dcfh completion [bash|zsh]` - Generate a shell completion script
 - `dcfh remote <root>` - Hidden SSH audit-mode endpoint (machine-invoked over ssh, not an end-user command)
@@ -497,7 +497,7 @@ This reasoning pattern is fundamental to effective development and must be consc
 - organised (not organized)
 
 ### Dependencies
-- **Go 1.25.0** with minimal external dependencies (floor raised from 1.24.3 by tcell, task 11)
+- **Go 1.26.0** floor, **go1.27.4** toolchain, with minimal external dependencies (floor raised from 1.24.3 by tcell, task 11; to 1.26.0 by `golang.org/x/net` v0.60.0, task 32)
 - **github.com/mattkeenan/zerocopyskiplist v0.9.0** - Zero-copy skiplist with vectorio integration
 - **github.com/google/vectorio** - Efficient bulk I/O operations via `writev()`
 - **golang.org/x/sys/unix** - System calls for mmap and file operations

@@ -259,8 +259,6 @@ func setupDupesRepoSized(t *testing.T, files map[string]sizedFile, extraLinks ..
 	return ms
 }
 
-func u64(v int64) *int64 { return &v }
-
 // mustFilter is a test helper: build a FilterExpr from FilterOptions or
 // fail loudly. Lets DupeFilter literals stay compact in the size/date
 // test cases below.
@@ -291,7 +289,7 @@ func TestFindDuplicates_SizeFilter_MinDropsBelowTwo(t *testing.T) {
 	defer func() { _ = ms.Close() }()
 
 	groups, err := runFindDuplicates(context.Background(), ms, ms.scanRun(), map[string]string{},
-		DupeFilter{Exclusive: true, Predicate: mustFilter(t, FilterOptions{MinSize: u64(512)})})
+		DupeFilter{Exclusive: true, Predicate: mustFilter(t, FilterOptions{MinSize: new(int64(512))})})
 	if err != nil {
 		t.Fatalf("FindDuplicates: %v", err)
 	}
@@ -318,7 +316,7 @@ func TestFindDuplicates_SizeFilter_MaxOnly(t *testing.T) {
 	defer func() { _ = ms.Close() }()
 
 	groups, err := runFindDuplicates(context.Background(), ms, ms.scanRun(), map[string]string{},
-		DupeFilter{Exclusive: true, Predicate: mustFilter(t, FilterOptions{MaxSize: u64(100)})})
+		DupeFilter{Exclusive: true, Predicate: mustFilter(t, FilterOptions{MaxSize: new(int64(100))})})
 	if err != nil {
 		t.Fatalf("FindDuplicates: %v", err)
 	}
@@ -338,7 +336,7 @@ func TestFindDuplicates_SizeFilter_MinEqualsMax(t *testing.T) {
 	defer func() { _ = ms.Close() }()
 
 	groups, err := runFindDuplicates(context.Background(), ms, ms.scanRun(), map[string]string{},
-		DupeFilter{Exclusive: true, Predicate: mustFilter(t, FilterOptions{MinSize: u64(100), MaxSize: u64(100)})})
+		DupeFilter{Exclusive: true, Predicate: mustFilter(t, FilterOptions{MinSize: new(int64(100)), MaxSize: new(int64(100))})})
 	if err != nil {
 		t.Fatalf("FindDuplicates: %v", err)
 	}
@@ -470,7 +468,7 @@ func TestFindDuplicates_CombinedFilters(t *testing.T) {
 			Paths:     []string{"a/"},
 			Exclusive: true,
 			Predicate: mustFilter(t, FilterOptions{
-				MinSize:   u64(512),
+				MinSize:   new(int64(512)),
 				StartDate: start,
 				EndDate:   end,
 			}),

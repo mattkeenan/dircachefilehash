@@ -14,14 +14,14 @@ import (
 
 // Instrumentation counters for string copy performance analysis
 var (
-	stringCopyCount   int64 // Total string copies performed
-	stringAccessCount int64 // Total string accesses attempted
+	stringCopyCount   atomic.Int64 // Total string copies performed
+	stringAccessCount atomic.Int64 // Total string accesses attempted
 )
 
 // GetStringCopyStats returns instrumentation statistics
 func GetStringCopyStats() (copies, accesses int64, copyRate float64) {
-	c := atomic.LoadInt64(&stringCopyCount)
-	a := atomic.LoadInt64(&stringAccessCount)
+	c := stringCopyCount.Load()
+	a := stringAccessCount.Load()
 	rate := 0.0
 	if a > 0 {
 		rate = float64(c) / float64(a) * 100
@@ -31,8 +31,8 @@ func GetStringCopyStats() (copies, accesses int64, copyRate float64) {
 
 // ResetStringCopyStats resets the instrumentation counters
 func ResetStringCopyStats() {
-	atomic.StoreInt64(&stringCopyCount, 0)
-	atomic.StoreInt64(&stringAccessCount, 0)
+	stringCopyCount.Store(0)
+	stringAccessCount.Store(0)
 }
 
 // skiplistWrapper wraps the new generic zerocopyskiplist with context support
@@ -51,14 +51,14 @@ func NewSkiplistWrapper(maxLevels int, defaultContext string) *skiplistWrapper {
 	// Key extractor function - extracts RelativePath as the key
 	// CRITICAL: Must copy string data out of mmap memory (PIC-style)
 	getKeyFromItem := func(ref *binaryEntryRef) string {
-		atomic.AddInt64(&stringAccessCount, 1)
+		stringAccessCount.Add(1)
 		entry := ref.GetBinaryEntry()
 		if entry == nil {
 			return ""
 		}
 		// Copy the string to avoid mremap invalidation (like PIC/GOT)
 		path := entry.RelativePath()
-		atomic.AddInt64(&stringCopyCount, 1)
+		stringCopyCount.Add(1)
 		return string([]byte(path)) // Force copy to heap
 	}
 

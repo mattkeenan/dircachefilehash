@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 )
 
 // FileStatus represents the status of a file
@@ -35,34 +34,12 @@ type StatusResult struct {
 	AddedBytes    int64        `json:"added_bytes"`
 	DeletedBytes  int64        `json:"deleted_bytes"`
 	CleanStatus   *CleanStatus `json:"clean_status,omitempty"` // Only included when verbose
-}
 
-// runStatus compares main.idx against the current filesystem, writing
-// changes to cache.idx, and returns a structured StatusResult describing
-// the diff. It is a thin wrapper over Diff(main, fs-scan); the cache
-// write is the side-effect of opening fs-scan. The --v clean-status
-// snapshot remains a Status-only feature, attached to the result here.
-//
-// filter, when non-nil, narrows the reported result without affecting
-// the cache write — the cache always reflects on-disk truth so a future
-// status without the filter sees the same state.
-func runStatus(ctx context.Context, ms *MetaStore, sr *ScanRun, flags map[string]string, filter FilterExpr) (*StatusResult, error) {
-	defer VerboseEnter()()
-
-	ms.applyOverridesToScanRun(sr, flags)
-
-	result, err := Diff(ctx, ms, sr, IndexRef{Type: RefTypeMain}, IndexRef{Type: RefTypeFsScan}, filter)
-	if err != nil {
-		return result, err
-	}
-
-	if verbose, exists := flags["v"]; exists && verbose != "" {
-		if level, atoiErr := strconv.Atoi(verbose); atoiErr == nil && level > 0 {
-			result.CleanStatus = collectCleanStatus(ms)
-		}
-	}
-
-	return result, nil
+	// DeletedSizes maps each deleted path to its last-known size, mirroring
+	// UpdateResult.DeletedSizes: the interactive tree is sourced from the
+	// right ref, where a deleted path has no entry. Unlike an UpdateResult,
+	// a StatusResult from Diff may outlive MetaStore.Close.
+	DeletedSizes map[string]int64 `json:"deleted_sizes,omitempty"`
 }
 
 // refreshFsScanCache runs the cache-refreshing scan pipeline that used to

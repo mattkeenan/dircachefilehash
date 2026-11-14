@@ -164,7 +164,7 @@ func TestBasicIntegration(t *testing.T) {
 		expectedHash := calculateFileSHA256(newContent)
 		found := false
 
-		cacheSkiplist.ForEach(func(entry *binaryEntry, context string) bool {
+		cacheSkiplist.ForEach(func(entry *binaryEntry, _ string) bool {
 			if entry.RelativePath() == "test2.txt" {
 				found = true
 				actualHash := entry.HashString()

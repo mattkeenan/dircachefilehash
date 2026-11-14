@@ -373,3 +373,93 @@ Add a config knob that caps the volume of dirty data written between `fdatasync`
 Three near-identical byte-size formatters exist: FormatHumanSize (pkg/human_size.go, canonical, exported), formatFileSize (cmd/dcfh/common.go), and formatSize (pkg/snapshot.go). formatFileSize and formatSize are byte-identical; both re-implement FormatHumanSize. This duplication let the KB->kB bug (task 31) hide in two copies after the third was noticed. Fold both private copies into FormatHumanSize and repoint their ~11 call sites, deleting the duplicates.
 
 NOT a no-op: the two private copies use a divide-loop while FormatHumanSize uses bits.Len64. Verify output parity across the 1024-boundary (e.g. 1023/1024/1048575/1048576) BEFORE collapsing, since the two algorithms can differ at power-of-1024 edges.
+
+## Task: Consider MADV_COLD for retained read-only index mappings
+
+### Task-Type: chore
+### Priority: Low
+### Identified in: Task 32 planning
+
+Speculative memory-footprint lever; do not action without profiling evidence.
+
+Read-only index mappings (`unix.Mmap(..., PROT_READ, MAP_PRIVATE)`, pkg/index.go:626) are retained by the loadIndexShared memo until MetaStore.Close. Their pages are clean and file-backed, so the kernel can already evict them under pressure with no writeback and no swap — they inflate RSS but are not real memory pressure.
+
+If profiling ever shows this mattering, `MADV_COLD` (Linux 5.4+) deactivates the pages so reclaim prefers them, without unmapping or invalidating anything. `MADV_PAGEOUT` is the more aggressive sibling.
+
+Do NOT use `MADV_DONTNEED`: the zero-copy layout means `binaryEntryRef` holds an offset into the mapping and `RelativePath()` dereferences it on demand, potentially long after parsing. Advising a region away would require proving no live ref points into it, and would convert later dereferences into major faults — the opposite of what the mmap design buys. MADV_COLD needs no such proof.
+
+Expected value is low: clean file-backed pages are already the kernel first eviction candidates, so this mostly tells it something it knows.
+
+Better lever if memory ever becomes a real problem: the parsed `Refs` slice (`[]binaryEntryRef`, 16 bytes/entry) is anonymous dirty heap the kernel cannot reclaim at all, and it is retained per memoised index. Trimming that — or not retaining it for one-shot arbitrary-path file refs — would pay considerably better than any advice on the mapping itself.
+
+## Task: Repo handle leaks per-call config overrides
+
+### Task-Type: bugfix
+### Priority: Low
+### Identified in: Task 32 (unify status onto the generic diff engine)
+
+DiffRefs applies Options via ms.config.ApplyOverrides, which mutates the handle's config, so a per-call --hash-workers persists into later Diff/DiffRefs/Apply calls on the same Repo. runStatus used a throwaway ScanRun and did not leak; routing Diff through DiffRefs extends the pre-existing DiffRefs behaviour to it. Irrelevant to the one-shot CLI, real for library callers. Pinned by pkg TestDiffRefs_OverridesPersistOnHandle (flip its final assertion when fixed).
+
+## Task: Propagate applyConfigOverrides error from DiffRefs
+
+### Task-Type: bugfix
+### Priority: Low
+### Identified in: Task 32 (unify status onto the generic diff engine)
+
+DiffRefs discards the applyConfigOverrides error (`_ = r.applyConfigOverrides(flags)`), so an out-of-range Options.HashWorkers or IndexLockTimeout is silently ignored. Since task 32 the blast radius is two commands (status and diff) plus snapshot status and library callers. argv junk such as --hash-workers=abc is still caught by pflag. Do not pin --hash-workers=0 in a test: the swallowed override can send 0 workers into newHashPool and hang.
+
+## Task: Config defaults from .dcfh/config appear inert in the CLI
+
+### Task-Type: bugfix
+### Priority: Medium
+### Identified in: Task 32 (unify status onto the generic diff engine)
+
+Observed in task 32: `dcfh config output.format json` then `dcfh status` still prints human output, and [performance] hash_workers never overrides the flag default. applyViperDefaults likely returns early because viper.ReadInConfig fails on the repo config (unconfirmed). When fixed, note that on DisableFlagParsing commands cobra never marks segment-zero flags Changed, so the Changed() guard cannot protect an explicit flag; cmd TestExplicitHashWorkersBeatsConfigOnScopeMarkerCommands pins the required precedence.
+
+## Task: Deprecate DiffRequest in favour of DiffRefsRequest
+
+### Task-Type: chore
+### Priority: Very Low
+### Identified in: Task 32 (unify status onto the generic diff engine)
+
+Since task 32 repoCore.Diff is a thin alias over DiffRefs with the default (main, fs-scan) pair; DiffRequest is advertised-surface-only (pkg/doc.go, example_repo_test). Decide whether to deprecate it. The unused DiffRequest.Paths field was dropped in task 32.
+
+## Task: Bound memo/fd retention for long-lived library consumers
+
+### Task-Type: feature
+### Priority: Low
+### Identified in: Task 32 (unify status onto the generic diff engine)
+
+Task 32 routes arbitrary .idx refs through loadIndexShared. Each retained set is a mapping, a Refs slice and an fd; loadedIndices holds one per path spelling, orphanIndices adds one per stat change, neither drains before Close. The fd is the ceiling: exhaustion surfaces as EMFILE process-wide. Bounded by argv for the one-shot CLI; a long-lived library consumer running many DiffRefs over distinct files accumulates. Related: "Consider MADV_COLD for retained read-only index mappings".
+
+## Task: OpenRef closer return is advertised-surface-only
+
+### Task-Type: chore
+### Priority: Very Low
+### Identified in: Task 32 (unify status onto the generic diff engine)
+
+Since task 32 every OpenRef arm returns noopCloser (the memo owns every mapping until Close). The closer stays in the exported signature for compatibility. Decide whether to drop it in a future API revision.
+
+## Task: LoadIndexFileMmap is exported with no in-tree callers
+
+### Task-Type: chore
+### Priority: Very Low
+### Identified in: Task 32 (unify status onto the generic diff engine)
+
+pkg/binary_entry_index_file_mmap.go LoadIndexFileMmap is the only non-memo caller of loadIndexFromFileWithTracking, whose contract is now memo-only (task 32). It has zero in-tree callers; remove or document it. Made visible by task 32, not created by it.
+
+## Task: SIGBUS on in-place-truncated .idx leaves the TUI terminal raw
+
+### Task-Type: bugfix
+### Priority: Low
+### Identified in: Task 32 (unify status onto the generic diff engine)
+
+Accepted residual from task 32 (design 7a(b)): a mapped .idx truncated in place faults with SIGBUS on the next read; the fault is fatal and skips defers, so under --interactive-tree tcell Fini never runs and the terminal stays in raw/alt-screen mode (`reset` recovers). dcfh replaces main/cache only by rename (createEmptyIndex truncates only after a not-exists stat); an external in-place cp is the trigger. Candidate remedy to evaluate: debug.SetPanicOnFault on the goroutine(s) that dereference mapped entries during the session, so Fini runs.
+
+## Task: RefTypeScan selector can resolve outside MetaDir
+
+### Task-Type: bugfix
+### Priority: Low
+### Identified in: Task 32 (unify status onto the generic diff engine)
+
+resolveOneSelector builds RefTypeScan via filepath.Join(metaDir, sel); Join cleans "..", so scan-x/../../../tmp/scan-y.idx passes the base-name re-check yet points outside MetaDir (pkg/filter_run.go). Argv-scoped, so low impact, but since task 32 RefTypeScan is a memoised arbitrary-path open and the resolved type crosses Repo via WithTreeRef. snapshot status --vs now uses a positive allow-list, but dcfhfind is still affected. One condition (filepath.Dir(joined) != metaDir) fixes it, or record explicitly that RefTypeScan carries no containment guarantee.

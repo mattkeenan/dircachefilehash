@@ -8,34 +8,50 @@ import (
 )
 
 // statForMemo extracts identity for the read-only mmap memo from an
-// os.FileInfo. Returns false if the underlying syscall.Stat_t is
+// os.FileInfo. Returns the zero value if the underlying syscall.Stat_t is
 // unavailable (non-Unix platforms — dcfh is Unix-only by design, so
 // this should never trigger; defensive).
-func statForMemo(info os.FileInfo) (cachedStat, bool) {
+func statForMemo(info os.FileInfo) cachedStat {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
-		return cachedStat{}, false
+		return cachedStat{}
 	}
 	return cachedStat{
 		dev:   st.Dev,
 		ino:   st.Ino,
 		size:  info.Size(),
 		mtime: info.ModTime().UnixNano(),
-	}, true
+	}
 }
 
 // loadIndexShared returns the cached *Index for path, loading and
 // memoising on first call or stat mismatch. The memo owns the mapping;
-// callers must NOT DecRef the returned Index's File. Skiplist entries
-// built from idx.Refs remain valid as long as the MetaStore is open:
-// stat-mismatch evictions move the old entry to orphanIndices rather
-// than unmapping immediately, and Close drains both maps.
+// callers must NOT DecRef the returned Index's File — the memo holds the
+// single construction ref, so a caller DecRef unmaps while the memo still
+// serves the *Index. Skiplist entries built from idx.Refs remain valid as
+// long as the MetaStore is open: stat-mismatch evictions move the old
+// entry to orphanIndices rather than unmapping immediately, and Close
+// drains both.
+//
+// The key is the literal path string; two spellings of one file get two
+// mappings. There is no release path before Close, by design. Each
+// retained set is a mapping, a Refs slice and an fd. loadedIndices holds
+// one set per path spelling; orphanIndices adds one per stat change per
+// path; neither drains before Close. The fd is the ceiling: exhaustion
+// surfaces as EMFILE process-wide, failing hash workers and the walker,
+// not only index loads. Bounded by argv for the one-shot CLI; acceptable
+// only because index selectors never reach the wire.
 func (ms *MetaStore) loadIndexShared(path string) (*Index, error) {
+	// The path stat is the comparison operand ("does this path still name
+	// the file we mapped?"); the stored identity comes from the mapped fd.
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
-	stat, _ := statForMemo(info)
+	if !info.Mode().IsRegular() {
+		return nil, errNotRegularFile(path)
+	}
+	stat := statForMemo(info)
 
 	ms.loadedMu.Lock()
 	defer ms.loadedMu.Unlock()
@@ -56,7 +72,6 @@ func (ms *MetaStore) loadIndexShared(path string) (*Index, error) {
 	if err != nil {
 		return nil, err
 	}
-	idx.Stat = stat
 	ms.loadedIndices[path] = idx
 	return idx, nil
 }

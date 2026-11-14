@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"unsafe"
 
 	"github.com/mattkeenan/dircachefilehash/pkg/format"
@@ -600,14 +601,22 @@ func CompositeEntryProcessor(processors ...EntryProcessor) EntryProcessor {
 	}
 }
 
+// errNotRegularFile is the shared rejection for a non-regular index path.
+// It must never wrap fs.ErrNotExist: LoadMainIndex answers not-found by
+// creating (truncating) the path.
+func errNotRegularFile(path string) error {
+	return fmt.Errorf("index file %q is not a regular file", path)
+}
+
 // loadIndexFromFileWithTracking opens, mmaps, validates and parses an
 // index file, returning a fresh *Index whose File holds one construction
-// ref. Callers either hand the Index to the read-only mmap memo (which
-// adopts ownership and DecRefs on drain) or DecRef themselves via
-// idx.File.DecRef when finished. Stat is left zero — the memo fills it
-// from its own os.Stat after this call returns.
+// ref. The contract is memo-only: loadIndexShared adopts that ref and
+// releases it on Close. idx.Stat is taken from the fstat of the fd that
+// was mapped, so the memo's identity describes the mapping it holds.
 func (ms *MetaStore) loadIndexFromFileWithTracking(filePath string) (*Index, error) {
-	file, err := os.Open(filePath) //nolint:gosec // G304: opens the repository own .dcfh index file; path derived from repo discovery, not external input
+	// O_NONBLOCK makes a FIFO open return instead of blocking (inside
+	// loadedMu); it is a no-op on regular files and the fd is only mmapped.
+	file, err := os.OpenFile(filePath, os.O_RDONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // G304: path is the repo's own .dcfh index or a user-supplied argv selector (RefTypeFile); never wire-supplied — RemoteHandler exposes only ServerInfo/ScanMetadata/HashFiles (pinned by task 32 step 5.15)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open index file %s: %w", filePath, err)
 	}
@@ -617,6 +626,11 @@ func (ms *MetaStore) loadIndexFromFileWithTracking(filePath string) (*Index, err
 		_ = file.Close()
 		return nil, fmt.Errorf("failed to stat file: %w", err)
 	}
+	if !stat.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, errNotRegularFile(filePath)
+	}
+	memoStat := statForMemo(stat)
 
 	if stat.Size() < int64(V2HeaderSize) {
 		_ = file.Close()
@@ -658,9 +672,7 @@ func (ms *MetaStore) loadIndexFromFileWithTracking(filePath string) (*Index, err
 		headerSize: hdrSize,
 		// Start with refCount=1 so existing error-cleanup DecRef paths
 		// (and the read-only mmap memo's drain in Close) reach 0 and
-		// trigger Cleanup. The construction ref is owned by whoever
-		// receives indexFile — for memo'd loads, the MetaStore; for
-		// direct callers like openFileRef, the returned closer.
+		// trigger Cleanup. The construction ref is owned by the memo.
 		refCount: 1,
 	}
 
@@ -709,7 +721,7 @@ func (ms *MetaStore) loadIndexFromFileWithTracking(filePath string) (*Index, err
 			heapFile.DecRef()
 			return nil, perr
 		}
-		return &Index{File: heapFile, Refs: refs}, nil
+		return &Index{File: heapFile, Refs: refs, Stat: memoStat}, nil
 	}
 
 	// Parse the entry region. The helper does not own indexFile; on error we
@@ -720,7 +732,7 @@ func (ms *MetaStore) loadIndexFromFileWithTracking(filePath string) (*Index, err
 		return nil, err
 	}
 
-	return &Index{File: indexFile, Refs: refs}, nil
+	return &Index{File: indexFile, Refs: refs, Stat: memoStat}, nil
 }
 
 // parseTrackedEntries walks the entry region of a tracking-loaded index and

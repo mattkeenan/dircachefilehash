@@ -5,10 +5,8 @@ package dircachefilehash
 // those bytes, and the stat identity used by the memo's invalidation
 // check.
 //
-// Lifetime: an Index holds one ref on its File. The owning code path
-// (the read-only mmap memo, or a one-shot load via openFileRef) is
-// responsible for the matching DecRef when the Index is no longer
-// needed — typically via release() during memo drain.
+// Lifetime: an Index holds one ref on its File, owned by the read-only
+// mmap memo and released via release() when Close drains it.
 type Index struct {
 	File *mmapIndexFile
 	Refs []binaryEntryRef

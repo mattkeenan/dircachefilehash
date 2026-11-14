@@ -4,6 +4,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -172,5 +174,125 @@ func TestStatusUsesSingleMainMapping(t *testing.T) {
 	ms.loadedMu.Unlock()
 	if orphans != 0 {
 		t.Errorf("Diff(main, fs-scan) produced %d orphan mappings; expected 0", orphans)
+	}
+}
+
+// copyIndexFixture copies the v4 main.idx written by setupMemoTestRepo
+// (the current writer always emits v4, so the load is mmap-backed) to a
+// standalone path outside .dcfh, for use as a RefTypeFile ref.
+func copyIndexFixture(t *testing.T, src string) string {
+	t.Helper()
+	data, err := os.ReadFile(src) //nolint:gosec // G304: test fixture path
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	dst := filepath.Join(t.TempDir(), "copy.idx")
+	if err := os.WriteFile(dst, data, 0600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	return dst
+}
+
+// TestOpenFileRefCloserKeepsMapping pins KD12 Part 1: running openFileRef's
+// closer must not release the mapping the memo still serves. Pointer and
+// counter checks only — a dereference after a release could fault.
+func TestOpenFileRefCloserKeepsMapping(t *testing.T) {
+	testDir := setupMemoTestRepo(t)
+	ms := NewMetaStore(testDir, testDir)
+	defer func() { _ = ms.Close() }()
+	path := copyIndexFixture(t, ms.IndexFile)
+
+	_, closer, err := OpenRef(context.Background(), ms, nil, IndexRef{Type: RefTypeFile, Path: path})
+	if err != nil {
+		t.Fatalf("OpenRef file: %v", err)
+	}
+	ms.loadedMu.Lock()
+	idx := ms.loadedIndices[path]
+	ms.loadedMu.Unlock()
+	if idx == nil || idx.File == nil {
+		t.Fatal("file ref not memoised")
+	}
+	if idx.File.heapBacked {
+		t.Fatal("fixture loaded heap-backed; the test needs a v4 mmap-backed index to be meaningful")
+	}
+
+	if err := closer(); err != nil {
+		t.Fatalf("closer: %v", err)
+	}
+	if rc := idx.File.RefCount(); rc <= 0 {
+		t.Errorf("closer released the mapping: refCount=%d", rc)
+	}
+	ms.loadedMu.Lock()
+	still := ms.loadedIndices[path]
+	ms.loadedMu.Unlock()
+	if still != idx {
+		t.Errorf("memo entry changed after closer: %p -> %p", idx, still)
+	}
+}
+
+// TestLoadIndexRejectsNonRegular covers both guards: the pre-open stat in
+// loadIndexShared and the fd check in loadIndexFromFileWithTracking. The
+// error must not read as not-found (LoadMainIndex would truncate).
+func TestLoadIndexRejectsNonRegular(t *testing.T) {
+	testDir := setupMemoTestRepo(t)
+	ms := NewMetaStore(testDir, testDir)
+	defer func() { _ = ms.Close() }()
+
+	check := func(t *testing.T, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("expected rejection, got nil")
+		}
+		if os.IsNotExist(err) {
+			t.Fatalf("rejection reads as not-found: %v", err)
+		}
+		if !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+
+	t.Run("dir_shared", func(t *testing.T) {
+		_, err := ms.loadIndexShared(t.TempDir())
+		check(t, err)
+	})
+	t.Run("devnull_shared", func(t *testing.T) {
+		_, err := ms.loadIndexShared(os.DevNull)
+		check(t, err)
+	})
+	t.Run("fifo_fd_guard", func(t *testing.T) {
+		fifo := filepath.Join(t.TempDir(), "fifo.idx")
+		if err := syscall.Mkfifo(fifo, 0600); err != nil {
+			t.Skipf("mkfifo: %v", err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := ms.loadIndexFromFileWithTracking(fifo)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			check(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("open of a FIFO blocked; O_NONBLOCK missing")
+		}
+	})
+}
+
+// TestLegacyIndexMemoSelfConsistent pins that the heap-transcode return
+// site also records Stat: otherwise every legacy load compares unequal
+// and is evicted and reloaded on each call.
+func TestLegacyIndexMemoSelfConsistent(t *testing.T) {
+	ms := trackingMetaStore()
+	defer func() { _ = ms.Close() }()
+	for i := range 3 {
+		if _, err := ms.loadIndexShared(goldenV3); err != nil {
+			t.Fatalf("load #%d: %v", i, err)
+		}
+	}
+	ms.loadedMu.Lock()
+	orphans := len(ms.orphanIndices)
+	ms.loadedMu.Unlock()
+	if orphans != 0 {
+		t.Errorf("legacy index re-loaded on unchanged file: %d orphans", orphans)
 	}
 }

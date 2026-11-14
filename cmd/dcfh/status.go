@@ -5,8 +5,6 @@ import (
 	"os"
 
 	"github.com/spf13/cobra"
-
-	dcfh "github.com/mattkeenan/dircachefilehash/pkg"
 )
 
 var statusCmd = &cobra.Command{
@@ -16,7 +14,8 @@ var statusCmd = &cobra.Command{
 
 Compares the current state of files with the last recorded state
 in the index. Shows files that have been modified, added, or deleted
-since the last update operation.
+since the last update operation. Equivalent to 'dcfh diff' and
+'dcfh diff main..filesystem' (byte-identical output).
 
 Filter flags (--name, --min-size, --start-date, --end-date, --mtime,
 --hash, …) narrow which changes are reported. Filters compose with
@@ -60,6 +59,8 @@ after the run, for ad-hoc browsing. It is TTY-only: ignored with
 		if err != nil {
 			return err
 		}
+		// Must stay: forwarding positionals to parseRefArgs would turn
+		// `dcfh status a.idx b.idx` into an unconfined two-ref diff.
 		if len(positionals) > 0 {
 			return fmt.Errorf("status accepts no positional arguments, got: %v", positionals)
 		}
@@ -75,65 +76,19 @@ after the run, for ad-hoc browsing. It is TTY-only: ignored with
 			return err
 		}
 
-		repo, err := dcfh.OpenRepo(ctx, metaDir)
-		if err != nil {
-			return fmt.Errorf("failed to open repository: %w", err)
-		}
-		defer func() { _ = repo.Close() }()
-
-		status, err := repo.Diff(ctx, dcfh.DiffRequest{
-			Options:      buildOptions(),
-			Prints:       prints,
-			Ignores:      ignores,
-			NoIgnoreFile: noIgnoreFile,
+		// status ≡ diff main..filesystem; the shared route makes the
+		// byte-identity structural.
+		return runDiffLike(ctx, diffLikeRequest{
+			left:         "main",
+			right:        "fs-scan",
+			prints:       prints,
+			ignores:      ignores,
+			noIgnoreFile: noIgnoreFile,
+			treeWanted:   state.interactiveTree,
+			envelope:     envelopeStatus,
+			repoRoot:     repoRoot,
+			metaDir:      metaDir,
 		})
-		if err != nil {
-			return err
-		}
-
-		relCwd, sinceStr, info, err := statusFraming(ctx, repo, repoRoot)
-		if err != nil {
-			return fmt.Errorf("failed to read repository info: %w", err)
-		}
-
-		format := getOutputFormat()
-		if format == OutputJSON {
-			fileCount := info.EntryCount
-			output := StatusOutput{
-				Repository: repoRoot,
-				WorkingDir: relCwd,
-				Modified:   status.Modified,
-				Added:      status.Added,
-				Deleted:    status.Deleted,
-				Summary: StatusSummary{
-					ModifiedCount: len(status.Modified),
-					AddedCount:    len(status.Added),
-					DeletedCount:  len(status.Deleted),
-					ModifiedBytes: status.ModifiedBytes,
-					AddedBytes:    status.AddedBytes,
-					DeletedBytes:  status.DeletedBytes,
-					HasChanges:    status.HasChanges(),
-					Since:         sinceStr,
-				},
-				IndexInfo: IndexInfo{
-					FileCount: fileCount,
-				},
-			}
-			outputJSON(output)
-			return nil
-		}
-
-		renderStatusHuman(os.Stdout, repoRoot, relCwd, sinceStr, status, info.EntryCount)
-
-		// Post-run interactive tree (TTY-only; inert with --json or when
-		// piped). status needs no core change — its path-sets are the
-		// ChangeSet labels directly (design KD3).
-		launchInteractiveTree(ctx, repo, "status", dcfh.ChangeSet{
-			Added:    status.Added,
-			Modified: status.Modified,
-			Deleted:  status.Deleted,
-		}, interactiveTreeWanted(state.interactiveTree))
-		return nil
 	},
 }
 

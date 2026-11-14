@@ -40,7 +40,7 @@ artefacts:
 
 ### From source
 
-Requires Go 1.25 or later on a Unix-like system (the tool uses `syscall.Stat_t`
+Requires Go 1.26 or later on a Unix-like system (the tool uses `syscall.Stat_t`
 and mmap, so it is Linux/Unix-only).
 
 ```bash

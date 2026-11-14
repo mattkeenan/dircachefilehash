@@ -35,12 +35,12 @@ func interactiveTreeWanted(flag bool) bool {
 // is best-effort: a tree-build or screen-init failure is reported to
 // stderr (sanitised) but never changes the command's exit status — the
 // underlying status/update already completed and printed its summary
-// (FR9). cs labels the tree's nodes.
-func launchInteractiveTree(ctx context.Context, repo dcfh.Repo, title string, cs dcfh.ChangeSet, show bool) {
+// (FR9). cs labels the tree's nodes; opts selects the tree source.
+func launchInteractiveTree(ctx context.Context, repo dcfh.Repo, title string, cs dcfh.ChangeSet, show bool, opts ...dcfh.TreeOption) {
 	if !show {
 		return
 	}
-	tree, err := repo.PostRunTree(ctx, cs)
+	tree, err := repo.PostRunTree(ctx, cs, opts...)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "interactive tree: %s\n", dcfh.SanitiseLabel(err.Error()))
 		return
@@ -48,6 +48,135 @@ func launchInteractiveTree(ctx context.Context, repo dcfh.Repo, title string, cs
 	if err := tui.Run(tree, tui.Options{Title: title, MinWidthForStats: interactiveStatsMinWidth}); err != nil {
 		fmt.Fprintf(os.Stderr, "%s\n", dcfh.SanitiseLabel(err.Error()))
 	}
+}
+
+// diffEnvelope selects the JSON shape runDiffLike emits.
+type diffEnvelope int
+
+const (
+	envelopeDiff   diffEnvelope = iota // {left, right, modified, added, deleted, summary}
+	envelopeStatus                     // StatusOutput
+)
+
+// diffLikeRequest carries everything status and diff share, so their
+// byte-identity on the canonical pair is structural rather than kept in
+// step by hand.
+type diffLikeRequest struct {
+	left, right  string
+	prints       []dcfh.FilterOptions
+	ignores      []dcfh.FilterOptions
+	noIgnoreFile bool
+	treeWanted   bool
+	envelope     diffEnvelope
+	repoRoot     string
+	metaDir      string
+}
+
+// runDiffLike opens the repo, runs the diff, renders the report and then,
+// best-effort, the interactive tree. It owns the repo's lifetime so the
+// tree always launches before repo.Close(): the TUI holds index-derived
+// labels for its whole session, and inverting the order would fault after
+// entering the alternate screen and leave the terminal raw.
+//
+// Argv-only invariant: left/right fall through to unconfined RefTypeFile
+// opens. Safe because they originate in os.Args; audit any caller sourcing
+// them from config, a request struct or the wire.
+func runDiffLike(ctx context.Context, req diffLikeRequest) error {
+	repo, err := dcfh.OpenRepo(ctx, req.metaDir)
+	if err != nil {
+		return fmt.Errorf("failed to open repository: %w", err)
+	}
+	defer func() { _ = repo.Close() }()
+
+	result, err := repo.DiffRefs(ctx, dcfh.DiffRefsRequest{
+		Options:      buildOptions(),
+		Left:         req.left,
+		Right:        req.right,
+		Prints:       req.prints,
+		Ignores:      req.ignores,
+		NoIgnoreFile: req.noIgnoreFile,
+	})
+	if err != nil {
+		return err
+	}
+
+	// DiffRefs is the single selector error surface; a parse failure here
+	// just falls back to the generic renderer.
+	leftRef, lerr := dcfh.ParseIndexRef(req.metaDir, req.left)
+	rightRef, rerr := dcfh.ParseIndexRef(req.metaDir, req.right)
+	canonical := lerr == nil && rerr == nil && leftRef.Type == dcfh.RefTypeMain && rightRef.Type == dcfh.RefTypeFsScan
+	statusShape := req.envelope == envelopeStatus
+
+	if statusShape || canonical {
+		if err := renderStatusLike(ctx, repo, req, result, statusShape); err != nil {
+			return err
+		}
+	} else if getOutputFormat() == OutputJSON {
+		outputDiffJSON(displayLabel(req.left), displayLabel(req.right), result)
+	} else {
+		renderDiffHuman(os.Stdout, displayLabel(req.left), displayLabel(req.right), result)
+	}
+
+	cs := dcfh.ChangeSet{Added: result.Added, Modified: result.Modified, Deleted: result.Deleted}
+	if statusShape {
+		// status's tree is byte-identical to before: merged-index source,
+		// tombstones supply deleted sizes.
+		launchInteractiveTree(ctx, repo, "status", cs, interactiveTreeWanted(req.treeWanted))
+		return nil
+	}
+	var opts []dcfh.TreeOption
+	if rerr == nil {
+		opts = append(opts, dcfh.WithTreeRef(rightRef))
+	}
+	// The right ref has no entry for a deleted path, so its size rides the
+	// ChangeSet. The title names both sides: with fs-scan on the left,
+	// on-disk-only files show as Deleted.
+	cs.DeletedSizes = result.DeletedSizes
+	title := displayLabel(req.left) + " -> " + displayLabel(req.right)
+	launchInteractiveTree(ctx, repo, title, cs, interactiveTreeWanted(req.treeWanted), opts...)
+	return nil
+}
+
+// renderStatusLike renders the canonical (main, fs-scan) pair in status's
+// framing. statusJSON picks the StatusOutput envelope over the diff one.
+func renderStatusLike(ctx context.Context, repo dcfh.Repo, req diffLikeRequest, result *dcfh.StatusResult, statusJSON bool) error {
+	if getOutputFormat() == OutputJSON && !statusJSON {
+		outputDiffJSON(displayLabel(req.left), displayLabel(req.right), result)
+		return nil
+	}
+	relCwd, sinceStr, info, err := statusFraming(ctx, repo, req.repoRoot)
+	if err != nil {
+		return fmt.Errorf("failed to read repository info: %w", err)
+	}
+	if getOutputFormat() == OutputJSON {
+		outputJSON(StatusOutput{
+			Repository: req.repoRoot,
+			WorkingDir: relCwd,
+			Modified:   result.Modified,
+			Added:      result.Added,
+			Deleted:    result.Deleted,
+			Summary: StatusSummary{
+				ModifiedCount: len(result.Modified),
+				AddedCount:    len(result.Added),
+				DeletedCount:  len(result.Deleted),
+				ModifiedBytes: result.ModifiedBytes,
+				AddedBytes:    result.AddedBytes,
+				DeletedBytes:  result.DeletedBytes,
+				HasChanges:    result.HasChanges(),
+				Since:         sinceStr,
+			},
+			IndexInfo: IndexInfo{FileCount: info.EntryCount},
+		})
+		return nil
+	}
+	renderStatusHuman(os.Stdout, req.repoRoot, relCwd, sinceStr, result, info.EntryCount)
+	return nil
+}
+
+// displayLabel is the user-facing spelling of a selector: alias-folded,
+// then sanitised so a hostile path cannot reach the terminal raw.
+func displayLabel(sel string) string {
+	return dcfh.SanitiseLabel(dcfh.CanonicalName(sel))
 }
 
 // Output structures for JSON
@@ -206,11 +335,8 @@ func findDcfhRepo() (string, string, error) {
 }
 
 // renderStatusHuman renders a StatusResult in the long-standing dcfh-status
-// format. Shared between `dcfh status` and `dcfh diff main fs-scan` so the
-// two paths are byte-identical on the canonical case.
-//
-// repoRoot/relCwd/sinceStr/fileCount are status-specific framing values;
-// callers driving non-status diffs should use renderDiffHuman instead.
+// format, used whenever the parsed refs are (main, fs-scan). Entry paths
+// are sanitised: they may come from an arbitrary index file.
 func renderStatusHuman(w io.Writer, repoRoot, relCwd, sinceStr string, sr *dcfh.StatusResult, fileCount int) {
 	fmt.Fprintf(w, "On branch main\n")
 	if relCwd != "" {
@@ -234,7 +360,7 @@ func renderStatusHuman(w io.Writer, repoRoot, relCwd, sinceStr string, sr *dcfh.
 		fmt.Fprintln(w, "  (use \"dcfh update\" to update the index)")
 		fmt.Fprintln(w)
 		for _, path := range sr.Modified {
-			fmt.Fprintf(w, "\tmodified:   %s\n", path)
+			fmt.Fprintf(w, "\tmodified:   %s\n", dcfh.SanitiseLabel(path))
 		}
 		fmt.Fprintln(w)
 	}
@@ -244,7 +370,7 @@ func renderStatusHuman(w io.Writer, repoRoot, relCwd, sinceStr string, sr *dcfh.
 		fmt.Fprintln(w, "  (use \"dcfh update\" to include in what will be committed)")
 		fmt.Fprintln(w)
 		for _, path := range sr.Added {
-			fmt.Fprintf(w, "\t%s\n", path)
+			fmt.Fprintf(w, "\t%s\n", dcfh.SanitiseLabel(path))
 		}
 		fmt.Fprintln(w)
 	}
@@ -254,7 +380,7 @@ func renderStatusHuman(w io.Writer, repoRoot, relCwd, sinceStr string, sr *dcfh.
 		fmt.Fprintln(w, "  (use \"dcfh update\" to update the index)")
 		fmt.Fprintln(w)
 		for _, path := range sr.Deleted {
-			fmt.Fprintf(w, "\tdeleted:    %s\n", path)
+			fmt.Fprintf(w, "\tdeleted:    %s\n", dcfh.SanitiseLabel(path))
 		}
 		fmt.Fprintln(w)
 	}
@@ -270,9 +396,9 @@ func renderStatusHuman(w io.Writer, repoRoot, relCwd, sinceStr string, sr *dcfh.
 		sinceSuffix)
 }
 
-// renderDiffHuman renders a StatusResult as a generic two-sided diff.
-// Used by `dcfh diff` for any combination other than (main, fs-scan), which
-// routes through renderStatusHuman to preserve dcfh-status output.
+// renderDiffHuman renders a StatusResult as a generic two-sided diff, for
+// any parsed pair other than (main, fs-scan). Labels arrive already
+// sanitised (displayLabel); entry paths are sanitised here.
 func renderDiffHuman(w io.Writer, leftLabel, rightLabel string, sr *dcfh.StatusResult) {
 	fmt.Fprintf(w, "Diff: %s -> %s\n", leftLabel, rightLabel)
 	fmt.Fprintln(w)
@@ -285,21 +411,21 @@ func renderDiffHuman(w io.Writer, leftLabel, rightLabel string, sr *dcfh.StatusR
 	if len(sr.Modified) > 0 {
 		fmt.Fprintf(w, "Modified (%d, %s):\n", len(sr.Modified), formatFileSize(sr.ModifiedBytes))
 		for _, path := range sr.Modified {
-			fmt.Fprintf(w, "\tmodified:   %s\n", path)
+			fmt.Fprintf(w, "\tmodified:   %s\n", dcfh.SanitiseLabel(path))
 		}
 		fmt.Fprintln(w)
 	}
 	if len(sr.Added) > 0 {
 		fmt.Fprintf(w, "Added on %s (%d, %s):\n", rightLabel, len(sr.Added), formatFileSize(sr.AddedBytes))
 		for _, path := range sr.Added {
-			fmt.Fprintf(w, "\tadded:      %s\n", path)
+			fmt.Fprintf(w, "\tadded:      %s\n", dcfh.SanitiseLabel(path))
 		}
 		fmt.Fprintln(w)
 	}
 	if len(sr.Deleted) > 0 {
 		fmt.Fprintf(w, "Missing on %s (%d, %s):\n", rightLabel, len(sr.Deleted), formatFileSize(sr.DeletedBytes))
 		for _, path := range sr.Deleted {
-			fmt.Fprintf(w, "\tdeleted:    %s\n", path)
+			fmt.Fprintf(w, "\tdeleted:    %s\n", dcfh.SanitiseLabel(path))
 		}
 		fmt.Fprintln(w)
 	}
@@ -333,8 +459,7 @@ func outputDiffJSON(left, right string, sr *dcfh.StatusResult) {
 }
 
 // statusFraming derives the status-style framing values (working-dir relative
-// to repo root, "since" timestamp from main.idx). Used by `dcfh status` and
-// by the byte-equivalent (main, fs-scan) branch of `dcfh diff`.
+// to repo root, "since" timestamp from main.idx) for renderStatusLike.
 func statusFraming(ctx context.Context, repo dcfh.Repo, repoRoot string) (relCwd, sinceStr string, info *dcfh.RepoInfo, err error) {
 	cwd, _ := os.Getwd()
 	relCwd, _ = filepath.Rel(repoRoot, cwd)

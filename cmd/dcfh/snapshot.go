@@ -361,7 +361,12 @@ argument to compare the most recent snapshot of any tag.
 Examples:
   dcfh snapshot status                       # latest snapshot vs main.idx
   dcfh snapshot status monthly               # latest "monthly" snapshot vs main.idx
-  dcfh snapshot status monthly --vs fs-scan  # latest "monthly" snapshot vs filesystem`,
+  dcfh snapshot status monthly --vs filesystem   # latest "monthly" snapshot vs filesystem
+  dcfh snapshot status monthly --vs snapshot:q1  # two snapshots
+
+--vs accepts main, cache, cache+main, fs-scan (alias filesystem) or
+snapshot:<id-or-tag>; arbitrary index paths are not accepted here (use
+dcfh diff).`,
 	Args: cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		ctx := cmd.Context()
@@ -391,11 +396,8 @@ Examples:
 		}
 
 		right := snapshotStatusVs
-		if right == "" {
-			right = "main"
-		}
-		if right != "main" && right != "fs-scan" {
-			return fmt.Errorf("--vs must be 'main' or 'fs-scan', got %q", right)
+		if err := checkVsRef(metaDir, right); err != nil {
+			return err
 		}
 
 		left := "snapshot:" + idOrTag
@@ -409,13 +411,33 @@ Examples:
 		}
 
 		if getOutputFormat() == OutputJSON {
-			outputDiffJSON(left, right, result)
+			outputDiffJSON(displayLabel(left), displayLabel(right), result)
 			return nil
 		}
 
-		renderDiffHuman(os.Stdout, left, right, result)
+		renderDiffHuman(os.Stdout, displayLabel(left), displayLabel(right), result)
 		return nil
 	},
+}
+
+// vsVocabulary is the --vs allow-list, by resolved ref type. It is a
+// positive list rather than "reject RefTypeFile": a scan- selector is
+// filepath.Join'd under MetaDir, and Join cleans '..', so it can resolve
+// outside MetaDir through a gate meant to be vocabulary-only.
+var vsVocabulary = map[string]bool{
+	dcfh.RefTypeMain:      true,
+	dcfh.RefTypeCache:     true,
+	dcfh.RefTypeCacheMain: true,
+	dcfh.RefTypeFsScan:    true,
+	dcfh.RefTypeSnapshot:  true,
+}
+
+func checkVsRef(metaDir, sel string) error {
+	ref, err := dcfh.ParseIndexRef(metaDir, sel)
+	if err != nil || !vsVocabulary[ref.Type] {
+		return fmt.Errorf("--vs %q is not a recognised ref: use main, cache, cache+main, fs-scan (or filesystem), or snapshot:<id-or-tag>", sel)
+	}
+	return nil
 }
 
 func init() {
@@ -438,5 +460,5 @@ func init() {
 	snapshotForgetCmd.Flags().IntVarP(&forgetKeepMonthly, "keep-monthly", "m", 0, "number of monthly snapshots to keep")
 	snapshotForgetCmd.Flags().IntVarP(&forgetKeepYearly, "keep-yearly", "y", 0, "number of yearly snapshots to keep")
 
-	snapshotStatusCmd.Flags().StringVar(&snapshotStatusVs, "vs", "main", "compare against: main | fs-scan")
+	snapshotStatusCmd.Flags().StringVar(&snapshotStatusVs, "vs", "main", "compare against: main | cache | cache+main | fs-scan | filesystem | snapshot:<id-or-tag>")
 }

@@ -17,10 +17,11 @@ const (
 	cmdStatus = "status"
 	cmdUpdate = "update"
 	cmdDupes  = "dupes"
+	cmdDiff   = "diff"
 )
 
-// flagInteractiveTree is the per-command (status/update) toggle for the
-// post-run gdu-style interactive tree viewer.
+// flagInteractiveTree is the per-command (status/update/diff) toggle for
+// the post-run gdu-style interactive tree viewer.
 const flagInteractiveTree = "interactive-tree"
 
 // filterFlagsState is the per-segment state populated by the registry
@@ -56,8 +57,8 @@ type filterFlagsState struct {
 	ignoreHardlinks bool
 	fsDedupe        bool
 
-	// status/update segment-zero-only toggle: open the post-run
-	// interactive tree viewer (TTY-only; see status.go/update.go guard).
+	// status/update/diff segment-zero-only toggle: open the post-run
+	// interactive tree viewer (TTY-only; see interactiveTreeWanted).
 	interactiveTree bool
 }
 
@@ -98,7 +99,7 @@ var cmdFlagRegistry = []cmdFlagGroup{
 		},
 	},
 	{
-		commands:   []string{cmdStatus, cmdUpdate},
+		commands:   []string{cmdStatus, cmdUpdate, cmdDiff},
 		perSegment: false,
 		register: func(fs *pflag.FlagSet, state *filterFlagsState) {
 			fs.BoolVar(&state.interactiveTree, flagInteractiveTree, false,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 )
@@ -194,8 +195,8 @@ func (r *repoCore) configureFilters(prints, ignores []FilterOptions, legacyFilte
 
 	var restores []func()
 	rollback := func() {
-		for i := len(restores) - 1; i >= 0; i-- {
-			restores[i]()
+		for _, restore := range slices.Backward(restores) {
+			restore()
 		}
 	}
 
@@ -218,21 +219,22 @@ func (r *repoCore) configureFilters(prints, ignores []FilterOptions, legacyFilte
 	return pred, rollback, nil
 }
 
+// Diff is DiffRefs over the default (main, fs-scan) pair — status.
 func (r *repoCore) Diff(ctx context.Context, req DiffRequest) (*StatusResult, error) {
-	flags := req.Options.toFlags()
-	// Paths are intentionally unused in the current Status pipeline; it
-	// always diffs the whole tree. Keep the field on the request for
-	// future use (Phase 1b+).
-	_ = req.Paths
-	pred, cleanup, err := r.configureFilters(req.Prints, req.Ignores, req.Filter, req.NoIgnoreFile)
-	if err != nil {
-		return nil, err
-	}
-	defer cleanup()
-	return runStatus(ctx, r.ms, r.scanRun(), flags, pred)
+	return r.DiffRefs(ctx, DiffRefsRequest{
+		Options:      req.Options,
+		Prints:       req.Prints,
+		Ignores:      req.Ignores,
+		NoIgnoreFile: req.NoIgnoreFile,
+		Filter:       req.Filter,
+	})
 }
 
+// DiffRefs compares two selector-named refs. With -v it attaches a
+// CleanStatus snapshot of the repo's index files; that field describes the
+// repo, not the compared pair.
 func (r *repoCore) DiffRefs(ctx context.Context, req DiffRefsRequest) (*StatusResult, error) {
+	defer VerboseEnter()()
 	flags := req.Options.toFlags()
 	_ = r.applyConfigOverrides(flags)
 	left := req.Left
@@ -256,7 +258,16 @@ func (r *repoCore) DiffRefs(ctx context.Context, req DiffRefsRequest) (*StatusRe
 		return nil, err
 	}
 	defer cleanup()
-	return Diff(ctx, r.ms, r.scanRun(), leftRef, rightRef, pred)
+	result, err := Diff(ctx, r.ms, r.scanRun(), leftRef, rightRef, pred)
+	if err != nil {
+		return nil, err
+	}
+	if verbose, exists := flags["v"]; exists && verbose != "" {
+		if level, atoiErr := strconv.Atoi(verbose); atoiErr == nil && level > 0 {
+			result.CleanStatus = collectCleanStatus(r.ms)
+		}
+	}
+	return result, nil
 }
 
 func (r *repoCore) Apply(ctx context.Context, req ApplyRequest) (*UpdateResult, error) {
@@ -319,16 +330,31 @@ func (r *repoCore) Apply(ctx context.Context, req ApplyRequest) (*UpdateResult, 
 	return res, nil
 }
 
-// PostRunTree builds the read-only interactive-tree view from the
-// post-run merged index (an mmap index read, not a filesystem walk) and
-// labels live entries via cs. See the Repo interface for the wireRepo
-// scoping caveat.
-func (r *repoCore) PostRunTree(_ context.Context, cs ChangeSet) (*Tree, error) {
-	merged, err := r.ms.LoadMergedMainCacheIndex()
+// PostRunTree builds the read-only interactive-tree view from an index
+// read and labels live entries via cs. See the Repo interface for the
+// wireRepo scoping caveat.
+//
+// It stays "an mmap index read, not a filesystem walk" because fs-scan is
+// mapped to cache+main and the scan run is nil: a ref that would walk is
+// an error, not a second scan plus a cache.idx rename. That is also what
+// keeps the tree off the wire for a wireRepo — the walker is never used.
+func (r *repoCore) PostRunTree(ctx context.Context, cs ChangeSet, opts ...TreeOption) (*Tree, error) {
+	cfg := treeConfig{ref: IndexRef{Type: RefTypeCacheMain}}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	ref := cfg.ref
+	if ref.Type == RefTypeFsScan {
+		ref = IndexRef{Type: RefTypeCacheMain}
+	}
+	if ref.Type == RefTypeFsScan {
+		return nil, fmt.Errorf("tree view: fs-scan cannot be a tree source")
+	}
+	sl, _, err := openRefSkiplist(ctx, r.ms, nil, ref)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load index for tree view: %w", err)
 	}
-	return BuildTree(merged, cs), nil
+	return BuildTree(sl, cs), nil
 }
 
 func (r *repoCore) Groups(ctx context.Context, req GroupsRequest) ([]DuplicateGroup, error) {

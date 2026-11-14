@@ -29,14 +29,28 @@ const (
 	RefTypeSnapshot  = "snapshot"
 )
 
+// CanonicalName folds selector aliases to their canonical spelling for
+// display: "filesystem" becomes "fs-scan". Everything else — file paths,
+// snapshot tags — passes through verbatim; paths are never cleaned and
+// tags never resolved. Labels built from it still need SanitiseLabel.
+func CanonicalName(sel string) string {
+	if sel == "filesystem" {
+		return RefTypeFsScan
+	}
+	return sel
+}
+
 // OpenRef dispatches on ref.Type and returns a path-sorted iterator backed
-// by the resolved data, plus a closer that releases any resources held for
-// the duration of the iteration.
+// by the resolved data, plus a closer. Every arm is memo-backed, so the
+// closer is a no-op; it is retained for signature compatibility.
+//
+// Lifetime invariant: nothing derived from an OpenRef iterator (entry
+// paths are zero-copy strings into the mapping) may outlive the owning
+// MetaStore's Close, except values the engine has explicitly cloned
+// (Diff's return). Never call skiplistWrapper.DecRef on a memoised
+// skiplist: it unmaps underneath the memo.
 //
 // The returned iterator is safe to drive directly with hwangLin.
-// Callers MUST invoke the closer when done — for in-memory skiplists owned
-// by ms this is a no-op; for ad-hoc mmap'd files (snapshot/file/scan) the
-// closer DecRefs the underlying mapping.
 //
 // fs-scan is a side-effecting case: opening it triggers a Status-style
 // pipeline run that refreshes cache.idx, after which the iterator exposes
@@ -44,101 +58,93 @@ const (
 // design — every fs-scan banks its hashing work, regardless of which Diff
 // caller asked for it.
 func OpenRef(ctx context.Context, ms *MetaStore, sr *ScanRun, ref IndexRef) (BinaryEntryIterator, func() error, error) {
+	sl, name, err := openRefSkiplist(ctx, ms, sr, ref)
+	if err != nil {
+		return nil, nil, err
+	}
+	return NewBinaryEntrySkiplistIterator(ctx, sl, name), noopCloser, nil
+}
+
+// openRefSkiplist is OpenRef's core: it resolves ref to a memo-backed
+// skiplist and the iterator name. It returns no closer — the memo owns
+// every mapping until Close, and a DecRef here would unmap underneath it.
+// The OpenRef lifetime invariant applies to everything it returns.
+func openRefSkiplist(ctx context.Context, ms *MetaStore, sr *ScanRun, ref IndexRef) (*skiplistWrapper, string, error) {
 	switch ref.Type {
 	case RefTypeMain:
 		sl, err := ms.LoadMainIndex()
 		if err != nil {
-			return nil, nil, fmt.Errorf("OpenRef main: %w", err)
+			return nil, "", fmt.Errorf("OpenRef main: %w", err)
 		}
-		return NewBinaryEntrySkiplistIterator(ctx, sl, "main"), noopCloser, nil
+		return sl, "main", nil
 
 	case RefTypeCache:
 		sl, err := ms.loadCacheIndex()
 		if err != nil {
-			return nil, nil, fmt.Errorf("OpenRef cache: %w", err)
+			return nil, "", fmt.Errorf("OpenRef cache: %w", err)
 		}
-		return NewBinaryEntrySkiplistIterator(ctx, sl, "cache"), noopCloser, nil
+		return sl, "cache", nil
 
 	case RefTypeCacheMain:
 		sl, err := ms.LoadMergedMainCacheIndex()
 		if err != nil {
-			return nil, nil, fmt.Errorf("OpenRef cache+main: %w", err)
+			return nil, "", fmt.Errorf("OpenRef cache+main: %w", err)
 		}
-		return NewBinaryEntrySkiplistIterator(ctx, sl, "cache+main"), noopCloser, nil
+		return sl, "cache+main", nil
 
 	case RefTypeFile, RefTypeScan:
-		return openFileRef(ctx, ms, ref)
+		return openFileRef(ms, ref)
 
 	case RefTypeSnapshot:
-		return openSnapshotRef(ctx, ms, ref)
+		return openSnapshotRef(ms, ref)
 
 	case RefTypeFsScan:
-		return openFsScanRef(ctx, ms, sr)
+		merged, err := ms.refreshFsScanCache(ctx, sr)
+		if err != nil {
+			return nil, "", fmt.Errorf("OpenRef fs-scan: %w", err)
+		}
+		// The cache write is a structural property of opening fs-scan:
+		// every scan banks its hashing work into cache.idx.
+		return merged, "fs-scan", nil
 
 	default:
-		return nil, nil, fmt.Errorf("OpenRef: unknown ref type %q", ref.Type)
+		return nil, "", fmt.Errorf("OpenRef: unknown ref type %q", ref.Type)
 	}
 }
 
-// openFileRef opens an arbitrary .idx file (or a scan-<id>.idx) as an
-// iterator. The returned closer DecRefs the mmap so the file descriptor
-// and mapping are released when the caller finishes iterating.
-func openFileRef(ctx context.Context, ms *MetaStore, ref IndexRef) (BinaryEntryIterator, func() error, error) {
-	idx, err := ms.loadIndexFromFileWithTracking(ref.Path)
+// openFileRef opens an arbitrary .idx file (or a scan-<id>.idx) through
+// the read-only mmap memo, which owns the mapping until Close. ref.Path is
+// the memo key verbatim — it is never normalised.
+func openFileRef(ms *MetaStore, ref IndexRef) (*skiplistWrapper, string, error) {
+	idx, err := ms.loadIndexShared(ref.Path)
 	if err != nil {
-		return nil, nil, fmt.Errorf("OpenRef %s %s: %w", ref.Type, ref.Path, err)
+		return nil, "", fmt.Errorf("OpenRef %s %s: %w", ref.Type, ref.Path, err)
 	}
 	name := ref.Type
 	if ref.ScanID != "" {
 		name = "scan-" + ref.ScanID
 	}
-	sl := buildSkiplistFromRefs(idx.Refs, ContextForIndexBasename(filepath.Base(ref.Path)))
-	// Capture only the mmap handle into the closer so the parsed Refs
-	// slice can be GC'd as soon as buildSkiplistFromRefs returns.
-	mmap := idx.File
-	closer := func() error {
-		if mmap != nil {
-			mmap.DecRef()
-		}
-		return nil
-	}
-	return NewBinaryEntrySkiplistIterator(ctx, sl, name), closer, nil
+	return buildSkiplistFromRefs(idx.Refs, ContextForIndexBasename(filepath.Base(ref.Path))), name, nil
 }
 
-// openSnapshotRef resolves a snapshot's main.idx file and opens it as an
-// iterator. SnapshotID may be either an exact ID (timestamp form) or a tag;
-// tag lookups return the most recent matching snapshot.
-//
-// Goes through the read-only mmap memo, so repeated `dcfh snapshot status`
-// calls against the same snapshot in one process share a single mapping.
-// The memo owns lifetime; the returned closer is a no-op.
-func openSnapshotRef(ctx context.Context, ms *MetaStore, ref IndexRef) (BinaryEntryIterator, func() error, error) {
+// openSnapshotRef resolves a snapshot's main.idx through the memo, so
+// repeated `dcfh snapshot status` calls against one snapshot share a
+// single mapping. SnapshotID may be an exact ID or a tag; tag lookups
+// return the most recent matching snapshot.
+func openSnapshotRef(ms *MetaStore, ref IndexRef) (*skiplistWrapper, string, error) {
 	if ref.SnapshotID == "" {
-		return nil, nil, fmt.Errorf("OpenRef snapshot: SnapshotID is required")
+		return nil, "", fmt.Errorf("OpenRef snapshot: SnapshotID is required")
 	}
 	id, err := ResolveSnapshotID(ms.MetaDir, ref.SnapshotID)
 	if err != nil {
-		return nil, nil, fmt.Errorf("OpenRef snapshot %q: %w", ref.SnapshotID, err)
+		return nil, "", fmt.Errorf("OpenRef snapshot %q: %w", ref.SnapshotID, err)
 	}
 	path := filepath.Join(ms.MetaDir, "snapshots", id, "main.idx")
 	idx, err := ms.loadIndexShared(path)
 	if err != nil {
-		return nil, nil, fmt.Errorf("OpenRef snapshot %s: %w", id, err)
+		return nil, "", fmt.Errorf("OpenRef snapshot %s: %w", id, err)
 	}
-	sl := buildSkiplistFromRefs(idx.Refs, MainContext)
-	return NewBinaryEntrySkiplistIterator(ctx, sl, "snapshot-"+id), noopCloser, nil
-}
-
-// openFsScanRef materialises the live filesystem as a cache+main iterator.
-// The cache write is a structural property of opening fs-scan — every
-// scan banks its hashing work into cache.idx — so callers driving Diff
-// over fs-scan never have to think about cache lifecycle.
-func openFsScanRef(ctx context.Context, ms *MetaStore, sr *ScanRun) (BinaryEntryIterator, func() error, error) {
-	merged, err := ms.refreshFsScanCache(ctx, sr)
-	if err != nil {
-		return nil, nil, fmt.Errorf("OpenRef fs-scan: %w", err)
-	}
-	return NewBinaryEntrySkiplistIterator(ctx, merged, "fs-scan"), noopCloser, nil
+	return buildSkiplistFromRefs(idx.Refs, MainContext), "snapshot-" + id, nil
 }
 
 func buildSkiplistFromRefs(refs []binaryEntryRef, ctx string) *skiplistWrapper {

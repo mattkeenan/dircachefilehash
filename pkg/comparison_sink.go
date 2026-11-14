@@ -29,6 +29,10 @@ const (
 // re-hashing when metadata indicates a change but a previous run already
 // hashed the new bytes (cache.idx serves as that lookup for the Delta
 // caller). Pass nil for the Canonical case.
+//
+// record's path strings are not cloned: UpdateResult's Added/Modified/
+// Deleted/DeletedSizes alias the main/cache mappings and must not outlive
+// MetaStore.Close — unlike a DiffRefs result, which Diff detaches.
 type scanWriteSink struct {
 	hashLookup *skiplistWrapper
 	policy     scanWritePolicy
@@ -286,6 +290,10 @@ func (s *diffComparisonSink) recordDeleted(entry BinaryEntryInterface) error {
 	size, _ := entry.FileSize()
 	s.result.Deleted = append(s.result.Deleted, path)
 	s.result.DeletedBytes += size
+	if s.result.DeletedSizes == nil {
+		s.result.DeletedSizes = make(map[string]int64)
+	}
+	s.result.DeletedSizes[path] = size
 	return nil
 }
 

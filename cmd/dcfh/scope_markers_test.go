@@ -191,22 +191,23 @@ func TestResolveScopes_DupesCmdFlagsAndPositionals(t *testing.T) {
 	}
 }
 
-// TestResolveScopes_PersistentFlagInTailSegment asserts that root
-// persistent flags parse anywhere in the argv, not just inside
-// segment zero — accepted syntactically without erroring. Tail
-// segments bind to throwaways, so the value is discarded; only
-// segment-zero appearances flow through to the package globals.
+// TestResolveScopes_PersistentFlagInTailSegment asserts that a root
+// persistent flag in a tail segment is rejected rather than silently
+// discarded (tail segments bind to throwaways, so it could never take
+// effect — and --meta-dir there would mean operating on the wrong repo).
 func TestResolveScopes_PersistentFlagInTailSegment(t *testing.T) {
 	saved := flagVerbose
 	flagVerbose = 0
 	defer func() { flagVerbose = saved }()
 
-	_, _, _, _, _, err := resolveScopes(
-		[]string{"--ignore", "--name", "*.tmp", "--verbose"},
-		cmdStatus,
-	)
-	if err != nil {
-		t.Fatalf("resolveScopes: %v", err)
+	for _, flag := range []string{"--verbose", "--meta-dir=/elsewhere"} {
+		_, _, _, _, _, err := resolveScopes(
+			[]string{"--ignore", "--name", "*.tmp", flag},
+			cmdStatus,
+		)
+		if err == nil || !strings.Contains(err.Error(), "must precede the first --print/--ignore marker") {
+			t.Errorf("%s in a tail segment: err=%v, want rejection", flag, err)
+		}
 	}
 	if flagVerbose != 0 {
 		t.Errorf("flagVerbose=%d; tail-segment --verbose should not write through, want 0", flagVerbose)

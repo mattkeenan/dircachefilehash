@@ -81,7 +81,7 @@
 // change without notice. External consumers should restrict themselves to:
 //
 //   - [Repo] / [SnapshotRepo] / [ConfigRepo] and their request/response
-//     types ([DiffRequest], [ApplyRequest], [GroupsRequest], [FilterRequest],
+//     types ([DiffRequest], [DiffRefsRequest], [ApplyRequest], [GroupsRequest], [FilterRequest],
 //     [StatusResult], [UpdateResult], [DuplicateGroup], etc.).
 //   - [MetaStore] and its public methods (Status, Update,
 //     FindDuplicates, snapshot operations).
