@@ -4,6 +4,24 @@ Per-task record of changes to dircachefilehash, maintained through the CWF workf
 
 Pre-CWF history — organised by release version under Keep a Changelog / Semantic Versioning, plus the earlier rejected-design log — is preserved in [`docs/changelog-old.md`](docs/changelog-old.md).
 
+## Task 33: Discovery — dcfh update RSS memory usage
+
+### Status: Complete (2026-11-14, 1 day; estimate 1–2 days). Top-level discovery task; no decomposition signals.
+### Impact: No product change. Explains the multi-GB RSS of `dcfh update` on a 570 MB `main.idx` (2.25M entries): incremental peak 4.2× index size, fresh 2.2×. Six ranked fixes are now in BACKLOG.
+
+### Changes
+- `implementation-guide/33-…/tools/rssprobe.go` (`//go:build ignore`): an RSS and pprof harness. It generates a synthetic repo, saves and restores meta dirs, samples `/proc` with live pprof, attributes RSS against smaps and MemStats, and guards the test bed.
+
+### Notable
+- Peak attribution (multiples of index size):
+  - retained read-only mappings 2.0×
+  - idle heap 1.1–1.3×
+  - skiplist keys 0.44× and nodes 0.38×
+  - Refs 0.07×
+- `Stats()` reloading the new index after update causes most of the fresh peak and the final incremental spike.
+- Found a bug: the global `--meta-dir` is ignored by `update`, `status`, `diff` and `dupes` (`DisableFlagParsing`). It wrote the read-only test bed during measurement; the originals were restored exactly from verified saves. The BACKLOG entry is Very High.
+- BACKLOG: new fix entries, plus a rule that sorted-ref views are used only by read-only consumers, chosen by an access mode the caller declares. The MADV_COLD entry is folded into "Release or drop-behind retained read-only index mappings".
+
 ## Task 32: Unify status onto the generic diff engine
 
 ### Status: Complete (completed 2026-11-14, planning opened 2026-08-12; implementation and testing ran in about two sessions against the `<1 day` estimate, so it overran). Top-level feature. It met 3 of the decomposition signals, but was kept as one task because the concerns land in a single route.

@@ -374,24 +374,6 @@ Three near-identical byte-size formatters exist: FormatHumanSize (pkg/human_size
 
 NOT a no-op: the two private copies use a divide-loop while FormatHumanSize uses bits.Len64. Verify output parity across the 1024-boundary (e.g. 1023/1024/1048575/1048576) BEFORE collapsing, since the two algorithms can differ at power-of-1024 edges.
 
-## Task: Consider MADV_COLD for retained read-only index mappings
-
-### Task-Type: chore
-### Priority: Low
-### Identified in: Task 32 planning
-
-Speculative memory-footprint lever; do not action without profiling evidence.
-
-Read-only index mappings (`unix.Mmap(..., PROT_READ, MAP_PRIVATE)`, pkg/index.go:626) are retained by the loadIndexShared memo until MetaStore.Close. Their pages are clean and file-backed, so the kernel can already evict them under pressure with no writeback and no swap — they inflate RSS but are not real memory pressure.
-
-If profiling ever shows this mattering, `MADV_COLD` (Linux 5.4+) deactivates the pages so reclaim prefers them, without unmapping or invalidating anything. `MADV_PAGEOUT` is the more aggressive sibling.
-
-Do NOT use `MADV_DONTNEED`: the zero-copy layout means `binaryEntryRef` holds an offset into the mapping and `RelativePath()` dereferences it on demand, potentially long after parsing. Advising a region away would require proving no live ref points into it, and would convert later dereferences into major faults — the opposite of what the mmap design buys. MADV_COLD needs no such proof.
-
-Expected value is low: clean file-backed pages are already the kernel first eviction candidates, so this mostly tells it something it knows.
-
-Better lever if memory ever becomes a real problem: the parsed `Refs` slice (`[]binaryEntryRef`, 16 bytes/entry) is anonymous dirty heap the kernel cannot reclaim at all, and it is retained per memoised index. Trimming that — or not retaining it for one-shot arbitrary-path file refs — would pay considerably better than any advice on the mapping itself.
-
 ## Task: Repo handle leaks per-call config overrides
 
 ### Task-Type: bugfix
@@ -463,3 +445,127 @@ Accepted residual from task 32 (design 7a(b)): a mapped .idx truncated in place 
 ### Identified in: Task 32 (unify status onto the generic diff engine)
 
 resolveOneSelector builds RefTypeScan via filepath.Join(metaDir, sel); Join cleans "..", so scan-x/../../../tmp/scan-y.idx passes the base-name re-check yet points outside MetaDir (pkg/filter_run.go). Argv-scoped, so low impact, but since task 32 RefTypeScan is a memoised arbitrary-path open and the resolved type crosses Repo via WithTreeRef. snapshot status --vs now uses a positive allow-list, but dcfhfind is still affected. One condition (filepath.Dir(joined) != metaDir) fixes it, or record explicitly that RefTypeScan carries no containment guarantee.
+
+## Task: Global --meta-dir ignored by update, status, diff and dupes
+
+### Task-Type: bugfix
+### Priority: Very High
+### Identified in: Task 33
+
+`update`, `status`, `diff` and `dupes` set `DisableFlagParsing: true`, so a global `--meta-dir` given before the subcommand (`dcfh --meta-dir X.dcfh update`) is never applied: `findDcfhRepo()` falls back to `DiscoverRepository(cwd)`. The command then reads and **writes** whichever `.dcfh` the cwd discovers. From a cwd outside any repo it fails with "not a dcfh repository".
+
+Reproduced on v0.13.32 (Task 33). An external copy at `X.dcfh` stayed unchanged, while the cwd repo's `main.idx` was replaced and its `cache.idx` consumed. `status` writes `cache.idx`, so it has the same write hazard.
+
+Workaround until fixed: run from inside the external `*.dcfh` dir. `DiscoverRepository` resolves a `*.dcfh` cwd via `ResolveRepository`, which honours `[repository] root`.
+
+Fix: apply the global persistent flags (at least `--meta-dir`) before the subcommand's manual arg parsing, or have `resolveScopes` consume them. Add a CLI test that runs `dcfh --meta-dir <ext> update|status` from a cwd inside a *different* repo and asserts that only `<ext>` changes.
+
+## Task: Stats() after update reloads the new index
+
+### Task-Type: bugfix
+### Priority: High
+### Identified in: Task 33
+
+After the pipeline renames the new `main.idx` into place, `repo_local.go` calls `ms.Stats()`, which does `LoadMainIndex()`. That maps the new index, verifies its checksum (touching every page) and builds a full skiplist, only to count non-deleted entries and sum `FileSize`.
+
+Measured in Task 33 on 2.25M entries (`main.idx` ≈ 570 MB), v0.13.32:
+- **Fresh update**: the walk/hash pipeline runs at about 25 MB RSS. The entire 1.19 GB peak (2.2× index size) is `Stats()`: the new mapping (1.0×) plus a skiplist (≈0.85×, about 0.5 GB heap).
+- **Incremental (10% changed)**: peak 2.34 GB (4.2×) against a pre-`Stats` plateau of about 1.65–1.72 GB. At the peak, both the old (deleted) and new mappings are resident (2.0×), with the new skiplist on top of about 0.7 GB of freed-but-unreleased heap.
+- **Real home dir (2.31M entries)**: peak 2.43 GB against a 1.72 GB plateau.
+
+Fix (S, low risk): accumulate count and total size in the write stage (`runWriteStage` already sees every retired entry), or read the entry count from the header and the size from the writer. Never reload the index just written. Expected saving: about 0.6–0.7 GB (≈27–30%) on incremental runs and about 98% of the fresh-run peak.
+
+## Task: Release or drop-behind retained read-only index mappings
+
+### Task-Type: feature
+### Priority: Medium
+### Identified in: Task 33
+
+Supersedes "Consider MADV_COLD for retained read-only index mappings" (Task 32 planning), now that Task 33 has profiling evidence.
+
+Read-only index mappings (`unix.Mmap(..., PROT_READ, MAP_PRIVATE)`, `pkg/index.go` `loadIndexFromFileWithTracking`) are retained by the `loadIndexShared` memo until `MetaStore.Close`. Checksum verification reads the whole file, so the mapping is fully resident from load onwards.
+
+Measured in Task 33 (2.25M entries):
+- The old `main.idx` mapping is 1.0× index size for the whole run (570 MB of the 1.65–1.72 GB incremental plateau).
+- At the incremental peak, the old `main.idx (deleted)` and the new `main.idx` are both resident (2.0×, 1.09 GB). The new one comes from `Stats()`, see "Stats() after update reloads the new index".
+
+Clean file-backed pages are reclaimable under cgroup pressure, so they don't cause an OOM, but they do inflate RSS and `memory.peak`, which is what users and monitoring see.
+
+Options, by effect on RSS:
+- `MADV_COLD` only moves pages to the inactive LRU; without pressure, RSS is unchanged. Low value, as the original entry suspected.
+- `MADV_DONTNEED` drops the pages from RSS immediately. On an unmodified `MAP_PRIVATE` file mapping this is **correctness-safe**: the next access refaults the same bytes from the page cache (a minor fault, or a major one only if the page has since been evicted). The file is immutable while mapped; replacement is by rename, so the old inode persists. No proof that "no live ref points into it" is needed; the cost is refault performance only. The earlier "do NOT use DONTNEED" note overstated this.
+- Apply it after checksum verification and parsing, then as a drop-behind window behind the in-order merge cursor (compare walks entries in file order), so residency stays at a small window instead of 1.0×.
+- After the rename, release the old main mapping (munmap via the memo, or `DONTNEED`) instead of holding it until `Close`.
+
+Expected saving: up to 1.0× index size during the run, and 1.0× at the post-rename peak (redundant if `Stats()` stops reloading). Size: M.
+
+`Refs []binaryEntryRef` (16 B/entry) measured at 41–44 MB (0.07×) per loaded index. That is real but under 5% of peak, so low priority on its own.
+
+## Task: Return freed heap to the OS between update phases
+
+### Task-Type: feature
+### Priority: Low
+### Identified in: Task 33
+
+The Go heap retained but idle (`HeapIdle − HeapReleased`) measured 0.6–0.75 GB (1.1–1.3× `main.idx`) at the incremental peak in Task 33 (2.25M entries). It is freed comparison-side skiplist and pipeline garbage that the background scavenger has not yet returned to the OS when `Stats()` allocates again. With `GOGC=50`, kernel max RSS fell from 2340 to 2033 MiB (−13%, ≈0.54× index size).
+
+Options (S):
+- `debug.FreeOSMemory()` at phase boundaries (after the pipeline, before any post-write work).
+- A default soft limit via `debug.SetMemoryLimit` derived from index size, overridable by `GOMEMLIMIT`.
+
+Re-measure after "Stats() after update reloads the new index" lands, because most of the idle heap overlaps with that spike.
+
+## Task: Zero-copy skiplist keys for mmap-backed entries
+
+### Task-Type: feature
+### Priority: Low
+### Identified in: Task 33
+
+`NewSkiplistWrapper`'s key extractor copies every `RelativePath()` onto the heap (`string([]byte(path))`), commenting "to avoid mremap invalidation". mremap-grown scan indices were removed in v0.7. Measured in Task 33: 250 MB of heap for 2.25M entries (≈111 B/entry, 0.44× `main.idx`) per skiplist built from a loaded index.
+
+Demoted to Low. "Sorted-slice iterator instead of skiplist for read-only loaded indices" removes the skiplist, and with it these keys, from the update/status path, so this only matters for the remaining (mutable or random-access) skiplist users.
+
+Not safe as a drop-in `unsafe.String` over the mapping:
+- **Lifetime.** Go strings escape easily (map keys, collector path lists, errors, JSON, logs). A key that outlives the `munmap` (memo `Close`, orphan release, or releasing the old mapping after a rename) faults in non-Go memory, which is a fatal runtime error. This also conflicts with unmapping early. `MADV_DONTNEED` is fine, because the mapping remains.
+- **In-place file changes.** dcfh never writes a loaded index in place (rename replacement; `dcfhfix` uses `O_EXCL`), but external writers can (`cp` over the same inode, NFS). Linux `MAP_PRIVATE` pages that are not yet copied-on-write show those writes. Entry data is already read zero-copy today, so it is already exposed. The heap key copy is what keeps the skiplist's *ordering* self-consistent; zero-copy keys would mutate inside a sorted structure, giving silent misbehaviour rather than odd entry data.
+
+If ever pursued: store keys as an (offset, length) pair with a comparator that reads the mapping, so keys never become escapable Go strings, and copy only explicitly at API boundaries.
+
+## Task: Sorted-slice iterator instead of skiplist for read-only loaded indices
+
+### Task-Type: feature
+### Priority: Medium
+### Identified in: Task 33
+
+A loaded `main.idx` is already sorted by path and already parsed into `Refs []binaryEntryRef`, yet `buildSkiplistFromRefs` inserts every ref into a skiplist. Each insert costs a node (≈80 B) plus a forward array and a heap key copy, and allocates a garbage `update` slice.
+
+Measured in Task 33 (2.25M entries): 208–219 MB of node heap (≈0.38× `main.idx`) plus 250 MB of key copies (0.44×). `Insert` accounts for about 0.5–0.8 GB of cumulative allocation per run, which drives GC headroom.
+
+**Rule: a sorted-ref view is used only when the consumer is read-only for its whole lifetime.** If there is any possibility of a write to the list, use the skiplist. A sorted slice must never take inserts or deletes:
+- a single insert into 2.25M refs is about an 18 MB memmove (~1–2 ms), against ~µs for a skiplist;
+- 76k inserts (the test bed's adds) take about 2 min;
+- built entirely by inserts it is O(n²).
+
+Batched rebuilds are excluded too.
+
+**Design (Hwang-Lin code unchanged).** `hwangLin()` already consumes only `BinaryEntryIterator` (`pkg/iterator.go`), implemented today by the skiplist and filesystem-scan iterators. Add:
+- `SortedRefsIterator`: a read-only, immutable view over `[]binaryEntryRef` with no `Insert`/`Delete`/`Merge`, so the compiler enforces read-only use.
+- `MergeIterator(base, overlay)`: merges two sorted iterators, with the overlay winning on equal paths (the same rule as `MergeTheirs`). Both inputs stay read-only; the merge happens only on read.
+- **The caller declares its intent.** The loader takes an access mode, e.g. `LoadMainIndex(ReadOnlySequential)` or `LoadMainIndex(Mutable)`, and only `ReadOnlySequential` returns the sorted view. `Mutable` is the default, so a new or unsure caller gets the skiplist.
+  - **update/status comparison side** (load, apply the cache delta, iterate once): `ReadOnlySequential`, giving `MergeIterator(SortedRefs(main), SortedRefs(cache))`;
+  - **every other caller** (build-then-`Find`/`Insert`: `dcfhfind_support`, `openref`, `FilterNotByContext`, anything mutable): `Mutable`, which returns the skiplist as now;
+  - a holder of a sorted view that later needs to mutate converts explicitly with `ToSkiplist()` (one O(n log n) build); the view itself never mutates.
+- The open flags can't make this decision for the caller. Every loaded index is already opened `O_RDONLY` and mapped `PROT_READ|MAP_PRIVATE`, `update` included, which writes through a temp file and a rename. So the flags are identical for read-only and mutating callers. They also don't stop an external writer changing the file in place.
+
+**Conditions:**
+- **Sortedness check.** Do an O(n) "is sorted" check during `parseTrackedEntries` before building a `SortedRefsIterator`. On failure, fall back to the skiplist. HL silently gives wrong results on unsorted input, so this check is load-bearing.
+- **Context.** Merge-iterator entries carry their context (main/cache) themselves; `BESkiplistEntry.GetContext()` currently does a skiplist `Find`. Confirm that nothing on the update path depends on that lookup.
+- **Random-read cost.** A binary-search lookup compares paths read from the mapping (≈21 scattered pages per lookup at 2.25M entries), whereas the skiplist compares heap keys. That is cheap while pages are resident, but pathological combined with drop-behind (`MADV_DONTNEED`, see "Release or drop-behind retained read-only index mappings"). So:
+  - apply drop-behind only to views consumed purely sequentially;
+  - if a read-only view must also serve `Find`, add a sparse heap fence index (every 64th key, ≈4 MB at 2.25M) so searches touch one or two mapped pages.
+
+**Measure before committing to it** (scratch build):
+- a Go benchmark of `Find` for skiplist / slice / slice+fence at 2.25M entries, with pages resident and with pages dropped;
+- a full `update` per variant under the Task 33 harness, recording RSS and `ru_minflt`/`ru_majflt`.
+
+Expected saving on update/status: ≈0.8× index size of heap (nodes + keys), plus the allocation churn. Size: L.
