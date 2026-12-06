@@ -161,6 +161,11 @@ type UpdateResult struct {
 	// when CollectChanges is set; nil otherwise (omitempty ⇒ absent on the
 	// status path, which sources deleted sizes from the in-index tombstone).
 	DeletedSizes map[string]int64 `json:"deleted_sizes,omitempty"`
+
+	// Warnings are non-fatal problems, such as a new main index that could
+	// not be renamed into place and was retained. They carry local paths,
+	// so they are not for the wire (Apply is local-only).
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // TreeOption configures PostRunTree.

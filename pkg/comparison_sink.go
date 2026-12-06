@@ -1,6 +1,9 @@
 package dircachefilehash
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // scanWritePolicy selects the inclusion rules for scanWriteSink. The two
 // callers — `dcfh update` (main.idx) and the cache-refresh half of
@@ -32,7 +35,8 @@ const (
 //
 // record's path strings are not cloned: UpdateResult's Added/Modified/
 // Deleted/DeletedSizes alias the main/cache mappings and must not outlive
-// MetaStore.Close — unlike a DiffRefs result, which Diff detaches.
+// MetaStore.Close — unlike a DiffRefs result, whose paths are cloned as
+// they are recorded.
 type scanWriteSink struct {
 	hashLookup *skiplistWrapper
 	policy     scanWritePolicy
@@ -243,7 +247,7 @@ func (s *diffComparisonSink) OnMatch(left, right BinaryEntryInterface) error {
 		return fmt.Errorf("diff: right path: %w", err)
 	}
 	size, _ := right.FileSize()
-	s.result.Modified = append(s.result.Modified, path)
+	s.result.Modified = append(s.result.Modified, strings.Clone(path))
 	s.result.ModifiedBytes += size
 	return nil
 }
@@ -271,13 +275,18 @@ func (s *diffComparisonSink) OnRightOnly(entry BinaryEntryInterface) error {
 // recordAdded / recordDeleted append to the result without re-checking
 // the deletion bit — callers (OnMatch, OnLeftOnly, OnRightOnly) have
 // already settled it.
+//
+// Paths are cloned as they are recorded, while their page is still
+// resident: the result may outlive MetaStore.Close, and cloning only at the
+// end would refault every page holding a changed path after the iterators
+// have dropped the mapping.
 func (s *diffComparisonSink) recordAdded(entry BinaryEntryInterface) error {
 	path, err := entry.RelativePath()
 	if err != nil {
 		return fmt.Errorf("diff: right path: %w", err)
 	}
 	size, _ := entry.FileSize()
-	s.result.Added = append(s.result.Added, path)
+	s.result.Added = append(s.result.Added, strings.Clone(path))
 	s.result.AddedBytes += size
 	return nil
 }
@@ -287,6 +296,7 @@ func (s *diffComparisonSink) recordDeleted(entry BinaryEntryInterface) error {
 	if err != nil {
 		return fmt.Errorf("diff: left path: %w", err)
 	}
+	path = strings.Clone(path)
 	size, _ := entry.FileSize()
 	s.result.Deleted = append(s.result.Deleted, path)
 	s.result.DeletedBytes += size

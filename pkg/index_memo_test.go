@@ -296,3 +296,39 @@ func TestLegacyIndexMemoSelfConsistent(t *testing.T) {
 		t.Errorf("legacy index re-loaded on unchanged file: %d orphans", orphans)
 	}
 }
+
+// TestApplyDoesNotReloadMainIndex pins that update reports its totals
+// without mapping the main.idx it has just written (Task 33: that reload
+// was the whole fresh-update RSS peak).
+func TestApplyDoesNotReloadMainIndex(t *testing.T) {
+	testDir := setupMemoTestRepo(t)
+	ms := NewMetaStore(testDir, testDir)
+	defer func() { _ = ms.Close() }()
+
+	if err := os.WriteFile(filepath.Join(testDir, "a.txt"), []byte("changed"), 0644); err != nil {
+		t.Fatalf("modify: %v", err)
+	}
+	ms.loadedMu.Lock()
+	orphansBefore := len(ms.orphanIndices)
+	ms.loadedMu.Unlock()
+
+	if _, err := newLocalRepo(ms).Apply(context.Background(), ApplyRequest{}); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+
+	info, err := os.Stat(ms.IndexFile)
+	if err != nil {
+		t.Fatalf("stat main.idx: %v", err)
+	}
+	newStat := statForMemo(info)
+	ms.loadedMu.Lock()
+	defer ms.loadedMu.Unlock()
+	if got := len(ms.orphanIndices); got != orphansBefore {
+		t.Errorf("orphanIndices grew from %d to %d: the old main.idx mapping was evicted by a reload", orphansBefore, got)
+	}
+	for path, idx := range ms.loadedIndices {
+		if idx.Stat == newStat {
+			t.Errorf("new main.idx was mapped after update (memo key %s)", path)
+		}
+	}
+}

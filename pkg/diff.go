@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"strings"
 )
 
 // Diff compares two index references and returns a StatusResult describing
@@ -39,10 +38,16 @@ func Diff(ctx context.Context, ms *MetaStore, sr *ScanRun, leftRef, rightRef Ind
 	for _, i := range order {
 		iter, closer, err := OpenRef(ctx, ms, sr, sides[i])
 		if err != nil {
+			// hwangLin never runs, so release the side already opened.
+			for _, it := range iters {
+				if it != nil {
+					_ = it.Close()
+				}
+			}
 			return nil, fmt.Errorf("diff: open %s %s: %w", names[i], sides[i].Type, err)
 		}
-		// Every OpenRef arm now returns noopCloser (the memo owns lifetime);
-		// the closers are kept because they are part of OpenRef's signature.
+		// Every OpenRef arm returns noopCloser (the memo owns the mapping);
+		// pages are released because hwangLin closes both iterators.
 		defer func() { _ = closer() }()
 		iters[i] = iter
 	}
@@ -53,7 +58,7 @@ func Diff(ctx context.Context, ms *MetaStore, sr *ScanRun, leftRef, rightRef Ind
 	if err := hwangLin(leftIter, rightIter, adapter, ctx); err != nil {
 		return nil, fmt.Errorf("diff: %w", err)
 	}
-	return detachResult(sink.result), nil
+	return sink.result, nil
 }
 
 // rightOpensFirst reports whether Diff should open the right ref before an
@@ -87,25 +92,4 @@ func rightOpensFirst(ms *MetaStore, left, right IndexRef) bool {
 		return !os.SameFile(rightInfo, cacheInfo)
 	}
 	return true
-}
-
-// detachResult copies every string in r off the index mappings, so a
-// result may outlive MetaStore.Close. sink.result is the only value that
-// escapes Diff, so this single pass covers every zero-copy string.
-func detachResult(r *StatusResult) *StatusResult {
-	for _, s := range [][]string{r.Added, r.Modified, r.Deleted} {
-		for i := range s {
-			s[i] = strings.Clone(s[i])
-		}
-	}
-	// A map key cannot be rewritten in place, so the map is rebuilt; an
-	// aliased key would corrupt silently at lookup rather than fault.
-	if r.DeletedSizes != nil {
-		sizes := make(map[string]int64, len(r.DeletedSizes))
-		for p, n := range r.DeletedSizes {
-			sizes[strings.Clone(p)] = n
-		}
-		r.DeletedSizes = sizes
-	}
-	return r
 }

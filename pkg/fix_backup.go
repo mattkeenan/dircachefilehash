@@ -71,10 +71,11 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = dstFile.Close() }()
-
-	_, err = io.Copy(dstFile, srcFile)
-	return err
+	if _, err := io.Copy(dstFile, srcFile); err != nil {
+		_ = dstFile.Close()
+		return err
+	}
+	return dstFile.Close()
 }
 
 // CreateBackup copies indexFile onto its backup stack with metadata, unless
@@ -172,8 +173,9 @@ func ListBackups(indexFile string) ([]*BackupMetadata, error) {
 		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".json") {
 			metadataPath := filepath.Join(backupDir, entry.Name())
 			metadata, err := loadBackupMetadata(metadataPath)
-			if err != nil {
-				// Skip invalid metadata files
+			if err != nil || !inBackupDir(metadata.BackupFile, backupDir) {
+				// Skip invalid metadata files, including any naming a file
+				// outside this stack: restore reads it and cleanup deletes it.
 				continue
 			}
 			backups = append(backups, metadata)
@@ -186,6 +188,13 @@ func ListBackups(indexFile string) ([]*BackupMetadata, error) {
 	})
 
 	return backups, nil
+}
+
+// inBackupDir reports whether file sits directly in backupDir.
+func inBackupDir(file, backupDir string) bool {
+	f, ferr := filepath.Abs(file)
+	d, derr := filepath.Abs(backupDir)
+	return ferr == nil && derr == nil && filepath.Dir(f) == d
 }
 
 // removeBackupFiles removes both the backup file and its metadata sibling.
@@ -214,13 +223,58 @@ func PopBackup(indexFile string) (*BackupMetadata, error) {
 	}
 
 	latest := backups[0]
-	if err := copyFile(latest.BackupFile, indexFile); err != nil {
+	if err := restoreByRename(latest.BackupFile, indexFile); err != nil {
 		return nil, fmt.Errorf("failed to restore backup: %w", err)
 	}
 	if err := removeBackupFiles(latest); err != nil {
 		return nil, fmt.Errorf("backup restored but failed to clean up backup files: %w", err)
 	}
 	return latest, nil
+}
+
+// restoreByRename replaces indexFile with a copy of backup via a temp and a
+// rename, keeping indexFile's mode. Indices are never rewritten in place: a
+// loaded mapping may drop and refault pages (see dropPages), and must read
+// the bytes it validated.
+func restoreByRename(backup, indexFile string) error {
+	tmp := indexFile + ".restore.tmp"
+	if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	err := writeRestoreTemp(backup, tmp, indexFile)
+	if err == nil {
+		err = fsRename(tmp, indexFile)
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+	}
+	return err
+}
+
+// writeRestoreTemp copies backup into a freshly created tmp and gives it
+// indexFile's mode through the handle. The caller has already removed tmp;
+// O_EXCL only refuses a file or symlink planted between that remove and
+// this open, so nothing is ever written through a symlink.
+func writeRestoreTemp(backup, tmp, indexFile string) error {
+	src, err := os.Open(backup) //nolint:gosec // G304: backup is a file directly in indexFile's backup dir, enforced by ListBackups (inBackupDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = src.Close() }()
+	dst, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) //nolint:gosec // G304: tmp is the caller's index path (RunFix-confined, or the dcfhfix CLI subject) plus a fixed suffix; O_EXCL refuses a planted file
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(dst, src)
+	if err == nil {
+		if info, serr := os.Stat(indexFile); serr == nil {
+			err = dst.Chmod(info.Mode().Perm())
+		}
+	}
+	if cerr := dst.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
 // DiscardBackup removes the newest backup from the stack without restoring it,

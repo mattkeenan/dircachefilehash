@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"time"
 
@@ -40,24 +41,28 @@ ignored entries through the index.
 
 --interactive-tree opens a gdu-style full-screen tree of the change
 after the run, for ad-hoc browsing. It is TTY-only: ignored with
---json or when stdout is piped. The viewer is read-only.`,
+--json or when stdout is piped. The viewer is read-only.
+
+If the final rename onto main.idx fails, update prints a warning and
+keeps the new index as a main-<timestamp>.idx file in the meta dir for
+recovery (remove it by hand once recovered); the exit code stays 0.`,
 	DisableFlagParsing: true,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		ctx := cmd.Context()
-
-		repoRoot, metaDir, err := findDcfhRepo()
-		if err != nil {
-			if getOutputFormat() == OutputHuman {
-				fmt.Fprintf(os.Stderr, "Run 'dcfh init <dir>' to initialise a repository\n")
-			}
-			return err
-		}
 
 		state, prints, ignores, paths, noIgnoreFile, err := resolveScopes(args, cmdUpdate)
 		if err != nil {
 			return err
 		}
 		if err := finaliseRootFlags(cmd); err != nil {
+			return err
+		}
+
+		repoRoot, metaDir, err := findDcfhRepo()
+		if err != nil {
+			if getOutputFormat() == OutputHuman {
+				fmt.Fprintf(os.Stderr, "Run 'dcfh init <dir>' to initialise a repository\n")
+			}
 			return err
 		}
 
@@ -106,30 +111,8 @@ after the run, for ad-hoc browsing. It is TTY-only: ignored with
 			return fmt.Errorf("failed to update index: %w", err)
 		}
 
-		duration := time.Since(start)
-		fileCount, totalSize := result.FileCount, result.TotalSize
-
-		if format == OutputJSON {
-			output := UpdateOutput{
-				Success:      true,
-				Message:      "Successfully updated index",
-				Repository:   repoRoot,
-				PathsUpdated: paths,
-				FileCount:    fileCount,
-				TotalSize:    totalSize,
-				TimeElapsed:  duration.Round(time.Millisecond).String(),
-			}
-			outputJSON(output)
-		} else {
-			if len(paths) > 0 {
-				fmt.Printf("Updated %d specified paths\n", len(paths))
-			} else {
-				fmt.Printf("Updated index\n")
-			}
-			if flagVerbose > 0 {
-				fmt.Printf("✓ Completed in %v\n", duration.Round(time.Millisecond))
-				fmt.Printf("✓ Indexed %d files, total size: %d bytes\n", fileCount, totalSize)
-			}
+		if !renderUpdateResult(os.Stdout, os.Stderr, format, repoRoot, paths, result, time.Since(start)) {
+			showTree = false
 		}
 
 		// Post-run interactive tree (TTY-only). The change labels come
@@ -144,6 +127,42 @@ after the run, for ad-hoc browsing. It is TTY-only: ignored with
 		}, showTree)
 		return nil
 	},
+}
+
+// renderUpdateResult prints the outcome of an update. It returns false
+// when there are warnings: the tree would show change labels against a
+// main.idx that was not replaced.
+func renderUpdateResult(stdout, stderr io.Writer, format OutputFormat, repoRoot string, paths []string, result *dcfh.UpdateResult, elapsed time.Duration) (showTree bool) {
+	if format == OutputJSON {
+		message := "Successfully updated index"
+		if len(result.Warnings) > 0 {
+			message = "Updated with warnings"
+		}
+		outputJSONTo(stdout, stderr, UpdateOutput{
+			Success:      true,
+			Message:      message,
+			Repository:   repoRoot,
+			PathsUpdated: paths,
+			FileCount:    result.FileCount,
+			TotalSize:    result.TotalSize,
+			TimeElapsed:  elapsed.Round(time.Millisecond).String(),
+			Warnings:     result.Warnings,
+		})
+	} else {
+		for _, w := range result.Warnings {
+			_, _ = fmt.Fprintf(stderr, "Warning: %s\n", dcfh.SanitiseLabel(w))
+		}
+		if len(paths) > 0 {
+			_, _ = fmt.Fprintf(stdout, "Updated %d specified paths\n", len(paths))
+		} else {
+			_, _ = fmt.Fprintf(stdout, "Updated index\n")
+		}
+		if flagVerbose > 0 {
+			_, _ = fmt.Fprintf(stdout, "✓ Completed in %v\n", elapsed.Round(time.Millisecond))
+			_, _ = fmt.Fprintf(stdout, "✓ Indexed %d files, total size: %d bytes\n", result.FileCount, result.TotalSize)
+		}
+	}
+	return len(result.Warnings) == 0
 }
 
 func init() {

@@ -6,22 +6,23 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"unsafe"
 )
 
-// RunUpdatePipeline executes the 4-stage update pipeline:
+// runUpdatePipeline executes the 4-stage update pipeline:
 //
 //	Stage 1 (Compare)  → classifies entries, routes to hash or bypass channel
 //	Stage 2 (Hash)     → worker pool computes file hashes
 //	Stage 3 (Reorder)  → reassembles entries in path-sorted order
 //	Stage 4 (Write)    → serialises entries and writes to temp index file
 //
-// On success, the temp file is atomically renamed to main.idx.
-// On failure, the temp file is deleted.
+// It returns the totals of the entries written to tempPath; the caller
+// (performPipelineScan) promotes or discards the temp file.
 // collector, when non-nil, records op-classified changed paths during
 // the comparison stage for the post-run interactive-tree view. It is
 // safe without a lock: only the single comparison goroutine writes it,
 // and the caller reads it only after wg.Wait() returns.
-func RunUpdatePipeline(ctx context.Context, ms *MetaStore, sr *ScanRun, leftIter, rightIter BinaryEntryIterator, tempPath string, collector *changeCollector) error {
+func runUpdatePipeline(ctx context.Context, ms *MetaStore, sr *ScanRun, leftIter, rightIter BinaryEntryIterator, tempPath string, collector *changeCollector) (RepoStats, error) {
 	// Channel buffer size: absorbs burst between stages without excessive memory
 	const bufSize = 100
 
@@ -81,8 +82,11 @@ func RunUpdatePipeline(ctx context.Context, ms *MetaStore, sr *ScanRun, leftIter
 	})
 
 	// --- Stage 4: Write ---
+	// totals is written only by this goroutine and read after wg.Wait().
+	var totals RepoStats
 	wg.Go(func() {
-		err := runWriteStage(ctx, ms, tempPath, retiredCh)
+		var err error
+		totals, err = runWriteStage(ctx, ms, tempPath, retiredCh)
 		if err != nil && ctx.Err() == nil {
 			recordErr(fmt.Errorf("write stage: %w", err))
 		}
@@ -91,18 +95,60 @@ func RunUpdatePipeline(ctx context.Context, ms *MetaStore, sr *ScanRun, leftIter
 	wg.Wait()
 
 	if len(errs) > 0 {
-		return errs[0]
+		return RepoStats{}, errs[0]
+	}
+	return totals, nil
+}
+
+// serialisedEntryMinLen is the shortest serialised entry from which
+// FileSize and EntryFlags can be read.
+var serialisedEntryMinLen = max(
+	unsafe.Offsetof(binaryEntry{}.EntryFlags)+unsafe.Sizeof(binaryEntry{}.EntryFlags),
+	unsafe.Offsetof(binaryEntry{}.FileSize)+unsafe.Sizeof(binaryEntry{}.FileSize),
+)
+
+// addSerialised counts one serialised entry by the MetaStore.Stats rule:
+// non-deleted entries add one file and their FileSize.
+func (s *RepoStats) addSerialised(data []byte) error {
+	if uintptr(len(data)) < serialisedEntryMinLen {
+		return fmt.Errorf("serialised entry too short: %d bytes", len(data))
+	}
+	if entry := (*binaryEntry)(unsafe.Pointer(&data[0])); !entry.IsDeleted() {
+		s.FileCount++
+		s.TotalSize += entry.FileSize
 	}
 	return nil
 }
 
+// serialiseForWrite produces pe's on-disk bytes, flagging deletions, and
+// adds them to totals.
+func serialiseForWrite(serialiser EntrySerialiser, pe *PipelineEntry, totals *RepoStats) ([]byte, error) {
+	data, err := serialiser.Serialise(pe.Entry)
+	if err != nil {
+		return nil, fmt.Errorf("failed to serialise entry: %w", err)
+	}
+	// Mark deleted entries in the serialised copy (safe — it's heap-allocated)
+	if pe.Operation == OpDeleted {
+		markSerialisedDeleted(data)
+	}
+	if err := totals.addSerialised(data); err != nil {
+		return nil, err
+	}
+	pe.WriteData = data
+	return data, nil
+}
+
 // runWriteStage reads ordered entries from retiredCh, serialises them,
-// and writes them to a temp index file using TempIndexWriter.
-func runWriteStage(ctx context.Context, ms *MetaStore, tempPath string, retiredCh <-chan *PipelineEntry) error {
+// and writes them to a temp index file using TempIndexWriter. It returns
+// the count and total size of the non-deleted entries written, counted
+// from the serialised bytes by the same rule as MetaStore.Stats, so
+// update can report totals without reloading the file it wrote.
+func runWriteStage(ctx context.Context, ms *MetaStore, tempPath string, retiredCh <-chan *PipelineEntry) (RepoStats, error) {
 	writer, err := NewTempIndexWriter(ms, tempPath)
 	if err != nil {
-		return fmt.Errorf("failed to create temp index writer: %w", err)
+		return RepoStats{}, fmt.Errorf("failed to create temp index writer: %w", err)
 	}
+	var totals RepoStats
 
 	serialiser := NewEntrySerialiser()
 
@@ -126,114 +172,131 @@ func runWriteStage(ctx context.Context, ms *MetaStore, tempPath string, retiredC
 		case <-ctx.Done():
 			// Don't close the writer properly — the temp file will be cleaned up
 			_ = writer.Close()
-			return ctx.Err()
+			return RepoStats{}, ctx.Err()
 		case pe, ok := <-retiredCh:
 			if !ok {
 				// All entries received — flush remaining and finalise
 				if err := flushBatch(); err != nil {
 					_ = writer.Close()
-					return err
+					return RepoStats{}, err
 				}
-				return writer.Close()
+				if err := writer.Close(); err != nil {
+					return RepoStats{}, err
+				}
+				return totals, nil
 			}
 
-			data, err := serialiser.Serialise(pe.Entry)
+			data, err := serialiseForWrite(serialiser, pe, &totals)
 			if err != nil {
 				_ = writer.Close()
-				return fmt.Errorf("failed to serialise entry: %w", err)
+				return RepoStats{}, err
 			}
-
-			// Mark deleted entries in the serialised copy (safe — it's heap-allocated)
-			if pe.Operation == OpDeleted {
-				markSerialisedDeleted(data)
-			}
-
-			pe.WriteData = data
 			batch = append(batch, data)
 
 			if len(batch) >= batchSize {
 				if err := flushBatch(); err != nil {
 					_ = writer.Close()
-					return err
+					return RepoStats{}, err
 				}
 			}
 		}
 	}
 }
 
-// finaliseMainIndex handles the success/failure branches of the
-// main-index cache lifecycle: on success, atomically rename the
-// timestamped temp file into place and clean up related temp files;
-// on failure, remove the incomplete temp file. logPrefix tags stderr
-// diagnostics so pipeline vs legacy-update call sites stay
-// distinguishable in captured logs.
-func finaliseMainIndex(ms *MetaStore, tempName, logPrefix string, ok bool) {
-	if !ok {
-		if _, err := os.Stat(tempName); err != nil {
-			return
-		}
-		if removeErr := os.Remove(tempName); removeErr != nil && IsDebugEnabled("scan") {
-			fmt.Fprintf(os.Stderr, "%s Warning: failed to remove incomplete main index %s: %v\n", logPrefix, tempName, removeErr)
-		} else if IsDebugEnabled("scan") {
-			fmt.Fprintf(os.Stderr, "%s Removed incomplete main index: %s\n", logPrefix, filepath.Base(tempName))
-		}
+// indexRetainedError reports a complete new main index that could not
+// be renamed over main.idx. The update itself succeeded (Task 23 FR3
+// carve-out), so callers treat it as a warning; Totals describe the
+// retained file, which is kept at TempPath for recovery.
+type indexRetainedError struct {
+	TempPath string
+	Totals   RepoStats
+	Err      error
+}
+
+func (e *indexRetainedError) Error() string {
+	return fmt.Sprintf("main.idx not replaced; new index retained at %s: %v", e.TempPath, e.Err)
+}
+
+func (e *indexRetainedError) Unwrap() error { return e.Err }
+
+// discardMainIndexTemp removes an incomplete main-index temp file after a
+// failed or cancelled run.
+func discardMainIndexTemp(tempName string) {
+	if _, err := os.Stat(tempName); err != nil {
 		return
 	}
-	stat, err := os.Stat(tempName)
-	if err != nil {
-		return
-	}
-	if IsDebugEnabled("write") {
-		VerboseLog(3, "%s Renaming %s (%d bytes) -> %s", logPrefix, tempName, stat.Size(), ms.IndexFile)
-	}
-	if renameErr := fsRename(tempName, ms.IndexFile); renameErr != nil {
-		if IsDebugEnabled("scan") {
-			fmt.Fprintf(os.Stderr, "%s Warning: failed to rename %s to main.idx: %v\n", logPrefix, tempName, renameErr)
-		}
-		return
-	}
-	if cleanupErr := ms.CleanupTimestampedCacheFiles(); cleanupErr != nil && IsDebugEnabled("scan") {
-		fmt.Fprintf(os.Stderr, "%s Warning: failed to cleanup timestamped cache files: %v\n", logPrefix, cleanupErr)
+	if removeErr := os.Remove(tempName); removeErr != nil && IsDebugEnabled("scan") {
+		fmt.Fprintf(os.Stderr, "[PIPELINE] Warning: failed to remove incomplete main index %s: %v\n", tempName, removeErr)
+	} else if IsDebugEnabled("scan") {
+		fmt.Fprintf(os.Stderr, "[PIPELINE] Removed incomplete main index: %s\n", filepath.Base(tempName))
 	}
 }
 
+// promoteMainIndex atomically renames a complete temp index into
+// main.idx. A failed rename returns *indexRetainedError carrying totals;
+// a temp that has vanished is a plain error, as there is nothing to keep.
+func promoteMainIndex(ms *MetaStore, tempName string, totals RepoStats) error {
+	stat, err := os.Stat(tempName)
+	if err != nil {
+		return fmt.Errorf("new main index %s missing before rename: %w", tempName, err)
+	}
+	if IsDebugEnabled("write") {
+		VerboseLog(3, "[PIPELINE] Renaming %s (%d bytes) -> %s", tempName, stat.Size(), ms.IndexFile)
+	}
+	if renameErr := fsRename(tempName, ms.IndexFile); renameErr != nil {
+		return &indexRetainedError{TempPath: tempName, Totals: totals, Err: renameErr}
+	}
+	if cleanupErr := ms.CleanupTimestampedCacheFiles(); cleanupErr != nil && IsDebugEnabled("scan") {
+		fmt.Fprintf(os.Stderr, "[PIPELINE] Warning: failed to cleanup timestamped cache files: %v\n", cleanupErr)
+	}
+	return nil
+}
+
 // performPipelineScan runs the four-stage update pipeline (compare → hash →
-// reorder → write) and atomically renames the resulting temp index into
-// main.idx via the deferred finaliseMainIndex helper.
+// reorder → write), promotes the resulting temp index to main.idx, and
+// returns the totals of the entries written. On any error the totals are
+// zero; a retained index carries them in *indexRetainedError.
 //
 // The "only one scan at a time" guard (scanMutex / scanInProgress /
 // lastScanError) used to live here. It is now owned by the Repo impl
 // and acquired around the verb call (see localRepo.Apply); this
 // function performs the work, the caller serialises the calls.
-func (ms *MetaStore) performPipelineScan(ctx context.Context, sr *ScanRun, paths []string, compareSkiplist *skiplistWrapper, collector *changeCollector) error {
+func (ms *MetaStore) performPipelineScan(ctx context.Context, sr *ScanRun, paths []string, left BinaryEntryIterator, collector *changeCollector) (RepoStats, error) {
 	defer VerboseEnter()()
 
 	// Generate timestamped main index filename
 	tempMainIndexFileName := ms.GenerateTimestampedFileName("main")
 
 	var operationSuccessful bool
-	defer func() { finaliseMainIndex(ms, tempMainIndexFileName, "[PIPELINE]", operationSuccessful) }()
+	defer func() {
+		if !operationSuccessful {
+			discardMainIndexTemp(tempMainIndexFileName)
+		}
+	}()
 
-	// Create iterators
-	existingIterator := NewBinaryEntrySkiplistIterator(ctx, compareSkiplist, "existing")
 	scanIterator := NewFilesystemScanIterator(ctx, sr, paths, "scan")
 
 	// Run the pipeline
-	err := RunUpdatePipeline(ctx, ms, sr, existingIterator, scanIterator, tempMainIndexFileName, collector)
+	totals, err := runUpdatePipeline(ctx, ms, sr, left, scanIterator, tempMainIndexFileName, collector)
 	if err != nil {
-		return err
+		return RepoStats{}, err
 	}
 
 	// A cancelled context must not promote a partial index: the pipeline
 	// stages only record errors while ctx is live (ctx.Err() == nil), so a
-	// mid-scan cancel can leave RunUpdatePipeline returning nil with only a
+	// mid-scan cancel can leave runUpdatePipeline returning nil with only a
 	// subset of entries written. Treating cancellation as non-success keeps
-	// operationSuccessful false, so the deferred finaliseMainIndex takes the
-	// !ok (temp-removed, no rename) branch and main.idx is preserved.
+	// operationSuccessful false, so the deferred discardMainIndexTemp
+	// removes the temp and main.idx is preserved.
 	if ctx.Err() != nil {
-		return ctx.Err()
+		return RepoStats{}, ctx.Err()
 	}
 
+	// From here the temp is complete: it is either promoted or, if the
+	// rename fails, retained for recovery — never discarded.
 	operationSuccessful = true
-	return nil
+	if err := promoteMainIndex(ms, tempMainIndexFileName, totals); err != nil {
+		return RepoStats{}, err
+	}
+	return totals, nil
 }

@@ -43,34 +43,29 @@ type StatusResult struct {
 }
 
 // refreshFsScanCache runs the cache-refreshing scan pipeline that used to
-// live inline inside the Status verb. It loads main + cache, runs the 4-stage
-// pipeline (writing changes to a fresh cache-{ts}.idx, renamed to cache.idx
-// on success), then re-loads the post-rename cache and merges it over the
-// in-memory main. The returned skiplist IS the cache+main view callers
-// need next — no Copy and no second cache load required at the call site.
+// live inline inside the Status verb: it compares main against the
+// filesystem, using the cache as the hash lookup, and writes changes to a
+// fresh cache-{ts}.idx, renamed to cache.idx on success. Callers wanting
+// the refreshed cache+main view open it afterwards (mainCacheIterator).
 //
-// On error the skiplist is nil; the cache may still have been partially
-// written (the timestamped file is left in place for startup merge).
-func (ms *MetaStore) refreshFsScanCache(ctx context.Context, sr *ScanRun) (*skiplistWrapper, error) {
-	mainSkiplist, err := ms.LoadMainIndex()
-	if err != nil {
-		return nil, fmt.Errorf("failed to load main index: %w", err)
-	}
-	if IsDebugEnabled("scan") {
-		VerboseLog(3, "refreshFsScanCache: mainSkiplist length = %d", mainSkiplist.Length())
-	}
-
+// On error the cache may still have been partially written (the
+// timestamped file is left in place for startup merge).
+func (ms *MetaStore) refreshFsScanCache(ctx context.Context, sr *ScanRun) error {
+	// The cache is loaded first so a cache error leaves no iterator open.
 	cacheSkiplistPre, err := ms.loadCacheIndex()
 	if err != nil {
-		return nil, fmt.Errorf("failed to load cache index: %w", err)
+		return fmt.Errorf("failed to load cache index: %w", err)
 	}
 	if IsDebugEnabled("scan") {
 		VerboseLog(3, "refreshFsScanCache: cacheSkiplist length = %d", cacheSkiplistPre.Length())
 	}
 
-	cacheTempFileName := ms.GenerateTimestampedFileName("cache")
+	existingIterator, err := ms.mainIterator(ctx, "existing")
+	if err != nil {
+		return err
+	}
 
-	existingIterator := NewBinaryEntrySkiplistIterator(ctx, mainSkiplist, "existing")
+	cacheTempFileName := ms.GenerateTimestampedFileName("cache")
 	scanIterator := NewFilesystemScanIterator(ctx, sr, []string{}, "scan")
 
 	scanErr := RunStatusPipeline(ctx, ms, sr, cacheSkiplistPre, existingIterator, scanIterator, cacheTempFileName)
@@ -80,24 +75,12 @@ func (ms *MetaStore) refreshFsScanCache(ctx context.Context, sr *ScanRun) (*skip
 		if IsDebugEnabled("scan") {
 			fmt.Fprintf(os.Stderr, "[STATUS] Pipeline error: %v\n", scanErr)
 		}
-		return nil, scanErr
+		return scanErr
 	}
 	if IsDebugEnabled("scan") {
 		fmt.Fprintf(os.Stderr, "[STATUS] Pipeline completed; cache.idx refreshed\n")
 	}
-
-	// The pipeline renamed cache-{ts}.idx → cache.idx, so cacheSkiplistPre is
-	// stale. Load the post-rename cache and overlay it on mainSkiplist.
-	// mainSkiplist has no other consumers at this point — mutate in place,
-	// no Copy needed.
-	cacheSkiplistPost, err := ms.loadCacheIndex()
-	if err != nil {
-		return nil, fmt.Errorf("failed to reload cache index: %w", err)
-	}
-	if err := mainSkiplist.Merge(cacheSkiplistPost, MergeTheirs); err != nil {
-		return nil, fmt.Errorf("failed to merge cache over main: %w", err)
-	}
-	return mainSkiplist, nil
+	return nil
 }
 
 // finaliseStatusCache handles the success/failure branches of the

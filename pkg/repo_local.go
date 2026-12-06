@@ -2,6 +2,7 @@ package dircachefilehash
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -307,19 +308,23 @@ func (r *repoCore) Apply(ctx context.Context, req ApplyRequest) (*UpdateResult, 
 		collector = &changeCollector{}
 	}
 
-	if err := runUpdateCollecting(ctx, r.ms, r.scanRun(), flags, collector, req.Paths...); err != nil {
+	// The totals come from the write stage: reloading the new main.idx
+	// via Stats() here was the whole fresh-update RSS peak (Task 33).
+	totals, err := runUpdateCollecting(ctx, r.ms, r.scanRun(), flags, collector, req.Paths...)
+	var warnings []string
+	if re := (*indexRetainedError)(nil); errors.As(err, &re) {
+		totals, warnings, err = re.Totals, []string{re.Error()}, nil
+	}
+	if err != nil {
 		r.lastScanError = err
 		return nil, err
 	}
 	r.lastScanError = nil
-	count, size, err := r.ms.Stats()
-	if err != nil {
-		return nil, err
-	}
 	res := &UpdateResult{
-		FileCount:    count,
-		TotalSize:    size,
+		FileCount:    totals.FileCount,
+		TotalSize:    totals.TotalSize,
 		PathsUpdated: req.Paths,
+		Warnings:     warnings,
 	}
 	if collector != nil {
 		res.Added = collector.added
@@ -350,7 +355,7 @@ func (r *repoCore) PostRunTree(ctx context.Context, cs ChangeSet, opts ...TreeOp
 	if ref.Type == RefTypeFsScan {
 		return nil, fmt.Errorf("tree view: fs-scan cannot be a tree source")
 	}
-	sl, _, err := openRefSkiplist(ctx, r.ms, nil, ref)
+	sl, _, err := openRefSkiplist(r.ms, ref)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load index for tree view: %w", err)
 	}

@@ -4,6 +4,114 @@ Per-task record of changes to dircachefilehash, maintained through the CWF workf
 
 Pre-CWF history — organised by release version under Keep a Changelog / Semantic Versioning, plus the earlier rejected-design log — is preserved in [`docs/changelog-old.md`](docs/changelog-old.md).
 
+## Task 34: Reduce update RSS memory usage
+
+### Status: Complete (2026-12-06; 2026-11-14 to 2026-12-06 calendar, estimate 4–6 days). Delivered as subtasks 34.1–34.4; 34.5 and 34.6 not needed.
+### Impact: Peak RSS on the Task 33 corpus (2.25M entries, `main.idx` ≈ 570 MB) falls from 2.2× to 0.04× `main.idx` for fresh update and from 4.2× to 0.30× for incremental update; status is 0.32–0.75×. `majflt` unchanged; wall time within run-to-run spread.
+
+### Changes (via subtasks; detail in the entries below)
+- 34.1: global `--meta-dir` honoured by every subcommand.
+- 34.2: `Stats()` no longer reloads the index after update.
+- 34.3: streaming merge-iterator with drop-behind for update and status.
+- 34.4: measurement decided milestones 5 and 6 against building them.
+
+### Notable
+- Whole-task security review exceeded the 500-production-line cap; each subtask was reviewed separately.
+- Follow-ups in BACKLOG: stream `cache.idx`, the status `--json` end-of-run spike, a lower default GOGC.
+
+## Task 34.4: Re-measure idle heap after streaming merge
+
+### Status: Complete (2026-12-06, about 0.5 day; estimate 0.5 day). Discovery subtask of Task 34. No product code change.
+### Impact: Decides Task 34 milestones 5 and 6 on measurements from the Task 33 corpus (go1.27.4), so 34.5 and 34.6 are not needed.
+- **Milestone 5 (return freed heap to the OS) is not built.** Idle heap at the peak is 96.5 MiB for incremental update and 92.2 MiB for clean status, above the 0.1× `main.idx` threshold, but it is GC headroom, not garbage left between phases. `GOGC=50` cut peak RSS by 15–26 % on three shapes but added 9 % wall time to fresh update; `GOMEMLIMIT=320MiB` made three shapes worse. The trial was inconclusive.
+- **Milestone 6 is re-scoped.** Only status with changes still builds a skiplist from a loaded index: the cache, 47.5 MB (19 MB of keys). Streaming `cache.idx` would remove all of it.
+
+### Changes
+- **Harness** (task `tools/` only): `rssprobe-34.4.patch` adds a commit-pinned binary check, `status` runs, cache-write checks, smaps on every tick, and peak-adjacency and gap checks; `measure.sh` drives setup and the four run shapes.
+
+### Notable
+- Removes the BACKLOG entry "Return freed heap to the OS between update phases", and moves "Zero-copy skiplist keys for mmap-backed entries" to Very Low.
+- Adds BACKLOG entries "Stream cache.idx through the sorted-refs iterator", "Find and remove the status --json end-of-run memory spike" and "Evaluate a lower default GOGC for update and status".
+- The status-with-changes peak (about 400–420 MiB) falls in the last ~100 ms, while the 23.6 MB `--json` output is produced.
+
+## Task 34.3: Streaming merge-iterator for update and status
+
+### Status: Complete (2026-12-06, under 1 day; estimate 2–3 days). Subtask of Task 34.
+### Impact: Update and status now compare against a cursor merge over the mapped `main.idx` and `cache.idx`, releasing pages behind the cursor, instead of building a skiplist. Peak RSS on the Task 33 corpus (2.25M entries, 570 MB index):
+- incremental update: 1647 → 162 MiB;
+- status with 10 % changed: 2962 → 407 MiB;
+- clean status: 2642 → 176 MiB;
+- fresh update: unchanged at about 24 MiB.
+
+Output is byte-identical to the baseline.
+
+### Changes
+- **`pkg/index.go`**:
+  - `dropPages` releases pages with `MADV_DONTNEED`, in 8 MiB windows, under the read lock. Only read-only file mappings are released.
+  - The checksum and entry parse release pages behind them as they go.
+  - `Index.Sorted` records whether paths are strictly ascending.
+- **`pkg/iterator_sorted_refs.go`**: adds `sortedRefsIterator`, which releases pages behind its cursor, and `mergeIterator`, in which the overlay wins on equal paths and errors persist on later calls.
+- **`pkg/index_loading.go`**, update and status:
+  - add `mainIterator`, `overlayCache` and `mainCacheIterator`;
+  - `OpenRef` routes `main`, `cache+main` and `fs-scan` to iterators;
+  - `refreshFsScanCache` no longer reloads `main.idx`.
+- **`MetaStore.Length()`** counts `len(Refs)` for a sorted index.
+- **Diff results** clone each path as it is recorded. `detachResult` is removed.
+- **Index files are only ever replaced by rename:**
+  - `NewTempIndexWriter` removes the old temp, then opens with `O_EXCL`;
+  - `PopBackup` restores through a temp file and a rename;
+  - `ListBackups` skips metadata that names a file outside its backup directory.
+- **Tests:** TC-1…TC-15, using pagemap residency, A/B equivalence, corruption, cancellation and in-place-writer checks. Also `TestLengthMatchesSkiplist`, `TestPopBackupIgnoresPlantedTempSymlink` and `TestPopBackupRefusesBackupOutsideStack`.
+
+### Notable
+- Retires the BACKLOG entries:
+  - "Streaming merge-iterator for the update/status comparison side";
+  - "Sorted-slice iterator instead of skiplist for read-only loaded indices";
+  - "Release or drop-behind retained read-only index mappings";
+  - "Path-scoped update still reloads main.idx in refreshFsScanCache".
+- Fixes a baseline defect. A run starting in the same second as a leftover `cache-<ts>.idx` truncated that file while it was mapped.
+- An index that is unsorted or has duplicate paths still goes through the skiplist.
+- Incremental wall time 7.3 → 8.1 s median, within the run-to-run spread (6.2–9.5 s).
+
+## Task 34.2: Stop Stats() reloading the index after update
+
+### Status: Complete (2026-12-06, under 1 day; estimate 0.5 day). Subtask of Task 34.
+### Impact: `dcfh update` no longer reloads the `main.idx` it has just written in order to report its totals. On the Task 33 corpus (2.25M entries, 570 MB index):
+- fresh peak RSS: 1.19 GB → 25 MB;
+- incremental peak RSS: 2.35 GB → 1.65 GB.
+
+### Changes
+- **`pkg/pipeline_update.go`**:
+  - `runWriteStage` counts file count and total size from the serialised entries.
+  - `promoteMainIndex` and `discardMainIndexTemp` replace the rename tail.
+  - A failed rename returns `*indexRetainedError`. A vanished temp is now a hard error; before, it returned nil.
+- **`pkg/repo_local.go`**: `Apply` uses the pipeline totals instead of `ms.Stats()`. A retained index becomes a warning in `UpdateResult.Warnings`.
+- **`cmd/dcfh/update.go`**: the warning is printed on stderr, sanitised, and appears in `--json` as `warnings`. The tree is skipped and the exit code stays 0.
+- **Tests:** `TestUpdateTotalsMatchStats`, `TestApplyDoesNotReloadMainIndex`, `TestApplyRenameFaultWarns`, `TestApplyVanishedTempFails` and `TestRenderUpdateResult`.
+
+### Notable
+- Retires the BACKLOG entry "Stats() after update reloads the new index".
+- Re-scoped the remaining RSS work into "Streaming merge-iterator for the update/status comparison side".
+- Added four BACKLOG findings:
+  - path-scoped update writes only the in-scope entries;
+  - the `refreshFsScanCache` reload;
+  - the swallowed status cache rename;
+  - an exit code for warnings.
+
+## Task 34.1: Honour global --meta-dir in subcommands
+
+### Status: Complete (2026-11-14, under 1 day; estimate 0.5 day). Subtask of Task 34.
+### Impact: `dcfh --meta-dir <ext> update` now reads and writes only `<ext>`. Before, it wrote to whichever repo the cwd discovered, and failed outside a repo.
+
+### Changes
+- `cmd/dcfh/update.go`: `RunE` resolves the repo after `resolveScopes` and `finaliseRootFlags`, the order `status`, `diff` and `dupes` already use. A single run also no longer mixes the cwd repo with `<ext>/config`.
+- `cmd/dcfh/common.go`: a comment on `findDcfhRepo` stating the ordering rule for `DisableFlagParsing` commands.
+- `cmd/dcfh/meta_dir_cli_test.go`: `TestGlobalMetaDirHonoured` covers `update` (flag before and after the subcommand, a cwd outside any repo, a missing meta dir) and `status`/`dupes` in both flag positions. Every case asserts the cwd repo's index bytes are unchanged.
+
+### Notable
+- Narrower than the BACKLOG entry, which this retires ("Global --meta-dir ignored by update, status, diff and dupes"). Only `update` was wrong; `status`, `diff` and `dupes` already honoured the flag.
+- A missing `--meta-dir` reports `repository not found: <path> does not exist`. `ResolveRepository` doesn't stat the directory, so the failure comes when the repository is opened.
+
 ## Task 33: Discovery — dcfh update RSS memory usage
 
 ### Status: Complete (2026-11-14, 1 day; estimate 1–2 days). Top-level discovery task; no decomposition signals.

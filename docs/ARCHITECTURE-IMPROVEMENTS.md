@@ -68,7 +68,7 @@ through it.
 
 ## 3. ~~Two rename sites for `main.idx`~~ — **resolved**
 
-- **Status**: closed. The legacy callback path (`UpdateCallback`, `performScanToSkiplist`, `pkg/callback_update.go`) has been deleted; `finaliseMainIndex` (`pkg/pipeline_update.go:174`) is now the single owner of the `main.idx` temp+rename contract.
+- **Status**: closed. The legacy callback path (`UpdateCallback`, `performScanToSkiplist`, `pkg/callback_update.go`) has been deleted; the `main.idx` temp+rename contract is owned by `pkg/pipeline_update.go`: `promoteMainIndex` does the rename (a failed rename retains the temp and is reported as an update warning) and `discardMainIndexTemp` removes the temp on failure.
 - **Note**: deleting the legacy path also removed the FATAL `os.Exit(1)` scaffolding inside `RecoverFromIndexWithFixes` and `RecoverWithStatePreservation`; those wrappers now return clean "v0.7 pipeline-based recovery not yet implemented" errors so `AutoRecover`'s strategy chain can fall through. See item 4.
 
 ## 4. ~~`recovery.go` is half-migrated to v0.7~~ — **resolved (cleanup); rewrite deferred**

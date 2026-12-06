@@ -1,0 +1,465 @@
+--- a/rssprobe.go
++++ b/rssprobe.go
+@@ -38,8 +38,7 @@
+ 
+ const (
+ 	ws           = "/var/tmp/dcfh-t33"
+-	dcfhBin      = "/usr/bin/dcfh"
+-	wantVersion  = "v0.13.32-LOCAL-ea18ad68"
++	baselineRev  = "d51a0f33" // Task 34.4 measures this commit only
+ 	testbedRoot  = "~"
+ 	testbedMeta  = "~/.dcfh"
+ 	refIndexSize = 569634256 // test-bed main.idx at task start
+@@ -53,12 +52,51 @@
+ 
+ var nameRe = regexp.MustCompile(`^[a-z0-9-]+$`)
+ 
++// Set only through setBin, from --bin/--want-version.
++var dcfhBin, wantVersion string
++
++func setBin(bin, want string) error {
++	if err := checkBin(bin); err != nil {
++		return fmt.Errorf("--bin %q: %w", bin, err)
++	}
++	if !strings.Contains(want, baselineRev) {
++		return fmt.Errorf("--want-version %q must contain %s", want, baselineRev)
++	}
++	dcfhBin, wantVersion = bin, want
++	return nil
++}
++
++// checkBin refuses a binary that someone else could have swapped.
++func checkBin(p string) error {
++	if !filepath.IsAbs(p) {
++		return errors.New("not absolute")
++	}
++	fi, err := os.Lstat(p)
++	if err != nil {
++		return err
++	}
++	if fi.Mode()&fs.ModeSymlink != 0 {
++		return errors.New("is a symlink")
++	}
++	if !fi.Mode().IsRegular() {
++		return errors.New("not a regular file")
++	}
++	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != os.Getuid() {
++		return errors.New("not owned by us")
++	}
++	if fi.Mode().Perm()&0o022 != 0 {
++		return errors.New("group- or world-writable")
++	}
++	return nil
++}
++
+ func main() {
+ 	if len(os.Args) < 2 {
+-		die("usage: rssprobe selfcheck|pathhist|gen|mutate|metasave|metarestore|run|summarise|guard")
++		die("usage: rssprobe selfcheck|pathhist|gen|mutate|metasave|metarestore|initmeta|run|summarise|guard")
+ 	}
+ 	cmds := map[string]func([]string) error{
+ 		"selfcheck":   cmdSelfcheck,
++		"initmeta":    cmdInitmeta,
+ 		"pathhist":    cmdPathhist,
+ 		"gen":         cmdGen,
+ 		"mutate":      cmdMutate,
+@@ -837,6 +875,7 @@
+ 
+ type runMeta struct {
+ 	Label        string            `json:"label"`
++	Cmd          string            `json:"cmd"`
+ 	Meta         string            `json:"meta"`
+ 	Root         string            `json:"root"`
+ 	Tick         string            `json:"tick"`
+@@ -1034,8 +1073,61 @@
+ 	return "", errors.New("too many runs")
+ }
+ 
++// cmdInitmeta re-creates ROOT/.dcfh with `dcfh init`, behind the same
++// binary and path guards as run, so measure.sh deletes nothing itself.
++func cmdInitmeta(args []string) error {
++	fl := flag.NewFlagSet("initmeta", flag.ContinueOnError)
++	bin := fl.String("bin", "", "absolute path of the dcfh binary")
++	want := fl.String("want-version", "", "substring the binary's --version must contain")
++	if err := fl.Parse(args); err != nil {
++		return err
++	}
++	if fl.NArg() != 2 {
++		return errors.New("usage: initmeta --bin B --want-version V META ROOT")
++	}
++	if err := setBin(*bin, *want); err != nil {
++		return err
++	}
++	meta, err := underAny(fl.Arg(0), treeAreas...)
++	if err != nil {
++		return err
++	}
++	root, err := underAny(fl.Arg(1), treeAreas...)
++	if err != nil {
++		return err
++	}
++	if meta != filepath.Join(root, ".dcfh") {
++		return fmt.Errorf("META %s must be ROOT/.dcfh", meta)
++	}
++	if err := secureDir(root); err != nil {
++		return err
++	}
++	if running, err := dcfhRunning(); err != nil || running {
++		return fmt.Errorf("a dcfh process is running (err=%v)", err)
++	}
++	ver, err := dcfhVersion()
++	if err != nil || !strings.Contains(ver, wantVersion) {
++		return fmt.Errorf("dcfh version %q (err=%v), want %s", ver, err, wantVersion)
++	}
++	if err := os.RemoveAll(meta); err != nil {
++		return err
++	}
++	env, _ := cleanEnv()
++	c := exec.Command(dcfhBin, "init", root)
++	c.Dir, c.Env = root, env
++	if out, err := c.CombinedOutput(); err != nil {
++		return fmt.Errorf("init: %v: %s", err, out)
++	}
++	fmt.Printf("initialised %s\n", meta)
++	return nil
++}
++
+ func cmdRun(args []string) error {
+ 	fl := flag.NewFlagSet("run", flag.ContinueOnError)
++	bin := fl.String("bin", "", "absolute path of the dcfh binary")
++	want := fl.String("want-version", "", "substring the binary's --version must contain")
++	cmdName := fl.String("cmd", "update", "update|status")
++	expectCache := fl.Bool("expect-cache-write", false, "status: META/cache.idx must be (re)written")
+ 	label := fl.String("label", "", "run label")
+ 	metaArg := fl.String("meta", "", "meta dir (under ws)")
+ 	root := fl.String("root", "", "repository root")
+@@ -1050,6 +1142,18 @@
+ 	if err := fl.Parse(args); err != nil {
+ 		return err
+ 	}
++	isUpdate := *cmdName == "update"
++	switch {
++	case !isUpdate && *cmdName != "status":
++		return fmt.Errorf("--cmd %q: want update or status", *cmdName)
++	case !isUpdate && (*save != "" || *expect != ""):
++		return errors.New("--save and --expect-changes are update-only")
++	case isUpdate && *expectCache:
++		return errors.New("--expect-cache-write is status-only")
++	}
++	if err := setBin(*bin, *want); err != nil {
++		return err
++	}
+ 	if err := checkName(*label); err != nil {
+ 		return err
+ 	}
+@@ -1100,10 +1204,10 @@
+ 	if err != nil {
+ 		return err
+ 	}
+-	rm := runMeta{Label: *label, Meta: meta, Root: *root, Tick: tick.String(), Pprof: !*noPprof, Version: ver,
++	rm := runMeta{Label: *label, Cmd: *cmdName, Meta: meta, Root: *root, Tick: tick.String(), Pprof: !*noPprof, Version: ver,
+ 		MemoryMax: *memMax, EnvRemoved: removed, EnvAdded: added, GoKnobs: knobs, Testbed: *testbed || *root == testbedRoot}
+ 	rm.Unit = fmt.Sprintf("rssprobe-%s-%d", *label, time.Now().UnixNano())
+-	argv := []string{dcfhBin, "--json", "--meta-dir", meta, "update"}
++	argv := []string{dcfhBin, "--json", "--meta-dir", meta, *cmdName}
+ 
+ 	stdout, err := os.OpenFile(filepath.Join(runDir, "stdout.json"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+ 	if err != nil {
+@@ -1131,6 +1235,10 @@
+ 	if fi, err := os.Stat(filepath.Join(meta, "main.idx")); err == nil {
+ 		preIdx = fi
+ 	}
++	var preCache fs.FileInfo
++	if fi, err := os.Stat(filepath.Join(meta, "cache.idx")); err == nil {
++		preCache = fi
++	}
+ 	cmd.Stdout, cmd.Stderr = stdout, stderr
+ 	rm.Start = time.Now()
+ 	if err := cmd.Start(); err != nil {
+@@ -1139,7 +1247,7 @@
+ 	pid := cmd.Process.Pid
+ 	defer exec.Command("systemctl", "--user", "stop", rm.Unit+".scope").Run() //nolint:errcheck // best effort
+ 
+-	cl := &http.Client{Timeout: *tick / 2}
++	cl := &http.Client{Timeout: max(*tick/2, 250*time.Millisecond)}
+ 	ticker := time.NewTicker(*tick)
+ 	defer ticker.Stop()
+ 	owned := *noPprof
+@@ -1148,7 +1256,7 @@
+ 	var ws4 syscall.WaitStatus
+ 	var ru syscall.Rusage
+ 	abort := ""
+-	for tickN := 0; ; tickN++ {
++	for {
+ 		wpid, werr := syscall.Wait4(pid, &ws4, syscall.WNOHANG, &ru)
+ 		if werr != nil {
+ 			return werr
+@@ -1182,14 +1290,13 @@
+ 				}
+ 			}
+ 		}
+-		if *tick >= time.Second || tickN%4 == 0 {
+-			if f, err := os.Open(fmt.Sprintf("/proc/%d/smaps", pid)); err == nil {
+-				tot, per, err := parseSmaps(f, meta)
+-				f.Close()
+-				if err == nil {
+-					row["idx_rss"] = i64(tot)
+-					row["idx_detail"] = idxDetail(per)
+-				}
++		// Every tick: (c) must come from the peak row or the one next to it.
++		if f, err := os.Open(fmt.Sprintf("/proc/%d/smaps", pid)); err == nil {
++			tot, per, err := parseSmaps(f, meta)
++			f.Close()
++			if err == nil {
++				row["idx_rss"] = i64(tot)
++				row["idx_detail"] = idxDetail(per)
+ 			}
+ 		}
+ 		if cg != "" {
+@@ -1284,7 +1391,7 @@
+ 	stdout.Close()
+ 	stderr.Close()
+ 	rm.StderrLines = countLines(filepath.Join(runDir, "stderr.txt"))
+-	if rm.Valid {
++	if rm.Valid && isUpdate {
+ 		// The write must have landed in META, not in some other discovered repo.
+ 		fi, err := os.Stat(filepath.Join(meta, "main.idx"))
+ 		if err != nil || (preIdx != nil && os.SameFile(fi, preIdx) && fi.ModTime().Equal(preIdx.ModTime())) {
+@@ -1292,7 +1399,7 @@
+ 		}
+ 	}
+ 	if rm.Valid {
+-		if err := postRun(&rm, runDir, *save, *expect, *testbed, env); err != nil {
++		if err := postRun(&rm, runDir, *save, *expect, *testbed, env, *expectCache, preCache); err != nil {
+ 			rm.Valid, rm.Result, rm.Reason = false, "invalid", err.Error()
+ 		}
+ 	}
+@@ -1370,10 +1477,10 @@
+ 	FileCount  int64  `json:"file_count"`
+ }
+ 
+-func postRun(rm *runMeta, runDir, save, expect string, testbed bool, env []string) error {
++func postRun(rm *runMeta, runDir, save, expect string, testbed bool, env []string, expectCache bool, preCache fs.FileInfo) error {
+ 	var uj updateJSON
+ 	if err := readJSON(filepath.Join(runDir, "stdout.json"), &uj); err != nil {
+-		return fmt.Errorf("update JSON: %w", err)
++		return fmt.Errorf("%s JSON: %w", rm.Cmd, err)
+ 	}
+ 	if uj.Repository != rm.Root {
+ 		return fmt.Errorf("Repository %q != root %q", uj.Repository, rm.Root)
+@@ -1382,6 +1489,16 @@
+ 	if fi, err := os.Stat(filepath.Join(rm.Meta, "main.idx")); err == nil {
+ 		rm.MainIdxSize = fi.Size()
+ 	}
++	if expectCache {
++		// Status must have done its real work: hashed and written cache.idx in META.
++		fi, err := os.Stat(filepath.Join(rm.Meta, "cache.idx"))
++		if err != nil {
++			return fmt.Errorf("META/cache.idx not written: %w", err)
++		}
++		if preCache != nil && os.SameFile(fi, preCache) {
++			return errors.New("META/cache.idx was not replaced")
++		}
++	}
+ 	if save == "" {
+ 		return nil
+ 	}
+@@ -1525,7 +1642,7 @@
+ 	at.PeakT, _ = strconv.ParseFloat(peak["t"], 64)
+ 	if math.Abs(float64(at.Peak-at.Maxrss)) > 0.05*float64(at.Maxrss) {
+ 		at.Valid = false
+-		at.Note = "sampled peak not within 5% of Maxrss; rerun with --tick 250ms"
++		at.Note = "sampled peak not within 5% of Maxrss; rerun with --tick 100ms"
+ 	}
+ 	if rm.Ticks > 0 && rm.Pprof && float64(rm.PprofMissing) >= 0.10*float64(rm.Ticks) {
+ 		at.Valid = false
+@@ -1541,7 +1658,8 @@
+ 		}
+ 		return -1
+ 	}
+-	if ci := nearest(func(r map[string]string) bool { return r["idx_rss"] != "" }); ci >= 0 {
++	ci := nearest(func(r map[string]string) bool { return r["idx_rss"] != "" })
++	if ci >= 0 {
+ 		at.C = num(rows[ci], "idx_rss")
+ 	}
+ 	pr := nearest(func(r map[string]string) bool { return r["pprof_ok"] == "1" })
+@@ -1553,6 +1671,15 @@
+ 		}
+ 		return at, nil
+ 	}
++	// A breakdown is only trusted when both its sources sit at the peak.
++	if ci < 0 || ci-pi > 1 || pi-ci > 1 {
++		at.Valid = false
++		at.Note = strings.TrimPrefix(at.Note+"; idx_rss row not adjacent to peak", "; ")
++	}
++	if pr-pi > 1 || pi-pr > 1 {
++		at.Valid = false
++		at.Note = strings.TrimPrefix(at.Note+"; pprof row not adjacent to peak", "; ")
++	}
+ 	r := rows[pr]
+ 	at.PprofRowT, _ = strconv.ParseFloat(r["t"], 64)
+ 	at.Phases = r["phases"]
+@@ -1561,6 +1688,10 @@
+ 	at.D = num(r, "stack_inuse") + num(r, "mspan_inuse") + num(r, "mcache_inuse") + num(r, "gc_sys") +
+ 		num(r, "other_sys") + num(r, "buckhash_sys") + (num(peak, "rss_file") - at.C)
+ 	at.Gap = at.Peak - at.A - at.B - at.C - at.D
++	if math.Abs(float64(at.Gap)) > 0.05*float64(at.Peak) {
++		at.Valid = false
++		at.Note = strings.TrimPrefix(at.Note+"; parts leave >5% of peak unexplained", "; ")
++	}
+ 	return at, nil
+ }
+ 
+@@ -1889,6 +2020,15 @@
+ const gLoadWalk = "#\t0x1\tgithub.com/m/d/pkg.(*MetaStore).collectEntryRefs+0x9\t/x/index.go:400\n#\t0x2\tgithub.com/m/d/pkg.(*MetaStore).scanPathRecursive+0x1\t/x/scan.go:180\n"
+ 
+ func cmdSelfcheck(args []string) error {
++	fl := flag.NewFlagSet("selfcheck", flag.ContinueOnError)
++	bin := fl.String("bin", "", "absolute path of the dcfh binary (U8)")
++	want := fl.String("want-version", "", "substring the binary's --version must contain")
++	if err := fl.Parse(args); err != nil {
++		return err
++	}
++	if err := setBin(*bin, *want); err != nil {
++		return err
++	}
+ 	fails := 0
+ 	check := func(id string, ok bool, format string, a ...any) {
+ 		status := "ok  "
+@@ -1961,6 +2101,12 @@
+ 		check("U5 accept", err == nil, "%s: %v", c.p, err)
+ 	}
+ 
++	if err := selfcheckAttribute(scDir, check); err != nil {
++		return err
++	}
++	if err := selfcheckBin(scDir, check); err != nil {
++		return err
++	}
+ 	if err := selfcheckBallast(scDir, check); err != nil {
+ 		return err
+ 	}
+@@ -1981,6 +2127,123 @@
+ 		int64(r.MCacheInuse), int64(r.GCSys), int64(r.OtherSys), int64(r.BuckHashSys), int64(r.NumGC), int64(r.NextGC)}
+ }
+ 
++// selfcheckAttribute is TC-U9: attribute() must reject a breakdown not taken
++// at the peak, or one that leaves more than 5 % of the peak unexplained.
++func selfcheckAttribute(dir string, check func(string, bool, string, ...any)) error {
++	const mib = 1 << 20
++	// Peak is row 2 (100 MiB); a+b+c+d = 40+20+20+18 = 98 MiB, so the gap is 2 %.
++	full := map[string]string{"pprof_ok": "1", "heap_inuse": i64(40 * mib), "heap_idle": i64(30 * mib),
++		"heap_released": i64(10 * mib), "other_sys": i64(16 * mib), "idx_rss": i64(20 * mib)}
++	cases := []struct {
++		name      string
++		pprof     bool
++		pprofRow  int // -1: none
++		idxRow    int // -1: none
++		heapInuse int64
++		wantValid bool
++	}{
++		{"pprof row 2 from peak", true, 0, 2, 40, false},
++		{"idx_rss row 2 from peak", true, 2, 4, 40, false},
++		{"gap 6 %", true, 2, 2, 36, false},
++		{"adjacent, gap 2 %", true, 2, 2, 40, true},
++		{"no-pprof, gap 100 %", false, -1, -1, 40, true},
++	}
++	for i, c := range cases {
++		rd := filepath.Join(dir, fmt.Sprintf("u9-%d", i))
++		if err := secureDir(rd); err != nil {
++			return err
++		}
++		rm := runMeta{Valid: true, Result: "ok", Pprof: c.pprof, Ticks: 5, MaxrssBytes: 100 * mib, MainIdxSize: 500 * mib}
++		if err := writeJSON(filepath.Join(rd, "meta.json"), rm); err != nil {
++			return err
++		}
++		var b strings.Builder
++		cw := csv.NewWriter(&b)
++		_ = cw.Write(csvHeader)
++		for r := 0; r < 5; r++ {
++			row := map[string]string{"t": fmt.Sprintf("%d.000", r), "vmrss": i64(50 * mib), "rss_file": i64(22 * mib), "pprof_ok": "0"}
++			if r == 2 {
++				row["vmrss"] = i64(100 * mib)
++			}
++			if r == c.pprofRow {
++				for k, v := range full {
++					if k != "idx_rss" {
++						row[k] = v
++					}
++				}
++				row["heap_inuse"] = i64(c.heapInuse * mib)
++			}
++			if r == c.idxRow {
++				row["idx_rss"] = full["idx_rss"]
++			}
++			rec := make([]string, len(csvHeader))
++			for j, h := range csvHeader {
++				rec[j] = row[h]
++			}
++			_ = cw.Write(rec)
++		}
++		cw.Flush()
++		if err := os.WriteFile(filepath.Join(rd, "timeline.csv"), []byte(b.String()), 0o600); err != nil {
++			return err
++		}
++		at, err := attribute(rd)
++		ok := err == nil && at.Valid == c.wantValid && (c.wantValid || at.Note != "")
++		if c.name == "adjacent, gap 2 %" {
++			ok = ok && at.A == 40*mib && at.B == 20*mib && at.C == 20*mib && at.D == 18*mib
++		}
++		check("U9 "+c.name, ok, "valid=%v note=%q a=%s b=%s c=%s d=%s err=%v", at.Valid, at.Note, human(at.A), human(at.B), human(at.C), human(at.D), err)
++	}
++	return nil
++}
++
++// selfcheckBin is TC-U10: bad --bin/--want-version values and invalid flag
++// combinations are rejected before anything is executed.
++func selfcheckBin(dir string, check func(string, bool, string, ...any)) error {
++	saved := [2]string{dcfhBin, wantVersion}
++	defer func() { dcfhBin, wantVersion = saved[0], saved[1] }()
++	marker := filepath.Join(dir, "sentinel-ran")
++	sentinel := filepath.Join(dir, "sentinel")
++	script := []byte("#!/bin/sh\n: > " + marker + "\n")
++	if err := os.WriteFile(sentinel, script, 0o700); err != nil {
++		return err
++	}
++	loose := filepath.Join(dir, "sentinel-loose")
++	if err := os.WriteFile(loose, script, 0o700); err != nil {
++		return err
++	}
++	if err := os.Chmod(loose, 0o757); err != nil {
++		return err
++	}
++	link := filepath.Join(dir, "sentinel-link")
++	if err := os.Symlink(sentinel, link); err != nil {
++		return err
++	}
++	ver := "v0.13.23-SNAPSHOT-" + baselineRev
++	for _, c := range []struct{ name, bin, want string }{
++		{"bin symlink", link, ver}, {"bin 0757", loose, ver}, {"bin relative", "sentinel", ver}, {"bin directory", dir, ver},
++		{"version empty", sentinel, ""}, {"version without baseline", sentinel, "v0.13.23-SNAPSHOT-deadbeef"},
++	} {
++		check("U10 "+c.name, setBin(c.bin, c.want) != nil, "")
++	}
++	meta := filepath.Join(dir, "tree", ".dcfh")
++	base := []string{"--bin", sentinel, "--want-version", ver, "--label", "u10", "--meta", meta, "--root", filepath.Join(dir, "tree")}
++	for _, c := range []struct {
++		name  string
++		extra []string
++	}{
++		{"cmd bogus", []string{"--cmd", "diff"}},
++		{"status --save", []string{"--cmd", "status", "--save", "fresh"}},
++		{"status --expect-changes", []string{"--cmd", "status", "--expect-changes", "/dev/null"}},
++		{"update --expect-cache-write", []string{"--cmd", "update", "--expect-cache-write"}},
++	} {
++		check("U10 run "+c.name, cmdRun(append(append([]string{}, base...), c.extra...)) != nil, "")
++	}
++	check("U10 initmeta bin symlink", cmdInitmeta([]string{"--bin", link, "--want-version", ver, meta, filepath.Join(dir, "tree")}) != nil, "")
++	_, err := os.Lstat(marker)
++	check("U10 nothing executed", errors.Is(err, fs.ErrNotExist), "marker err=%v", err)
++	return nil
++}
++
+ // selfcheckBallast is TC-U4: known heap + mmap ballast must be attributed.
+ func selfcheckBallast(dir string, check func(string, bool, string, ...any)) error {
+ 	heap := make([]byte, 256<<20)

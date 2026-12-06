@@ -1,6 +1,7 @@
 package dircachefilehash
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -76,8 +77,9 @@ func (ms *MetaStore) loadIndexShared(path string) (*Index, error) {
 	return idx, nil
 }
 
-// LoadMainIndex loads the main index file into a skiplist with "main" context
-func (ms *MetaStore) LoadMainIndex() (*skiplistWrapper, error) {
+// loadMainIndexShared returns the memoised main index, creating an empty
+// main.idx if none exists.
+func (ms *MetaStore) loadMainIndexShared() (*Index, error) {
 	idx, err := ms.loadIndexShared(ms.IndexFile)
 	if os.IsNotExist(err) {
 		if err := ms.createEmptyIndex(); err != nil {
@@ -95,8 +97,58 @@ func (ms *MetaStore) LoadMainIndex() (*skiplistWrapper, error) {
 		idx.File.Type = "main"
 		ms.registerIndex("main", idx.File)
 	}
+	return idx, nil
+}
 
+// LoadMainIndex loads the main index file into a skiplist with "main" context
+func (ms *MetaStore) LoadMainIndex() (*skiplistWrapper, error) {
+	idx, err := ms.loadMainIndexShared()
+	if err != nil {
+		return nil, err
+	}
 	return buildSkiplistFromRefs(idx.Refs, MainContext), nil
+}
+
+// mainIterator streams main.idx in path order. A sorted index is streamed
+// in place; an out-of-order or duplicate-path one falls back to a skiplist,
+// which sorts and collapses it as before.
+func (ms *MetaStore) mainIterator(ctx context.Context, name string) (BinaryEntryIterator, error) {
+	idx, err := ms.loadMainIndexShared()
+	if err != nil {
+		return nil, err
+	}
+	if idx.Sorted {
+		return newSortedRefsIterator(ctx, idx, name), nil
+	}
+	return NewBinaryEntrySkiplistIterator(ctx, buildSkiplistFromRefs(idx.Refs, MainContext), name), nil
+}
+
+// overlayCache merges the cache overlay over base. On a cache load error it
+// returns base unchanged with the error, so the caller decides whether the
+// cache is optional (update) or required (status, diff).
+func (ms *MetaStore) overlayCache(ctx context.Context, base BinaryEntryIterator, name string) (BinaryEntryIterator, error) {
+	cache, err := ms.loadCacheIndex()
+	if err != nil {
+		return base, err
+	}
+	if cache.IsEmpty() {
+		return base, nil
+	}
+	return newMergeIterator(base, NewBinaryEntrySkiplistIterator(ctx, cache, "cache"), name), nil
+}
+
+// mainCacheIterator streams the cache+main view, failing on a cache error.
+func (ms *MetaStore) mainCacheIterator(ctx context.Context, name string) (BinaryEntryIterator, error) {
+	base, err := ms.mainIterator(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	it, err := ms.overlayCache(ctx, base, name)
+	if err != nil {
+		_ = base.Close()
+		return nil, fmt.Errorf("failed to load cache index: %w", err)
+	}
+	return it, nil
 }
 
 // LoadMergedMainCacheIndex loads the main index and merges the cache index on

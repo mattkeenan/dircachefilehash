@@ -96,7 +96,7 @@ func TestAtomic_MainRenameFault_PreservesIndex(t *testing.T) {
 	writeFile(t, ms.RootDir, "c.txt", "charlie\n") // ensure the faulted run has work
 
 	withRenameFault(t, errInjected)
-	// Rename failure is swallowed by the deferred finalise (FR3 carve-out).
+	// A rename failure retains the new index and runUpdate maps it to nil (FR3 carve-out).
 	if err := runUpdate(context.Background(), ms, ms.scanRun(), map[string]string{}); err != nil {
 		t.Fatalf("rename fault should be swallowed, update returned: %v", err)
 	}

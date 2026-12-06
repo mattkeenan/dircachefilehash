@@ -26,8 +26,16 @@ type TempIndexWriter struct {
 
 // NewTempIndexWriter creates a new temp index writer for the specified temp file
 func NewTempIndexWriter(ms *MetaStore, tempPath string) (*TempIndexWriter, error) {
-	// Create temp index file
-	file, err := fsOpenFile(tempPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644) //nolint:gosec // G302: .dcfh/ temp index file, non-secret (metadata + hashes)
+	// Unlink first so a fresh inode is written, never the old one in place:
+	// timestamped names have one-second resolution, so tempPath can name a
+	// cache-<ts>.idx this process has loaded and mapped (see dropPages).
+	if err := os.Remove(tempPath); err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("failed to remove stale temp index file %s: %w", tempPath, err)
+	}
+	// O_EXCL only refuses a file or symlink planted between the remove and
+	// this open. It is not mutual exclusion: a concurrent process using the
+	// same name loses its file to the remove above.
+	file, err := fsOpenFile(tempPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0644) //nolint:gosec // G302: .dcfh/ temp index file, non-secret (metadata + hashes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create temp index file %s: %w", tempPath, err)
 	}

@@ -7,6 +7,7 @@ import (
 	"crypto/sha512"
 	"fmt"
 	"hash"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,8 +51,53 @@ type mmapIndexFile struct {
 	FilePath   string       // File path for debugging/cleanup
 	headerSize int          // Version-dependent header size (V2HeaderSize or HeaderSize)
 	heapBacked bool         // Data is a GC'd transcode buffer (legacy load), not an mmap — never munmap it
+	mapped     bool         // Data is a read-only file mapping whose pages may be dropped (see dropPages)
 	mutex      sync.RWMutex // Protects Data/Size during mremap operations
 	refCount   int32        // Atomic reference counter for safe cleanup
+}
+
+// dropWindow is how much of a mapping is read between page drops, and how
+// far a streaming reader lags before dropping what lies behind it.
+const dropWindow = 8 << 20
+
+// madviseDrop releases the resident pages of data[from:to] with
+// MADV_DONTNEED, rounding inwards to whole pages so no byte outside the
+// range is affected. It returns the rounded end, which callers use as
+// their next start so no resident page is left between two windows.
+//
+// data must be a read-only file mapping: on heap, anonymous or written
+// private memory MADV_DONTNEED zero-fills the next read. No lock is taken.
+// Call mmapIndexFile.dropPages instead, which checks both.
+func madviseDrop(data []byte, from, to int) int {
+	pg := os.Getpagesize()
+	from = min(max(from, 0), len(data))
+	to = min(max(to, 0), len(data))
+	from = (from + pg - 1) / pg * pg
+	to = to / pg * pg
+	if from >= to {
+		return max(from, to)
+	}
+	if err := unix.Madvise(data[from:to], unix.MADV_DONTNEED); err != nil && IsDebugEnabled("load") {
+		VerboseLog(2, "madvise(DONTNEED) failed: %v", err)
+	}
+	return to
+}
+
+// dropPages releases the resident pages of Data[from:to] (offsets into
+// Data, so add headerSize to an entry offset). Only read-only file
+// mappings are dropped; heap images and unmapped files are left alone.
+//
+// Dropping is safe because a later access refaults the same bytes from
+// the file. That holds only while indices are never written in place —
+// every replacement is a rename — so a refault reads the bytes that were
+// validated at load. The read lock excludes Cleanup's munmap.
+func (mif *mmapIndexFile) dropPages(from, to int) int {
+	mif.mutex.RLock()
+	defer mif.mutex.RUnlock()
+	if !mif.mapped || mif.Data == nil {
+		return from
+	}
+	return madviseDrop(mif.Data, from, to)
 }
 
 // Cleanup safely unmaps and closes the index file
@@ -355,7 +401,7 @@ func (ms *MetaStore) openAndValidateIndex(filePath string) (*mmapIndexFile, *ind
 	// so a legacy file's integrity is checked against what it actually stored.
 	if (header.Flags & IndexFlagClean) == 0 {
 		VerboseLog(2, "Skipping header checksum validation for unclean file: %s", filePath)
-	} else if err := ms.verifyHeaderChecksum(data, header); err != nil {
+	} else if err := ms.verifyHeaderChecksum(data, header, nil); err != nil {
 		return nil, nil, fmt.Errorf("checksum verification failed: %w", err)
 	}
 
@@ -670,6 +716,7 @@ func (ms *MetaStore) loadIndexFromFileWithTracking(filePath string) (*Index, err
 		Type:       "loaded",
 		FilePath:   filePath,
 		headerSize: hdrSize,
+		mapped:     true,
 		// Start with refCount=1 so existing error-cleanup DecRef paths
 		// (and the read-only mmap memo's drain in Close) reach 0 and
 		// trigger Cleanup. The construction ref is owned by the memo.
@@ -681,7 +728,7 @@ func (ms *MetaStore) loadIndexFromFileWithTracking(filePath string) (*Index, err
 	if !isClean {
 		VerboseLog(2, "Skipping header checksum validation for unclean file: %s", filePath)
 	} else {
-		if err := ms.verifyHeaderChecksum(data, header); err != nil {
+		if err := ms.verifyHeaderChecksum(data, header, indexFile); err != nil {
 			indexFile.DecRef()
 			return nil, fmt.Errorf("checksum verification failed: %w", err)
 		}
@@ -716,58 +763,78 @@ func (ms *MetaStore) loadIndexFromFileWithTracking(filePath string) (*Index, err
 			refCount:   1,
 		}
 		heapHeader := (*indexHeader)(unsafe.Pointer(&image[0]))
-		refs, perr := ms.parseTrackedEntries(heapFile, heapHeader, image[HeaderSize:])
+		refs, sorted, perr := ms.parseTrackedEntries(heapFile, heapHeader, image[HeaderSize:])
 		if perr != nil {
 			heapFile.DecRef()
 			return nil, perr
 		}
-		return &Index{File: heapFile, Refs: refs, Stat: memoStat}, nil
+		return &Index{File: heapFile, Refs: refs, Stat: memoStat, Sorted: sorted}, nil
 	}
 
 	// Parse the entry region. The helper does not own indexFile; on error we
 	// release the construction ref here.
-	refs, err := ms.parseTrackedEntries(indexFile, header, data[hdrSize:])
+	refs, sorted, err := ms.parseTrackedEntries(indexFile, header, data[hdrSize:])
 	if err != nil {
 		indexFile.DecRef()
 		return nil, err
 	}
 
-	return &Index{File: indexFile, Refs: refs, Stat: memoStat}, nil
+	return &Index{File: indexFile, Refs: refs, Stat: memoStat, Sorted: sorted}, nil
 }
 
 // parseTrackedEntries walks the entry region of a tracking-loaded index and
 // returns one binaryEntryRef per entry. It does not own indexFile (the caller
 // holds the construction ref and releases it on error), keeping the cleanup
 // contract in loadIndexFromFileWithTracking rather than spread across the loop.
-func (ms *MetaStore) parseTrackedEntries(indexFile *mmapIndexFile, header *indexHeader, entryData []byte) ([]binaryEntryRef, error) {
-	var refs []binaryEntryRef
+//
+// sorted reports whether paths are strictly ascending under strings.Compare
+// (the skiplist's order), i.e. whether Refs can be streamed in place of a
+// skiplist. Parsed pages are dropped behind the walk.
+func (ms *MetaStore) parseTrackedEntries(indexFile *mmapIndexFile, header *indexHeader, entryData []byte) (refs []binaryEntryRef, sorted bool, err error) {
+	hdrSize := indexFile.headerSize
+	lastDrop := 0
+	// The final drop covers the whole mapping: fault-around re-maps pages
+	// behind each window, and the loop re-reads the header on page 0.
+	defer func() { indexFile.dropPages(0, math.MaxInt) }()
+
+	sorted = true
+	prev := ""
 	offset := 0
 	for i := uint32(0); i < header.EntryCount; i++ {
 		if offset >= len(entryData) {
-			return nil, fmt.Errorf("unexpected end of data at entry %d", i)
+			return nil, false, fmt.Errorf("unexpected end of data at entry %d", i)
+		}
+		if indexFile.mapped && hdrSize+offset-lastDrop >= dropWindow {
+			lastDrop = indexFile.dropPages(lastDrop, hdrSize+offset)
 		}
 
 		entry := (*binaryEntry)(unsafe.Pointer(&entryData[offset]))
 
 		if err := ms.validateEntryChaining(entry, offset, entryData, int(i)); err != nil {
-			return nil, fmt.Errorf("entry %d validation failed: %w", i, err)
+			return nil, false, fmt.Errorf("entry %d validation failed: %w", i, err)
 		}
 
 		if IsDebugEnabled("extravalidation") {
 			if err := entry.ValidateEntry(); err != nil {
-				return nil, fmt.Errorf("entry %d extra validation failed: %w", i, err)
+				return nil, false, fmt.Errorf("entry %d extra validation failed: %w", i, err)
 			}
 		}
+
+		path := entry.RelativePath()
+		if i > 0 && strings.Compare(prev, path) >= 0 {
+			sorted = false
+		}
+		prev = path
 
 		refs = append(refs, createBinaryEntryRef(entry, indexFile))
 
 		nextOffset := offset + int(entry.Size)
 		if nextOffset <= offset {
-			return nil, fmt.Errorf("entry %d has invalid size %d (would not advance)", i, entry.Size)
+			return nil, false, fmt.Errorf("entry %d has invalid size %d (would not advance)", i, entry.Size)
 		}
 
 		if IsDebugEnabled("indexchaining") && i < header.EntryCount-1 && nextOffset >= len(entryData) {
-			return nil, fmt.Errorf("entry %d size %d would exceed data bounds (offset %d + size = %d, max %d)",
+			return nil, false, fmt.Errorf("entry %d size %d would exceed data bounds (offset %d + size = %d, max %d)",
 				i, entry.Size, offset, nextOffset, len(entryData))
 		}
 
@@ -775,14 +842,15 @@ func (ms *MetaStore) parseTrackedEntries(indexFile *mmapIndexFile, header *index
 	}
 
 	if offset != len(entryData) {
-		return nil, fmt.Errorf("data size mismatch: consumed %d bytes, expected %d bytes", offset, len(entryData))
+		return nil, false, fmt.Errorf("data size mismatch: consumed %d bytes, expected %d bytes", offset, len(entryData))
 	}
 
-	return refs, nil
+	return refs, sorted, nil
 }
 
-// verifyHeaderChecksum verifies the checksum stored in the header
-func (ms *MetaStore) verifyHeaderChecksum(data []byte, header *indexHeader) error {
+// verifyHeaderChecksum verifies the checksum stored in the header. If
+// release is non-nil, each hashed window of its mapping is dropped behind.
+func (ms *MetaStore) verifyHeaderChecksum(data []byte, header *indexHeader, release *mmapIndexFile) error {
 	// Get the stored checksum from header
 	storedChecksum := header.Checksum[:]
 
@@ -808,9 +876,17 @@ func (ms *MetaStore) verifyHeaderChecksum(data []byte, header *indexHeader) erro
 	hasher.Reset()
 
 	// Hash entry data first (matches TempIndexWriter.WriteIoVecBatch)
+	// Hashed in windows, dropping each behind, so validation does not leave
+	// the whole mapping resident.
 	hdrSize := headerSizeForVersion(header.Version)
-	entryData := data[hdrSize:]
-	hasher.Write(entryData)
+	dropped := 0
+	for off := hdrSize; off < len(data); off += dropWindow {
+		end := min(off+dropWindow, len(data))
+		hasher.Write(data[off:end])
+		if release != nil {
+			dropped = release.dropPages(dropped, end)
+		}
+	}
 
 	// Hash header fields before checksum field (matches TempIndexWriter.addHeaderToChecksum)
 	headerBytes := (*[HeaderSize]byte)(unsafe.Pointer(header))

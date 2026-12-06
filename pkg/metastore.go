@@ -162,12 +162,19 @@ func (ms *MetaStore) Stats() (int, int64, error) {
 }
 
 // Length returns the total number of entries in the index (including deleted)
+//
+// A sorted index has no duplicate paths, so its entry count is len(Refs);
+// building a skiplist (as an unsorted index still needs, to collapse
+// duplicates) would cost more than the status run it frames.
 func (ms *MetaStore) Length() int {
-	skiplist, err := ms.LoadMainIndex()
+	idx, err := ms.loadMainIndexShared()
 	if err != nil {
 		return 0
 	}
-	return skiplist.Length()
+	if idx.Sorted {
+		return len(idx.Refs)
+	}
+	return buildSkiplistFromRefs(idx.Refs, MainContext).Length()
 }
 
 // IndexTimestamp returns the timestamp stored in the main index header (v3+).

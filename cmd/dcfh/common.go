@@ -222,6 +222,7 @@ type UpdateOutput struct {
 	FileCount    int      `json:"file_count"`
 	TotalSize    int64    `json:"total_size"`
 	TimeElapsed  string   `json:"time_elapsed"`
+	Warnings     []string `json:"warnings,omitempty"`
 }
 
 type DuplicateInfo struct {
@@ -309,16 +310,22 @@ func outputMessage(message string) {
 }
 
 // outputJSON outputs data as formatted JSON
-func outputJSON(data any) {
-	encoder := json.NewEncoder(os.Stdout)
+func outputJSON(data any) { outputJSONTo(os.Stdout, os.Stderr, data) }
+
+func outputJSONTo(stdout, stderr io.Writer, data any) {
+	encoder := json.NewEncoder(stdout)
 	encoder.SetIndent("", "  ")
 	if err := encoder.Encode(data); err != nil {
-		fmt.Fprintf(os.Stderr, "Error encoding JSON: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "Error encoding JSON: %v\n", err)
 	}
 }
 
 // findDcfhRepo returns the (rootDir, metaDir) for the current repository.
 // Results are cached after the first successful call.
+//
+// DisableFlagParsing commands must call it only after finaliseRootFlags:
+// an earlier call returns the cwd discovery, and the caller's copy is
+// not updated when --meta-dir later replaces the cache.
 func findDcfhRepo() (string, string, error) {
 	if cachedRepoRoot != "" {
 		return cachedRepoRoot, cachedMetaDir, nil

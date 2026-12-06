@@ -71,7 +71,8 @@ func RunStatusPipeline(ctx context.Context, ms *MetaStore, sr *ScanRun, cacheSki
 
 	// --- Stage 4: Write ---
 	wg.Go(func() {
-		err := runWriteStage(ctx, ms, tempPath, retiredCh)
+		// The totals describe the sparse cache delta, not the repo.
+		_, err := runWriteStage(ctx, ms, tempPath, retiredCh)
 		if err != nil && ctx.Err() == nil {
 			recordErr(fmt.Errorf("write stage: %w", err))
 		}

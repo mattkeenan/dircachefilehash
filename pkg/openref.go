@@ -58,7 +58,35 @@ func CanonicalName(sel string) string {
 // design — every fs-scan banks its hashing work, regardless of which Diff
 // caller asked for it.
 func OpenRef(ctx context.Context, ms *MetaStore, sr *ScanRun, ref IndexRef) (BinaryEntryIterator, func() error, error) {
-	sl, name, err := openRefSkiplist(ctx, ms, sr, ref)
+	// main, cache+main and fs-scan stream the mapping instead of building
+	// a skiplist from it.
+	switch ref.Type {
+	case RefTypeMain:
+		it, err := ms.mainIterator(ctx, "main")
+		if err != nil {
+			return nil, nil, fmt.Errorf("OpenRef main: %w", err)
+		}
+		return it, noopCloser, nil
+	case RefTypeCacheMain:
+		it, err := ms.mainCacheIterator(ctx, "cache+main")
+		if err != nil {
+			return nil, nil, fmt.Errorf("OpenRef cache+main: %w", err)
+		}
+		return it, noopCloser, nil
+	case RefTypeFsScan:
+		// The cache write is a structural property of opening fs-scan:
+		// every scan banks its hashing work into cache.idx.
+		if err := ms.refreshFsScanCache(ctx, sr); err != nil {
+			return nil, nil, fmt.Errorf("OpenRef fs-scan: %w", err)
+		}
+		it, err := ms.mainCacheIterator(ctx, "fs-scan")
+		if err != nil {
+			return nil, nil, fmt.Errorf("OpenRef fs-scan: %w", err)
+		}
+		return it, noopCloser, nil
+	}
+
+	sl, name, err := openRefSkiplist(ms, ref)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -69,7 +97,7 @@ func OpenRef(ctx context.Context, ms *MetaStore, sr *ScanRun, ref IndexRef) (Bin
 // skiplist and the iterator name. It returns no closer — the memo owns
 // every mapping until Close, and a DecRef here would unmap underneath it.
 // The OpenRef lifetime invariant applies to everything it returns.
-func openRefSkiplist(ctx context.Context, ms *MetaStore, sr *ScanRun, ref IndexRef) (*skiplistWrapper, string, error) {
+func openRefSkiplist(ms *MetaStore, ref IndexRef) (*skiplistWrapper, string, error) {
 	switch ref.Type {
 	case RefTypeMain:
 		sl, err := ms.LoadMainIndex()
@@ -97,15 +125,6 @@ func openRefSkiplist(ctx context.Context, ms *MetaStore, sr *ScanRun, ref IndexR
 
 	case RefTypeSnapshot:
 		return openSnapshotRef(ms, ref)
-
-	case RefTypeFsScan:
-		merged, err := ms.refreshFsScanCache(ctx, sr)
-		if err != nil {
-			return nil, "", fmt.Errorf("OpenRef fs-scan: %w", err)
-		}
-		// The cache write is a structural property of opening fs-scan:
-		// every scan banks its hashing work into cache.idx.
-		return merged, "fs-scan", nil
 
 	default:
 		return nil, "", fmt.Errorf("OpenRef: unknown ref type %q", ref.Type)

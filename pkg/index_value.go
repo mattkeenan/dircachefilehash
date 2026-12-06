@@ -11,6 +11,9 @@ type Index struct {
 	File *mmapIndexFile
 	Refs []binaryEntryRef
 	Stat cachedStat
+	// Sorted is true when Refs is strictly ascending by path, so it can be
+	// streamed directly instead of being built into a skiplist.
+	Sorted bool
 }
 
 // release DecRefs the underlying mmap. Safe on a nil receiver and on
