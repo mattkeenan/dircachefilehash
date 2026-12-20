@@ -497,7 +497,7 @@ This reasoning pattern is fundamental to effective development and must be consc
 - organised (not organized)
 
 ### Dependencies
-- **Go 1.26.0** floor, **go1.27.4** toolchain, with minimal external dependencies (floor raised from 1.24.3 by tcell, task 11; to 1.26.0 by `golang.org/x/net` v0.60.0, task 32)
+- **Go 1.26.0** floor, **go1.27.5** toolchain, with minimal external dependencies (floor raised from 1.24.3 by tcell, task 11; to 1.26.0 by `golang.org/x/net` v0.60.0, task 32)
 - **github.com/mattkeenan/zerocopyskiplist v0.9.0** - Zero-copy skiplist with vectorio integration
 - **github.com/google/vectorio** - Efficient bulk I/O operations via `writev()`
 - **golang.org/x/sys/unix** - System calls for mmap and file operations

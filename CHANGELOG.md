@@ -4,6 +4,28 @@ Per-task record of changes to dircachefilehash, maintained through the CWF workf
 
 Pre-CWF history — organised by release version under Keep a Changelog / Semantic Versioning, plus the earlier rejected-design log — is preserved in [`docs/changelog-old.md`](docs/changelog-old.md).
 
+## Task 36: Move to Go 1.27.5 and x/net v0.64.0
+
+### Status: Complete (2026-12-20; about 0.5 active hours measured by CwF, estimate 1.7)
+### Impact: Clears the four vulnerabilities that dcfh's code reached (GO-2026-7052, GO-2026-7039, GO-2026-7038, GO-2026-7037), so pre-commit accepts commits that stage Go files again.
+
+### Changes
+- **Toolchain**: go1.27.4 to go1.27.5. The `go` floor stays at 1.26.0.
+- **Modules**: `golang.org/x/net` v0.60.0 to v0.64.0, with the versions it requires: x/sys v0.50.0, x/term v0.48.0 and x/text v0.44.0.
+- **`CLAUDE.md`**: names the new toolchain, and the notification command uses `~`.
+- No Go source changes.
+
+### Notable
+- The pre-commit hook does not scan a commit that stages only `go.mod` and `go.sum`, and CI never runs the scan. This task ran it by hand; the gap is in the backlog.
+- go-git stays at v5.19.1, which has two vulnerabilities that dcfh's code does not reach (GO-2026-6213, GO-2026-6214; fixed in v5.19.2).
+
+### Retired Backlog Items
+#### Move to Go 1.27.5 and x/net v0.64.0 for four vulnerabilities
+
+<!-- UID: oFZ6DCUnhIdIXlCEk6jk0A -->
+
+govulncheck fails with go1.27.4: GO-2026-7052 (net/http http2, also golang.org/x/net v0.60.0), GO-2026-7039 (mime/multipart), GO-2026-7038 (encoding/json, reached from ServeWire and ParseEntryFromJSON) and GO-2026-7037 (net/http). Fixed in go1.27.5; GO-2026-7052 also needs golang.org/x/net v0.64.0. Until then .githooks/pre-commit refuses every commit that stages Go files. Update the toolchain line in go.mod, the dependency and the versions named in CLAUDE.md.
+
 ## Task 35: Update CwF to v2.0.328
 
 ### Status: Complete (2026-12-20; about 1.8 active hours measured by CwF, estimate 3–5)

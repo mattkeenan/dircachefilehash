@@ -616,11 +616,24 @@ For the CwF repository. (1) CHANGELOG 324 implies v2.1 tasks still close, but Se
 
 In staged mode .githooks/pre-commit runs git add on every staged Go file that gofmt reformats or that differs from the index, so hunks left out with git add -p are committed without a message. Predates Task 35, which only made CwF check the re-staged content. Likely fix: before gofmt, refuse if a staged Go file also has unstaged changes. Best done with "Pre-commit lint misses staged Go code when the tree is dirty", which is in the same hook.
 
-## Task: Move to Go 1.27.5 and x/net v0.64.0 for four vulnerabilities
+## Task: pre-commit --all fails at gopls on the non-Linux fsdedupe files
 
-### UID: oFZ6DCUnhIdIXlCEk6jk0A
-### Task-Type: chore
-### Priority: High
-### Identified in: Task 35 (TC-R1)
+### UID: 8fbBzcbkgQjJGL3L-vCdZg
+### Task-Type: bugfix
+### Priority: Low
+### Identified in: Task 36 (planning)
 
-govulncheck fails with go1.27.4: GO-2026-7052 (net/http http2, also golang.org/x/net v0.60.0), GO-2026-7039 (mime/multipart), GO-2026-7038 (encoding/json, reached from ServeWire and ParseEntryFromJSON) and GO-2026-7037 (net/http). Fixed in go1.27.5; GO-2026-7052 also needs golang.org/x/net v0.64.0. Until then .githooks/pre-commit refuses every commit that stages Go files. Update the toolchain line in go.mod, the dependency and the versions named in CLAUDE.md.
+`.githooks/pre-commit --all` stops at the gopls step with 37 errors such as "unknown field Mtim in struct literal of type syscall.Stat_t [darwin]". The cause is `pkg/fsdedupe/fsdedupe_other.go` and its test (`//go:build !linux`): naming them on the gopls command line makes it load a darwin view of `pkg`, which does not build there. Without those two files gopls reports nothing. Commits are not affected unless they stage one of the two. Reproduce: `git ls-files '*.go' | xargs gopls check -severity=error`. It fails the same way with go1.27.4 and go1.27.5. A possible fix is to pass gopls only the files that build on the current platform.
+
+## Task: govulncheck never runs on a commit that changes only go.mod or go.sum
+
+### UID: dbwA9u8gwDIEZzzSFNSMBA
+### Task-Type: bugfix
+### Priority: Medium
+### Identified in: Task 36
+
+`.githooks/pre-commit` exits with "No staged Go files, skipping checks." before it reaches `govulncheck`, so a commit that stages only `go.mod` and `go.sum` is never scanned. CI (`.github/workflows/ci.yml`) does not run `govulncheck` at all. A downgrade, or a move to a version with a known vulnerability, shows up only at the next commit that stages a Go file.
+
+Fix: run `govulncheck` in the hook when `go.mod` or `go.sum` is staged, and consider a CI step that runs it on every push. CI would also report vulnerabilities published after a commit was made.
+
+Found by the best-practice reviewer in Task 36's implementation review. Task 36 ran the scan by hand, so its result is not affected.
