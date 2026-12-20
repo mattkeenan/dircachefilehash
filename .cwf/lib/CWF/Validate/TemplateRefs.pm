@@ -36,8 +36,9 @@ use utf8;
 use Exporter 'import';
 use File::Spec;
 use CWF::WorkflowFiles ();
-use CWF::WorkflowFiles::V20 ();
-use CWF::WorkflowFiles::V21 ();
+use CWF::TaskLayout ();
+use CWF::Common qw(capture_git);
+use CWF::IO qw(read_bytes);
 
 our @EXPORT_OK = qw(validate);
 
@@ -52,11 +53,33 @@ sub validate {
     my %known = _known_names($git_root);
     my @violations;
 
-    for my $rel (_scoped_files($git_root)) {
-        my $src = _slurp("$git_root/$rel");
+    my ($files, $why) = _scoped_files($git_root);
+    if (!$files) {
+        # Fail closed. An empty file list from a FAILED git is indistinguishable
+        # from a clean tree, so reporting no violations here would report
+        # "validate: OK" over a scan that never ran. Returned rather than died,
+        # so cmd_validate's other nine reports survive.
+        return {
+            category => 'TEMPLATE_REFS',
+            file     => '(scan)',
+            field    => 'file enumeration',
+            actual   => $why,
+            expected => 'a working git, so template references can be checked',
+            fix      => 'Repair the repository or the git installation, then re-run validate. Template references are UNCHECKED until then.',
+        };
+    }
+
+    for my $rel (@$files) {
+        # Not through a symlink: a tracked link's target is scanned as itself.
+        my ($src) = read_bytes("$git_root/$rel");
         next unless defined $src;
         my $lineno = 0;
-        for my $line (split /\n/, $src, -1) {
+        # Scan-only: $TOKEN cannot reach a retained terminator, so this is
+        # converted for one line model rather than to fix anything. It is one of
+        # the two validators whose output genuinely is "line N", and the counter
+        # is unaffected — `split /^/` produces the same lines minus the trailing
+        # empty field that `-1` invented, and nothing here counted that.
+        for my $line (split /^/, $src) {
             $lineno++;
             while ($line =~ /$TOKEN/g) {
                 my $tok = $1;
@@ -88,12 +111,12 @@ sub _known_names {
         closedir $dh;
     }
 
-    # V20 has no supported_types(); reuse V21's (get_workflow_files falls back
-    # to the feature set for any type V20 does not enumerate).
-    for my $type (CWF::WorkflowFiles::V21::supported_types()) {
-        $known{$_}++ for @{ CWF::WorkflowFiles::V21::get_workflow_files($type) };
-        $known{$_}++ for @{ CWF::WorkflowFiles::V20::get_workflow_files($type) };
-    }
+    # One owner call, not two direct backend calls (Task 265, D5b). This
+    # validator asks the UNION question — is this name a workflow file at all —
+    # rather than the per-directory question the rest of CWF::TaskLayout
+    # answers, so the union is what it gets. The fail-closed assertion below is
+    # what makes deriving this safe rather than listing it.
+    $known{$_}++ for @{ CWF::TaskLayout::phase_names_union() };
 
     # workflow_file_mappings() returns an arrayref of {old,new} hashrefs; one
     # entry has an empty 'old' (no v1.0 predecessor), so guard on length.
@@ -115,29 +138,18 @@ sub _known_names {
 
 # Tracked *.md/*.pl/*.pm, excluding task instances and append-only history.
 # List-form invocation (no shell); -z because ls-files emits paths.
+#
+# Returns (\@files, undef) on success, or (undef, $why) when the enumeration
+# could not be trusted. The exit status is the whole contract: a missing git, a
+# non-repo root or a rejected pathspec would otherwise look like a clean, empty
+# tree.
 sub _scoped_files {
     my ($git_root) = @_;
-    open my $fh, '-|', 'git', '-C', $git_root, 'ls-files', '-z', '--',
+    my ($out, $code, $detail) = capture_git({}, '-C', $git_root, 'ls-files', '-z', '--',
         '*.md', '*.pl', '*.pm',
-        ':!implementation-guide', ':!BACKLOG.md', ':!CHANGELOG.md'
-        or die "[CWF] Validate::TemplateRefs: cannot run 'git ls-files': $!\n";
-    local $/ = "\0";
-    my @files;
-    while (my $path = <$fh>) {
-        chomp $path;                 # drop the trailing NUL ($/)
-        push @files, $path if length $path;
-    }
-    close $fh;
-    return @files;
-}
-
-sub _slurp {
-    my ($path) = @_;
-    open my $fh, '<:raw', $path or return;
-    local $/;
-    my $c = <$fh>;
-    close $fh;
-    return $c;
+        ':!implementation-guide', ':!BACKLOG.md', ':!CHANGELOG.md');
+    return (undef, CWF::Common::git_failed(q(ls-files), $code, $detail)) if $code;
+    return ([grep { length } split /\0/, $out], undef);
 }
 
 sub _violation {

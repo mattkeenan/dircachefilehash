@@ -1,14 +1,17 @@
 #!/usr/bin/env perl
 #
-# hierarchy-resolver - Resolve task paths to full directory paths
+# context-manager hierarchy - Resolve a task-id to its task directory
 #
-# Usage: hierarchy-resolver <task-path> [--format=json]
+# Usage: context-manager hierarchy <task-id> [--format=json]
+#
+# <task-id> is any accepted identifier: task-num, slug, branch, or task-path
+# (see .cwf/docs/glossary.md).
 #
 # Examples:
-#   hierarchy-resolver 1
-#   hierarchy-resolver 1.1
-#   hierarchy-resolver 1/1.1/1.1.1
-#   hierarchy-resolver 3.2 --format=json
+#   context-manager hierarchy 1
+#   context-manager hierarchy 1.1
+#   context-manager hierarchy 1-feature-x/1.1-bugfix-y
+#   context-manager hierarchy 3.2 --format=json
 #
 # Exit codes:
 #   0 - Success
@@ -21,62 +24,70 @@ use warnings;
 use utf8;
 use FindBin;
 use lib "$FindBin::Bin/../../../lib";
-use CWF::Common qw(check_perl5opt);
+use JSON::PP ();
+use CWF::Common qw(generate_slug);
 
-check_perl5opt();
 
-use CWF::TaskPath qw(normalize validate resolve);
+use CWF::TaskPath qw(parse_id_args resolve_arg reason_class parent_branch_ancestry format_branch);
+use CWF::IO qw(display init_script);
+init_script();
 
-# Parse arguments
-if (@ARGV < 1) {
-    print STDERR "Error: Missing required argument <task-path>\n";
-    print STDERR "Usage: hierarchy-resolver <task-path> [--format=json]\n";
-    exit 3;
-}
-
-my $task_path = $ARGV[0];
-my $format = "markdown";
-
-if (@ARGV > 1 && $ARGV[1] eq "--format=json") {
-    $format = "json";
-}
-
-# Normalize and validate
-$task_path = normalize($task_path);
-
-unless (validate($task_path)) {
-    print STDERR "Error: Invalid task path format: $task_path\n";
-    print STDERR "Expected format: <num> or <num>.<num> or <num>/<num>/<num>\n";
+my ($args, $perr) = parse_id_args(@ARGV);
+unless ($args) {
+    print STDERR "Error: $perr\n";
     exit 1;
 }
+my $format = $args->{format};
 
-# Resolve task path
-my $result = resolve($task_path);
-
+# Resolve from any accepted identifier form. The reason is input-free (never
+# echoes the raw argument); documented exit codes are preserved:
+# 3 = missing identifier, 1 = malformed, 2 = not found / not uniquely resolvable.
+my ($result, $err) = resolve_arg(@$args{qw(num_cand path_cand positional)});
 unless ($result) {
-    print STDERR "Error: Task not found: $task_path\n";
-    exit 2;
+    print STDERR "Error: $err\n";
+    my $class = reason_class($err);
+    exit($class eq 'missing' ? 3 : $class eq 'unresolved' ? 2 : 1);
 }
+
+# Parent-branch ancestry (strict-linear-history signal): 1 / 0 / undef.
+# Fed the resolved canonical num, never the raw argument.
+my $anc = parent_branch_ancestry($result->{num});
 
 # Output result
 if ($format eq "json") {
-    my $parent = $result->{parent_path} // "";
-    print qq({
-  "full_path": "$result->{full_path}",
-  "format": "$result->{format}",
-  "task_num": "$result->{num}",
-  "task_type": "$result->{type}",
-  "task_slug": "$result->{slug}",
-  "parent_path": "$parent",
-  "depth": $result->{depth}
-}
-);
+    # From the one branch producer, so callers never compose it themselves. The
+    # slug is the on-disk directory tail, which nothing validated; a name the
+    # copier would not have made yields no branch at all, because callers put
+    # this value into a suggested git command.
+    my $slug      = $result->{slug} // '';
+    my $canonical = length($slug) && generate_slug($slug) eq $slug;
+    my $branch    = $canonical
+        ? (format_branch($result->{num}, $result->{type}, $slug) // '')
+        : '';
+    # Encoded, not interpolated: full_path and task_slug are on-disk names, so
+    # json_text decodes them (A7); STDOUT's layer encodes the text once.
+    print JSON::PP->new->pretty->indent_length(2)->canonical->encode(CWF::Common::json_text({
+        full_path                 => $result->{full_path},
+        format                    => $result->{format},
+        (defined $result->{format_error} ? (format_error => $result->{format_error}) : ()),
+        task_num                 => $result->{num},
+        task_type                 => $result->{type},
+        task_slug                 => $slug,
+        branch                    => $branch,
+        parent_num                => $result->{parent_num} // '',
+        depth                     => $result->{depth} + 0,
+        parent_branch_is_ancestor => defined $anc
+            ? ($anc ? JSON::PP::true : JSON::PP::false) : undef,
+    }));
 } else {
     print "Task: $result->{num} ($result->{type})\n";
-    print "Path: $result->{full_path}\n";
-    print "Format: v$result->{format}\n";
-    if ($result->{parent_path}) {
-        print "Parent: $result->{parent_path}\n";
+    print 'Path: ' . display($result->{full_path}) . "\n";
+    print 'Format: ', (defined $result->{format} ? "v$result->{format}"
+                       : $result->{format_error} // 'unreadable'), "\n";
+    if ($result->{parent_num}) {
+        print "Parent: $result->{parent_num}\n";
+        my $anc_md = defined($anc) ? ($anc ? 'yes' : 'no') : 'unknown';
+        print "Parent branch ancestor of HEAD: $anc_md\n";
     }
 }
 

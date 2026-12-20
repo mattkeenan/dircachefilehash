@@ -2,11 +2,11 @@
 **Task**: {{taskNum}} ({{taskType}})
 
 ## Task Reference
-- **Task ID**: {{taskId}}
+- **Tracker ID**: {{trackerId}}
 - **Task URL**: {{taskUrl}}
 - **Parent Task**: {{parentTask}}
 - **Branch**: {{branchName}}
-- **Template Version**: 2.1
+- **Template Version**: 2.2
 
 ## Goal
 Define test strategy and validation approach for {{description}}.
@@ -65,7 +65,7 @@ Define test strategy and validation approach for {{description}}.
 **Next Action**: {{nextAction}}
 **Blockers**: None identified
 
-**See `.cwf/docs/workflow/workflow-steps.md#status-values` for valid status values**
+**See `.cwf/docs/workflow/phases.md#status-values` for valid status values**
 
 ## Actual Results
 *To be filled upon completion*

@@ -7,9 +7,9 @@ Task decomposition breaks large tasks into focused subtasks, enabling parallel w
 Decompose a task when **2 or more** of these signals trigger:
 
 ### 1. Time Signal
-- **Trigger**: Estimated >1 week for a workflow step OR >1 month for entire task
+- **Trigger**: Estimated >1 week for a phase OR >1 month for entire task
 - **Why**: Long durations increase risk, reduce feedback speed, and delay value delivery
-- **Action**: Break into subtasks that can complete in <1 week per workflow step
+- **Action**: Break into subtasks that can complete in <1 week per phase
 
 ### 2. People Signal
 - **Trigger**: Requires >2 people working on different parts simultaneously
@@ -64,7 +64,7 @@ Avoid decomposition when:
 
 ## Creating Subtasks
 
-Use `/cwf-new-subtask <parent-path> <num> <type> "description"`:
+Use `/cwf-new-subtask <parent-num> <num> <type> "description"`:
 ```bash
 # Create subtask 1.1 under parent task 1
 /cwf-new-subtask 1 1.1 chore "Database schema setup"
@@ -73,4 +73,8 @@ Use `/cwf-new-subtask <parent-path> <num> <type> "description"`:
 /cwf-new-subtask 1.1 1.1.1 feature "User model"
 ```
 
-Each subtask gets appropriate workflow files based on task type (feature: 10 files, bugfix: 7 files, hotfix: 7 files, chore: 6 files, discovery: 8 files) with explicit parent reference for context inheritance.
+Each subtask gets the workflow files its task type expects, with an explicit parent
+reference for context inheritance. For which files that is, see
+[Default Phase Sets](../skills/task-type-inference.md#default-phase-sets) — the table
+under test, rather than a count restated here that goes stale the next time a type
+changes shape.

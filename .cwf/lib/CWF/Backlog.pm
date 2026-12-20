@@ -3,14 +3,14 @@ package CWF::Backlog;
 # CWF::Backlog - Parser, serialiser, validator, and mutator for BACKLOG.md and
 # CHANGELOG.md (heading-tree format).
 #
-# Heading-tree parser: split by `^## (Task|Bug):` (BACKLOG) or `^## Task N:`
-# (CHANGELOG) headings. Each entry's H3 children are classified as metadata
-# (`### Key: Value`) or subsection (`### Name`). Body content is captured as
-# raw lines. No `---` separator semantics.
+# Heading-tree parser: split by `## (Task|Bug):` (BACKLOG) or `## Task <num>:`
+# (CHANGELOG) headings, recognised with CWF::MarkdownParser's heading rule. Each
+# entry's H3 children are metadata (`### Key: Value`, leading block only) or
+# subsections (`### Name`). Body content is captured as raw lines. No `---`
+# separator semantics. See _parse_tree for the structure errors.
 #
 # Round-trip property: `parse_*_tree → serialize_tree` is byte-identical for
-# canonical inputs. Postel-liberal inputs are canonicalised on serialise;
-# BACKLOG-007 / CHANGELOG-004 warn.
+# canonical inputs, and write_tree refuses to write anything for which it is not.
 #
 # Mutators (set_metadata_field, add_entry, delete_entry, append_retired_block_tree)
 # operate in-place on the parsed tree; the writer reads the mutated tree.
@@ -22,38 +22,59 @@ use strict;
 use warnings;
 use utf8;
 use Exporter 'import';
-use Encode qw(decode encode FB_CROAK LEAVE_SRC);
+use Digest::SHA qw(sha256);
+use MIME::Base64 qw(encode_base64url);
 use FindBin;
 use lib "$FindBin::Bin/../lib";
-use CWF::Common qw(generate_slug find_git_root);
-use CWF::ArtefactHelpers qw(atomic_write_text);
-use CWF::WorkflowFiles qw(load_config);
+use CWF::Common qw(generate_slug find_git_root printable);
+use CWF::IO qw(decode_text encode_text read_bytes write_bytes);
+use CWF::MarkdownParser qw(fence_map heading_of heading_text);
+use File::Basename ();
+use CWF::WorkflowFiles ();
+use CWF::TaskPath ();
+use CWF::TaskLayout ();
 
 our @EXPORT_OK = qw(
     parse_backlog_tree
     parse_changelog_tree
+    parse_tree_string
+    canonical_task_num
     serialize_tree
     write_tree
     write_backlog_tree
     write_changelog_tree
     metadata_get
     metadata_node
+    uid_nodes
+    valid_uid
+    valid_uids
+    serialize_entry_body
+    ensure_subsection
     set_metadata_field
     add_entry
     delete_entry
     find_all_entries_by_slug
     find_all_entries_by_title
     find_changelog_entry_by_task_num
+    duplicate_task_message
     append_retired_block_tree
-    block_exists_in_retired_tree
     bootstrap_changelog_entry
+    mint_uid
+    uid_index
+    retired_blocks
+    validate_uid_uniqueness
     resolve_task_title_from_dir
     validate_backlog_tree
     validate_changelog_tree
     backlog_structure_errors
     trim_blank_lines
+    canonical_diff
+    canonical_error
+    entry_diff
     $VALID_PRIORITIES
     $METADATA_KEY_RE
+    $UID_RE
+    $UID_COMMENT_RE
     @CANONICAL_SUBSECTIONS
 );
 
@@ -76,17 +97,31 @@ our $METADATA_KEY_RE = qr/[A-Z][\w\- ]*/;
 # retired-subsection insertion logic both consult this list.
 our @CANONICAL_SUBSECTIONS = ('Changes', 'Notable', 'Retired Backlog Items');
 
+# Backlog UID grammar (Task 301): a 22-character base64url digest, then an
+# optional ordinal suffix from 2. The base length is fixed, so a suffix cannot be
+# confused with a `-` inside the base.
+our $UID_RE = qr/\A[A-Za-z0-9_-]{22}(?:-(?:[2-9]|[1-9][0-9]+))?\z/;
+
+# The one UID-comment recogniser, lenient on purpose (any case, any spacing): the
+# retired-block reader, CHANGELOG-009 and the body-line refusal all use it, so a
+# variant form cannot slip past one and be adopted by another. Only the exact
+# `<!-- UID: <uid> -->` is ever written.
+our $UID_COMMENT_RE = qr/<!--\s*UID\s*:/i;
+
 #==============================================================================
 # File IO
 #==============================================================================
 
-sub _read_file_with_global_checks {
-    my ($path) = @_;
-    open(my $fh, '<:raw', $path)
-        or die "[CWF] ERROR: cannot read $path: $!\n";
-    local $/;
-    my $bytes = <$fh>;
-    close $fh;
+# The GLOBAL-001 checks and the line split, over bytes from anywhere: a file, or
+# a writer's own serialisation re-parsed before it is written. One route, so a
+# re-parse keeps the BOM, CRLF and control-character checks.
+# The one line producer (docs/conventions/perl.md): each line keeps its
+# terminator. The parser's line numbers and the canonical-form check's must come
+# from the same split, or GLOBAL-003 would point at the wrong line.
+sub _lines_of { return [split /^/, $_[0]] }
+
+sub _check_and_split {
+    my ($bytes, $path) = @_;
 
     my @global_errors;
 
@@ -112,39 +147,23 @@ sub _read_file_with_global_checks {
     }
 
     # Decode UTF-8 (after stripping BOM)
-    my $text = decode('UTF-8', $bytes, FB_CROAK | LEAVE_SRC);
+    my $text = decode_text($bytes, $path // 'input');
 
-    # Split into lines preserving trailing newlines
-    my @lines = ($text =~ /[^\n]*\n?/g);
-    # Drop trailing empty match from the regex
-    pop @lines while @lines && $lines[-1] eq '';
-
-    return (\@lines, \@global_errors);
+    return (_lines_of($text), \@global_errors);
 }
 
 #==============================================================================
 # Fence-state map (shared across parsers, serialiser, validators)
 #==============================================================================
-
-# Returns an arrayref of booleans, one per input line: true when the line is
-# inside a fenced code block. A line containing exactly `^```` toggles the
-# fence and is itself considered "in fence" (delimiter lines are not editable
-# content). Single source of fence truth — never rebuild per-rule.
-sub _build_fence_map {
-    my ($lines) = @_;
-    my @map;
-    my $in = 0;
-    for my $line (@$lines) {
-        if ($line =~ /^```/) {
-            push @map, 1;
-            $in = !$in;
-        }
-        else {
-            push @map, $in ? 1 : 0;
-        }
-    }
-    return \@map;
-}
+#
+# The map comes from `CWF::MarkdownParser::fence_map` — this module's private
+# `_build_fence_map` was deleted, not wrapped. Its delimiter treatment (opener
+# and closer both inside the fence) matched; its rule WIDTH did not: it saw only
+# /^```/ at column 0, so no tilde fence, no 0-3 space indent, no closer-length
+# match and no info-string rule. That map feeds the serialiser as well as the
+# parsers, so the widening is a round-trip question over BACKLOG.md.
+#
+# See `.cwf/docs/reference/cwf-markdown-reader.md#the-fence-rule-roster`.
 
 #==============================================================================
 # Tree parser: heading-based tree, no `---` separators
@@ -156,7 +175,7 @@ sub _build_fence_map {
 #     entries => [
 #       {
 #         type          => "Task" | "Bug",        # BACKLOG type marker
-#         task_num      => 131 | undef,           # CHANGELOG only; undef for BACKLOG
+#         task_num      => "275.3" | undef,       # CHANGELOG only, a string; undef for BACKLOG
 #         title         => "...",
 #         header_lineno => N,
 #         metadata      => [{key, value, lineno}, ...],
@@ -179,16 +198,30 @@ sub _build_fence_map {
 #   <sub.body_raw lines>\n
 #   \n                            (between subsections / before next entry)
 #
-# Round-trip is byte-identical for entries already in canonical form. Postel-
-# liberal inputs (body before metadata, etc.) are reordered to canonical on
-# write; BACKLOG-007 / CHANGELOG-004 warn about non-canonical inputs.
+# Round-trip is byte-identical for entries already in canonical form. Blank-line
+# placement is canonicalised on write; content never moves, because a
+# metadata-shaped heading below body is a subsection rather than metadata.
 
 sub parse_backlog_tree   { return _parse_path($_[0], 'backlog');   }
 sub parse_changelog_tree { return _parse_path($_[0], 'changelog'); }
 
 sub _parse_path {
     my ($path, $kind) = @_;
-    my ($lines, $global_errors) = _read_file_with_global_checks($path);
+    # Any reason is fatal, a symlink included: write_tree refuses one too, so
+    # the read and the write agree.
+    my ($bytes, $why, undef, $detail) = read_bytes($path);
+    die "[CWF] ERROR: cannot read " . printable($path) . ": $why ($detail)\n"
+        unless defined $bytes;
+    return parse_tree_string($bytes, $kind, $path);
+}
+
+# parse_tree_string($bytes, 'backlog'|'changelog' [, $path]) -> ($tree, \@errors)
+#
+# The same parse as parse_*_tree, over bytes already in hand. $path only labels
+# the errors.
+sub parse_tree_string {
+    my ($bytes, $kind, $path) = @_;
+    my ($lines, $global_errors) = _check_and_split($bytes, $path);
     my ($tree, $parse_errors) = _parse_tree($lines, $kind);
     $_->{file} //= $path for @$parse_errors;
     push @$global_errors, @$parse_errors;
@@ -196,13 +229,12 @@ sub _parse_path {
     # validator can reuse them (avoids a second serialise + tokenise + fence
     # rebuild per validate call).
     $tree->{_source_lines} = $lines;
-    $tree->{_source_fence} = _build_fence_map($lines);
+    $tree->{_source_fence} = scalar fence_map($lines);
     return ($tree, $global_errors);
 }
 
-# Trim leading and trailing blank lines in place. Public: the helper script
-# uses this from `cmd_add` and the canonicaliser to keep blank-handling
-# consistent with the parser.
+# Trim leading and trailing blank lines in place. Public: the helper script's
+# canonicaliser uses it to keep blank-handling consistent with the parser.
 sub trim_blank_lines {
     my ($arr) = @_;
     return unless ref $arr eq 'ARRAY';
@@ -221,69 +253,133 @@ sub _check_heading_control {
     }
 }
 
+# canonical_task_num($n) -> 1 | 0
+#
+# The repository's task-number grammar, CWF::TaskPath::validate, which refuses a
+# leading zero in any component. Numbers are compared as strings, so `0275` or
+# `275.03` would miss `## Task 275` and a bootstrap would write a duplicate.
+sub canonical_task_num {
+    my ($n) = @_;
+    return CWF::TaskPath::validate($n);
+}
+
+# ($type_or_num, $title) when a level-2 heading's raw text is an entry heading,
+# else the empty list.
+sub _entry_of {
+    my ($text, $kind) = @_;
+    if ($kind eq 'backlog') {
+        return $text =~ /\A(Task|Bug):[ \t]*(.+?)\z/ ? ($1, $2) : ();
+    }
+    return () unless $text =~ /\ATask[ \t]+(\S+?):[ \t]*(.+?)\z/;
+    my ($num, $title) = ($1, $2);
+    return canonical_task_num($num) ? ($num, $title) : ();
+}
+
+# The entry parser, on CWF::MarkdownParser's heading rule (Task 275.3, c- D12).
+#
+# heading_of decides whether an unfenced line is a heading and its level; the
+# entry and metadata grammars then classify it:
+#   - level 2 matching the entry grammar opens an entry, and its leading block;
+#   - level 1 or 2 otherwise, after the first entry, is a structure error
+#     (BACKLOG-008 / CHANGELOG-006): the entry ends, and the lines up to the next
+#     entry heading go nowhere. Before, such a heading was absorbed into the
+#     entry above it, which no other reader agrees with;
+#   - level 3 in an entry is metadata ONLY while the leading block is open (the
+#     blank and metadata-shaped lines directly under the entry heading), and a
+#     subsection otherwise, so a `### Key: value` after body is never hoisted;
+#   - anything else is body, and closes the leading block unless it is blank.
+# An unclosed fence, or an entry heading inside a fence, is BACKLOG-009 /
+# CHANGELOG-007. Both kinds mark the tree `_structure_invalid`, which write_tree
+# refuses. Messages name the kind and the line, never the text.
 sub _parse_tree {
     my ($lines, $kind) = @_;
-    my $fence = _build_fence_map($lines);
-    my $tree  = { intro => [], entries => [] };
+    my ($fence, $unclosed, $open_idx) = fence_map($lines);
+    my $tree  = { intro => [], entries => [], _kind => $kind };
     my @errs;
 
-    my $entry_re = $kind eq 'backlog'
-        ? qr/^## (Task|Bug):[ \t]*(.+?)[ \t]*\n?\z/
-        : qr/^## Task[ \t]+(\d+):[ \t]*(.+?)[ \t]*\n?\z/;
+    my ($stray_rule, $fence_rule) = $kind eq 'backlog'
+        ? ('BACKLOG-008', 'BACKLOG-009')
+        : ('CHANGELOG-006', 'CHANGELOG-007');
     my $h3_meta_re = qr/^(${METADATA_KEY_RE}):[ \t]*(.*?)\s*\z/;
 
-    my $cur_entry;
-    my $body_target = $tree->{intro};
+    my $structure_error = sub {
+        my ($rule, $i, $what) = @_;
+        push @errs, {
+            line     => $i + 1,
+            rule     => $rule,
+            severity => 'error',
+            message  => "$what at line " . ($i + 1),
+        };
+        $tree->{_structure_invalid} = 1;
+    };
 
-    for (my $i = 0; $i < @$lines; $i++) {
+    $structure_error->($fence_rule, $open_idx, 'fence opened here is never closed')
+        if $unclosed;
+
+    my ($cur_entry, $leading_open);
+    my $body_target = $tree->{intro};    # undef: a discarded stray region
+
+    for my $i (0 .. $#$lines) {
         my $line = $lines->[$i];
+        (my $raw = $line) =~ s/\n\z//;
+        my ($level) = heading_of($raw);
 
-        if (!$fence->[$i] && $line =~ $entry_re) {
-            my ($cap1, $cap2) = ($1, $2);
-            _check_heading_control($cap2, $i + 1, \@errs);
-            $cur_entry = {
-                type            => $kind eq 'backlog' ? $cap1 : 'Task',
-                task_num        => $kind eq 'backlog' ? undef : ($cap1 + 0),
-                title           => $cap2,
-                header_lineno   => $i + 1,
-                metadata        => [],
-                subsections     => [],
-                body_raw        => [],
-                # Set true when body content arrives before the first metadata
-                # node — drives BACKLOG-007 / CHANGELOG-004 warnings.
-                body_before_meta => 0,
-            };
-            push @{$tree->{entries}}, $cur_entry;
-            $body_target = $cur_entry->{body_raw};
+        if ($fence->[$i]) {
+            $structure_error->($fence_rule, $i, 'entry heading inside a fence')
+                if defined $level && $level == 2 && _entry_of(heading_text($raw), $kind);
+            push @$body_target, $line if $body_target;
+            $leading_open = 0;
             next;
         }
 
-        if (!$fence->[$i] && $cur_entry && $line =~ /^###[ \t]+(.+?)[ \t]*\n?\z/) {
-            my $text = $1;
-            _check_heading_control($text, $i + 1, \@errs);
-            if ($text =~ $h3_meta_re) {
-                push @{$cur_entry->{metadata}}, {
-                    key    => $1,
-                    value  => $2,
-                    lineno => $i + 1,
-                };
-                # If body_raw already holds non-blank content, this is the
-                # first metadata seen *after* body — record for BACKLOG-007.
-                $cur_entry->{body_before_meta} = 1
-                    if !$cur_entry->{body_before_meta} && _any_nonblank($cur_entry->{body_raw});
-            } else {
-                my $sub = {
-                    name     => $text,
-                    lineno   => $i + 1,
-                    body_raw => [],
-                };
+        unless (defined $level) {
+            push @$body_target, $line if $body_target;
+            $leading_open = 0 if $raw !~ /\A[ \t]*\z/;
+            next;
+        }
+
+        _check_heading_control($raw, $i + 1, \@errs);
+        # heading_text, not heading_of's title: names are written back, and a
+        # trimmed closing `#` run would be rewritten on the next write.
+        my $text = heading_text($raw);
+
+        if ($level == 2 and my ($cap1, $title) = _entry_of($text, $kind)) {
+            $cur_entry = {
+                type          => $kind eq 'backlog' ? $cap1 : 'Task',
+                task_num      => $kind eq 'backlog' ? undef : $cap1,
+                title         => $title,
+                header_lineno => $i + 1,
+                metadata      => [],
+                subsections   => [],
+                body_raw      => [],
+            };
+            push @{$tree->{entries}}, $cur_entry;
+            $body_target  = $cur_entry->{body_raw};
+            $leading_open = 1;
+            next;
+        }
+
+        if ($level <= 2 && @{$tree->{entries}}) {
+            $structure_error->($stray_rule, $i, "level-$level heading that is not an entry");
+            ($cur_entry, $body_target, $leading_open) = (undef, undef, 0);
+            next;
+        }
+
+        if ($level == 3 && $cur_entry) {
+            if ($leading_open && $text =~ $h3_meta_re) {
+                push @{$cur_entry->{metadata}}, { key => $1, value => $2, lineno => $i + 1 };
+            }
+            else {
+                my $sub = { name => $text, lineno => $i + 1, body_raw => [] };
                 push @{$cur_entry->{subsections}}, $sub;
-                $body_target = $sub->{body_raw};
+                $body_target  = $sub->{body_raw};
+                $leading_open = 0;
             }
             next;
         }
 
-        push @$body_target, $line;
+        push @$body_target, $line if $body_target;
+        $leading_open = 0;
     }
 
     trim_blank_lines($tree->{intro});
@@ -306,6 +402,28 @@ sub metadata_node {
 sub metadata_get {
     my $m = metadata_node(@_);
     return $m ? $m->{value} : undef;
+}
+
+# Every metadata node naming a UID, in any spelling: what validate, the UID
+# index and the backfill must see. A selector reads only the canonical
+# `metadata_get($e, 'UID')`, and a writer refuses any other shape (BACKLOG-011).
+sub uid_nodes {
+    my ($entry) = @_;
+    return grep { $_->{key} =~ /\AUID\z/i } @{$entry->{metadata}};
+}
+
+# The entry's UID when it is well formed — one `UID` key holding a value that
+# matches $UID_RE — else undef; `uid_nodes` says whether it has a malformed one.
+sub valid_uid {
+    my ($entry) = @_;
+    my @n = uid_nodes($entry);
+    return @n == 1 && $n[0]{key} eq 'UID' && $n[0]{value} =~ $UID_RE ? $n[0]{value} : undef;
+}
+
+# Every well-formed UID of a parsed tree's entries, in entry order.
+sub valid_uids {
+    my ($tree) = @_;
+    return grep { defined } map { valid_uid($_) } @{ $tree->{entries} };
 }
 
 #==============================================================================
@@ -341,43 +459,139 @@ sub _serialize_entry {
         ? "## Task $e->{task_num}: $e->{title}\n"
         : "## $e->{type}: $e->{title}\n";
 
-    my $has_meta = @{$e->{metadata}}    > 0;
-    my $has_body = @{$e->{body_raw}}    > 0;
-    my $has_subs = @{$e->{subsections}} > 0;
+    my $has_meta = @{$e->{metadata}} > 0;
+    my $body     = serialize_entry_body($e);
 
-    $out .= "\n" if $has_meta || $has_body || $has_subs;
+    $out .= "\n" if $has_meta || length $body;
 
     for my $m (@{$e->{metadata}}) {
         $out .= "### $m->{key}: $m->{value}\n";
     }
 
-    $out .= "\n" if $has_meta && ($has_body || $has_subs);
+    $out .= "\n" if $has_meta && length $body;
+    return $out . $body;
+}
 
-    if ($has_body) {
+# The body and subsections of an entry, as the serialiser writes them: what
+# follows the metadata block. Public so `modify` carries a body with exactly the
+# serialiser's layout, and a no-op edit stays a no-op.
+sub serialize_entry_body {
+    my ($e) = @_;
+    my $out = '';
+    if (@{$e->{body_raw}}) {
         $out .= join('', @{$e->{body_raw}});
         $out .= "\n" unless $out =~ /\n\z/;
     }
-
-    if ($has_subs) {
-        $out .= "\n" if $has_body;
-        for (my $j = 0; $j < @{$e->{subsections}}; $j++) {
-            my $s = $e->{subsections}[$j];
-            $out .= "\n" if $j > 0;
-            $out .= "### $s->{name}\n";
-            if (@{$s->{body_raw}}) {
-                $out .= join('', @{$s->{body_raw}});
-                $out .= "\n" unless $out =~ /\n\z/;
-            }
+    for my $s (@{$e->{subsections}}) {
+        $out .= "\n" if length $out;
+        $out .= "### $s->{name}\n";
+        if (@{$s->{body_raw}}) {
+            $out .= join('', @{$s->{body_raw}});
+            $out .= "\n" unless $out =~ /\n\z/;
         }
     }
-
     return $out;
+}
+
+#==============================================================================
+# Canonical form (Task 299)
+#==============================================================================
+#
+# A file is canonical when its bytes are serialize_tree(parse(file)). The live
+# round-trip test asserts exactly that; validate and the mutators now say so
+# first, at the line, instead of the next write silently re-spacing the file.
+
+# The one "first differing line" locator, over two line lists that keep their
+# terminators. Returns {line, got, want} (1-based) for display — escaped with
+# printable, quoted, a missing terminator made visible so the two sides never
+# print alike, and a side that has run out shown as end of file — or undef.
+sub _first_line_diff {
+    my ($got, $want) = @_;
+    my $show = sub {
+        my ($l) = @_;
+        return 'end of file' unless defined $l;
+        (my $t = $l) =~ s/\n\z//;
+        # ASCII quotes: printable escapes every ' inside, so the pair is unambiguous.
+        return "'" . printable($t) . "'" . ($l =~ /\n\z/ ? '' : ' (no final newline)');
+    };
+    my $n = @$got > @$want ? scalar @$got : scalar @$want;
+    for my $i (0 .. $n - 1) {
+        my ($g, $w) = ($got->[$i], $want->[$i]);
+        next if defined $g && defined $w && $g eq $w;
+        return { line => $i + 1, got => $show->($g), want => $show->($w) };
+    }
+    return;
+}
+
+
+# canonical_diff($tree) -> {line, got, want} | undef, for a parsed tree.
+sub canonical_diff {
+    my ($tree) = @_;
+    return _first_line_diff($tree->{_source_lines} // [], _lines_of(serialize_tree($tree)));
+}
+
+# The per-entry form of the same comparison, for normalise's count and listing:
+# the entry's source lines (header up to the next header) against its
+# serialisation plus the separator. Line numbers are the file's.
+sub entry_diff {
+    my ($tree, $i) = @_;
+    my $entries = $tree->{entries};
+    my $src  = $tree->{_source_lines} // [];
+    my $from = $entries->[$i]{header_lineno} - 1;
+    my $to   = $i < $#$entries ? $entries->[$i + 1]{header_lineno} - 2 : $#$src;
+    my $want = _serialize_entry($entries->[$i]) . ($i < $#$entries ? "\n" : '');
+    my $d = _first_line_diff([@$src[$from .. $to]], _lines_of($want));
+    $d->{line} += $from if $d;
+    return $d;
+}
+
+# canonical_error($tree, $path, normalisable => bool) -> GLOBAL-003 record | undef
+#
+# The single builder, as every rule record is built in this module. Only
+# meaningful on a clean parse: a tree with errors has dropped or reshaped text.
+# The repair depends on whether normalise could run: when another error would
+# stop it, the message gives the edit instead.
+sub canonical_error {
+    my ($tree, $path, %opt) = @_;
+    my $d = canonical_diff($tree) or return;
+    my $fix = $opt{normalisable}
+        ? 'run `backlog-manager normalise`, which rewrites the layout only'
+        : "edit line $d->{line} to match the expected text, then fix the other errors reported";
+    return {
+        file => $path, line => $d->{line}, rule => 'GLOBAL-003', severity => 'error',
+        message => "not in canonical form at line $d->{line}: expected $d->{want}, "
+                 . "found $d->{got}; $fix",
+    };
 }
 
 sub write_tree {
     my ($path, $tree) = @_;
     die "[CWF] ERROR: refusing symlink at $path\n" if -l $path;
-    atomic_write_text($path, encode('UTF-8', serialize_tree($tree)));
+    # By construction, for every caller: a tree parsed from a file with a stray
+    # heading or a broken fence has dropped the stray region, and writing it
+    # would delete that text.
+    die "[CWF] ERROR: refusing to write $path: the tree was parsed from a file"
+      . " with a structure error; run `backlog-manager validate --all`\n"
+        if $tree->{_structure_invalid};
+
+    # The round trip, before any I/O. A tree built or changed in memory can
+    # serialise to bytes that parse differently: a metadata-shaped first
+    # subsection lands in the leading block and is read back as metadata, a
+    # body line becomes a heading, a name is rewritten. Every such case shows up
+    # as an error on the re-parse or as a different second serialisation.
+    my $bytes = encode_text(serialize_tree($tree), $path);
+    my $kind  = $tree->{_kind}
+             // ((grep { defined $_->{task_num} } @{$tree->{entries}}) ? 'changelog' : 'backlog');
+    my ($again, $errs) = parse_tree_string($bytes, $kind, $path);
+    die "[CWF] ERROR: refusing to write $path: the result would not parse cleanly"
+      . " ([$errs->[0]{rule}] line $errs->[0]{line})\n" if @$errs;
+    die "[CWF] ERROR: refusing to write $path: the result would read back as a"
+      . " different tree\n" unless encode_text(serialize_tree($again), $path) eq $bytes;
+
+    # 'preserve': BACKLOG.md/CHANGELOG.md are the project's own files and a
+    # rewrite must not change their mode. The symlink refusal above is
+    # belt-and-braces — 'preserve' refuses one too.
+    write_bytes($path, $bytes, mode => 'preserve');
 }
 *write_backlog_tree   = \&write_tree;
 *write_changelog_tree = \&write_tree;
@@ -422,14 +636,20 @@ sub validate_backlog_tree {
         }
     }
 
+    my $keys = _metadata_keys($tree, 'Task-Type', 'Priority');
+    my @no_uid;
     for my $e (@{$tree->{entries}}) {
         push @errors, _check_required_keys($e, $path, 'BACKLOG-001',
             ['Task-Type', 'Priority']);
         push @errors, _check_priority_value($e, $path);
         push @errors, _check_struck_title($e, $path);
-        push @errors, _check_body_before_meta($e, $path, 'BACKLOG-007',
-            "entry body appears before metadata (non-canonical order); next write will canonicalise");
+        push @errors, _check_metadata_shaped_subsection($e, $path, 'BACKLOG-007', $keys);
+        my @uid = uid_nodes($e);
+        push @no_uid, $e unless @uid;
+        push @errors, _check_uid_metadata($e, $path, \@uid);
     }
+    push @errors, _missing_uid_warning($path, 'BACKLOG-010', 'entry', 'entries',
+        [map { $_->{header_lineno} } @no_uid]) if @no_uid;
 
     # BACKLOG-000 (structural manageability): the preamble before the first
     # recognised entry — the whole file when there are no entries — must contain
@@ -446,9 +666,9 @@ sub validate_backlog_tree {
 #
 # Scans the *intro region* only: the source lines before the first recognised
 # `## Task:`/`## Bug:` entry, or the whole file when there are no entries (the
-# foreign-file case). This mirrors the CHANGELOG-005 intro-scan concept — the
-# dangerous zero-entry file gets whole-file coverage while a real backlog's
-# rich entry bodies (which legitimately carry `## ` headings) are never scanned.
+# foreign-file case). This mirrors the CHANGELOG-005 intro-scan concept. A
+# level-1/2 heading AFTER the first entry is the parser's own structure error
+# (BACKLOG-008), not this rule's.
 #
 # Within that range, outside fenced code, the only permitted lines are blanks,
 # prose, and at most one leading top-level `# ` H1. Any other heading
@@ -522,12 +742,220 @@ sub validate_changelog_tree {
         };
     }
 
+    my $keys = _metadata_keys($tree, 'Status', 'Impact');
     for my $e (@{$tree->{entries}}) {
         push @errors, _check_required_keys($e, $path, 'CHANGELOG-002',
             ['Status', 'Impact']);
         push @errors, _check_subsection_order($e, $path);
-        push @errors, _check_body_before_meta($e, $path, 'CHANGELOG-004',
-            "changelog entry body appears before metadata (non-canonical order); next write will canonicalise");
+        push @errors, _check_metadata_shaped_subsection($e, $path, 'CHANGELOG-004', $keys);
+    }
+
+    my @no_uid;
+    for my $b (@{ retired_blocks($tree) }) {
+        push @no_uid, $b->{line} unless defined $b->{uid_idx} || @{$b->{extra_uid_idx}};
+        if (defined $b->{uid_idx} && !$b->{uid_ok}) {
+            push @errors, _changelog_009($path, _block_line($tree, $b, $b->{uid_idx}),
+                'malformed UID comment; the form is `<!-- UID: <uid> -->`');
+        }
+        for my $i (@{$b->{extra_uid_idx}}) {
+            push @errors, _changelog_009($path, _block_line($tree, $b, $i),
+                defined $b->{uid_idx}
+                    ? 'a second UID comment in one retired block'
+                    : 'UID comment not directly under the block heading');
+        }
+    }
+    push @errors, _missing_uid_warning($path, 'CHANGELOG-008', 'retired block',
+        'retired blocks', \@no_uid) if @no_uid;
+
+    # CHANGELOG-010: no command can choose which Status, Impact and retired text
+    # survive, so the repair is a human-mediated merge.
+    my %by_num;
+    push @{ $by_num{$_->{task_num}} }, $_ for grep { defined $_->{task_num} } @{$tree->{entries}};
+    for my $num (sort keys %by_num) {
+        my @dups = @{ $by_num{$num} };
+        next unless @dups > 1;
+        push @errors, {
+            file => $path, line => $dups[0]{header_lineno} // 1, rule => 'CHANGELOG-010',
+            severity => 'error',
+            message  => duplicate_task_message($num, map { $_->{header_lineno} } @dups),
+        };
+    }
+    return \@errors;
+}
+
+# The one message for a task number with more than one `## Task N:` entry,
+# shared by CHANGELOG-010 and the task-entry lookup's refusal.
+sub duplicate_task_message {
+    my ($num, @lines) = @_;
+    my $where = (grep { !defined } @lines) ? '' : ' (lines ' . join(', ', @lines) . ')';
+    return "Task $num has " . scalar(@lines) . " CHANGELOG entries$where; merge them by"
+         . " hand into one (a human-mediated edit: choose the Status, Impact and retired-block"
+         . " text to keep). No command repairs this; merge before running"
+         . " `backlog-manager normalise`";
+}
+
+sub _changelog_009 {
+    my ($path, $line, $what) = @_;
+    return { file => $path, line => $line, rule => 'CHANGELOG-009', severity => 'error',
+             message => "$what at line $line" };
+}
+
+# One warning per file, not one per entry: an upgraded, un-backfilled project
+# would otherwise get hundreds of lines, and a warning that floods is ignored.
+sub _missing_uid_warning {
+    my ($path, $rule, $one, $many, $lines) = @_;
+    my $n = @$lines;
+    my $first = $lines->[0] // 1;
+    return {
+        file => $path, line => $first, rule => $rule, severity => 'warning',
+        message => sprintf("%d %s no UID (first at line %d); run `backlog-manager normalise`",
+                           $n, $n == 1 ? "$one has" : "$many have", $first),
+    };
+}
+
+sub _check_uid_metadata {
+    my ($e, $path, $uid) = @_;
+    my @errors;
+    my $err = sub {
+        my ($node, $what) = @_;
+        push @errors, { file => $path, line => $node->{lineno} // $e->{header_lineno},
+                        rule => 'BACKLOG-011', severity => 'error', message => $what };
+    };
+    $err->($uid->[1], 'more than one UID on one entry') if @$uid > 1;
+    for my $m (@$uid) {
+        if    ($m->{key} ne 'UID')        { $err->($m, 'UID key must be spelled `UID`') }
+        elsif ($m->{value} !~ $UID_RE)    { $err->($m, 'malformed UID value') }
+    }
+    return @errors;
+}
+
+#==============================================================================
+# Backlog UIDs (Task 301)
+#==============================================================================
+#
+# Minted once from the title (by add, normalise's backfill, or retire for an
+# entry that has none) and never recomputed: after a rename a UID that no longer
+# matches its title's digest is correct. A UID is a public identifier, not an
+# authenticator — anyone can compute one from a title.
+
+# mint_uid($title, \%taken) -> $uid, recorded in %taken.
+#
+# The exact title bytes, UTF-8, no normalisation: two titles that differ in
+# spacing or Unicode form are different titles. On a clash the lowest free
+# ordinal suffix is taken, never a rehash, so the UID stays derivable.
+sub mint_uid {
+    my ($title, $taken) = @_;
+    my $base = encode_base64url(substr(sha256(encode_text($title, 'a title')), 0, 16));
+    my $uid  = $base;
+    for (my $n = 2; exists $taken->{$uid}; $n++) { $uid = "$base-$n" }
+    $taken->{$uid} = 1;
+    return $uid;
+}
+
+# retired_blocks($cl_tree) -> [ { entry, sub, line_idx, end_idx, title, line,
+#                                 uid_idx, uid, uid_ok, extra_uid_idx }, ... ]
+#
+# The one enumerator of retired blocks: each unfenced level-4 heading directly in
+# a `### Retired Backlog Items` subsection. `uid_idx` is the block's UID comment
+# when it is the first non-blank line under the heading; any other unfenced UID
+# comment in the block is in `extra_uid_idx` (CHANGELOG-009), never read as the
+# block's UID. `uid` is what the lenient recogniser reads, so the index sees a
+# variant form; `uid_ok` says whether it is the canonical written form.
+sub retired_blocks {
+    my ($tree) = @_;
+    my @blocks;
+    return \@blocks unless $tree;
+    for my $e (@{$tree->{entries}}) {
+        for my $sub (grep { $_->{name} eq 'Retired Backlog Items' } @{$e->{subsections}}) {
+            my $lines = $sub->{body_raw};
+            my $fence = fence_map($lines);
+            my @mine;
+            for my $i (0 .. $#$lines) {
+                next if $fence->[$i];
+                my ($level) = heading_of($lines->[$i]);
+                next unless defined $level && $level == 4;
+                push @mine, { entry => $e, sub => $sub, line_idx => $i,
+                              title => heading_text($lines->[$i]), extra_uid_idx => [] };
+            }
+            for my $k (0 .. $#mine) {
+                my $b = $mine[$k];
+                $b->{end_idx} = $k < $#mine ? $mine[$k + 1]{line_idx} - 1 : $#$lines;
+                $b->{line} = _block_line($tree, $b, $b->{line_idx});
+                my $first = $b->{line_idx} + 1;
+                $first++ while $first <= $b->{end_idx} && $lines->[$first] =~ /^[ \t]*\n?\z/;
+                for my $i ($b->{line_idx} + 1 .. $b->{end_idx}) {
+                    next if $fence->[$i] || $lines->[$i] !~ $UID_COMMENT_RE;
+                    if ($i == $first) {
+                        $b->{uid_idx} = $i;
+                        ($b->{uid}) = $lines->[$i] =~ /<!--\s*UID\s*:\s*(.*?)\s*(?:-->|\z)/i;
+                        $b->{uid_ok} = $lines->[$i] =~ /\A<!-- UID: (\S+) -->\n?\z/
+                                    && $1 =~ $UID_RE ? 1 : 0;
+                    }
+                    else { push @{$b->{extra_uid_idx}}, $i }
+                }
+            }
+            push @blocks, @mine;
+        }
+    }
+    return \@blocks;
+}
+
+# The file line of a retired-subsection body line. The parser trims the blank
+# lines under the subsection heading, so they are counted back from the source.
+sub _block_line {
+    my ($tree, $b, $idx) = @_;
+    my $head = $b->{sub}{lineno} // return $b->{entry}{header_lineno} // 1;
+    my $src  = $tree->{_source_lines} // [];
+    my $skip = 0;
+    $skip++ while defined $src->[$head + $skip] && $src->[$head + $skip] =~ /^[ \t]*\n?\z/;
+    return $head + $skip + $idx + 1;
+}
+
+# uid_index($bl_tree, $cl_tree) -> { uid => [ { file, line, title, task_num }, ... ] }
+#
+# Every stored UID in both files, as the readers see them: BACKLOG `UID`
+# metadata in any spelling, and each retired block's first-position comment.
+# Either tree may be undef.
+sub uid_index {
+    my ($bl, $cl) = @_;
+    my %idx;
+    for my $e ($bl ? @{$bl->{entries}} : ()) {
+        for my $m (uid_nodes($e)) {
+            push @{ $idx{$m->{value}} }, { file => 'backlog', line => $m->{lineno} // $e->{header_lineno},
+                                            title => $e->{title} };
+        }
+    }
+    for my $b (@{ retired_blocks($cl) }) {
+        next unless defined $b->{uid};
+        push @{ $idx{$b->{uid}} }, { file => 'changelog', line => $b->{line},
+                                     title => $b->{title}, task_num => $b->{entry}{task_num} };
+    }
+    return \%idx;
+}
+
+# GLOBAL-004: a UID stored more than once across both files.
+sub validate_uid_uniqueness {
+    my ($bl, $cl, $bl_path, $cl_path) = @_;
+    my $idx = uid_index($bl, $cl);
+    my @errors;
+    for my $uid (sort keys %$idx) {
+        my @at = @{ $idx->{$uid} };
+        next unless @at > 1;
+        my $shown = $uid =~ $UID_RE ? "UID $uid" : 'a malformed UID';
+        my $where = join ', ', map {
+            ($_->{file} eq 'backlog' ? $bl_path : $cl_path) . ":$_->{line}"
+        } @at;
+        my @live    = grep { $_->{file} eq 'backlog' } @at;
+        my @retired = grep { $_->{file} eq 'changelog' } @at;
+        my $fix = @live == 1 && @retired == 1 && $uid =~ $UID_RE
+            ? "; a retire that stopped after writing CHANGELOG: run `backlog-manager retire"
+              . " --uid=$uid --task=$retired[0]{task_num}` to finish it"
+            : '; each UID must be stored once: correct the entries by hand';
+        push @errors, {
+            file => $at[0]{file} eq 'backlog' ? $bl_path : $cl_path, line => $at[0]{line},
+            rule => 'GLOBAL-004', severity => 'error',
+            message => "$shown is stored " . scalar(@at) . " times ($where)$fix",
+        };
     }
     return \@errors;
 }
@@ -538,9 +966,8 @@ sub _file_lines_and_fence {
     my ($tree) = @_;
     return ($tree->{_source_lines}, $tree->{_source_fence})
         if $tree->{_source_lines} && $tree->{_source_fence};
-    my @lines = (serialize_tree($tree) =~ /[^\n]*\n?/g);
-    pop @lines while @lines && $lines[-1] eq '';
-    return (\@lines, _build_fence_map(\@lines));
+    my $lines = _lines_of(serialize_tree($tree));
+    return ($lines, scalar fence_map($lines));
 }
 
 sub _check_required_keys {
@@ -579,13 +1006,30 @@ sub _check_struck_title {
     };
 }
 
-sub _check_body_before_meta {
-    my ($e, $path, $rule, $message) = @_;
-    return () unless $e->{body_before_meta} && @{$e->{metadata}};
-    return {
-        file => $path, line => $e->{header_lineno}, rule => $rule,
-        severity => 'warning', message => $message,
-    };
+# A `### Key: value` below body text is a subsection, not metadata (the leading
+# block has closed), so it could sit beside a contradictory leading-block value
+# and validate clean. Warn when the name starts with a KEY THE FILE USES as
+# metadata (or a required one), not on the bare `Word: text` shape: prose
+# headings such as `### The proposal: …` have that shape too, and a warning that
+# always fires on them is learned as noise.
+sub _check_metadata_shaped_subsection {
+    my ($e, $path, $rule, $keys) = @_;
+    return map {
+        {
+            file => $path, line => $_->{lineno} // $e->{header_lineno}, rule => $rule,
+            severity => 'warning',
+            message  => "subsection heading names a metadata key but is not in the entry's"
+                      . " leading block, so it is not metadata",
+        }
+    } grep { $_->{name} =~ /\A([A-Z][\w\- ]*):/a && $keys->{$1} } @{$e->{subsections}};
+}
+
+# Every metadata key used anywhere in the tree, plus the kind's required keys.
+sub _metadata_keys {
+    my ($tree, @required) = @_;
+    my %k = map { $_ => 1 } @required;
+    $k{ $_->{key} } = 1 for map { @{ $_->{metadata} } } @{ $tree->{entries} };
+    return \%k;
 }
 
 sub _check_subsection_order {
@@ -595,7 +1039,7 @@ sub _check_subsection_order {
     my $last_rank = -1;
     for my $s (@{$e->{subsections}}) {
         my $r = $rank{$s->{name}};
-        last unless defined $r;       # extras after canonical prefix → stop checking
+        next unless defined $r;       # a non-canonical name does not end the check
         if ($r < $last_rank) {
             return {
                 file => $path, line => $s->{lineno},
@@ -606,11 +1050,6 @@ sub _check_subsection_order {
         $last_rank = $r;
     }
     return ();
-}
-
-sub _any_nonblank {
-    for (@{$_[0]}) { return 1 if !/^\s*$/ }
-    return 0;
 }
 
 #==============================================================================
@@ -664,13 +1103,17 @@ sub find_all_entries_by_title {
     return @hits;
 }
 
+# Every `## Task <num>:` entry as [entry, idx] pairs. More than one is the
+# CHANGELOG-010 state; callers refuse it rather than pick one.
 sub find_changelog_entry_by_task_num {
     my ($tree, $num) = @_;
+    my @hits;
     for (my $i = 0; $i < @{$tree->{entries}}; $i++) {
         my $e = $tree->{entries}[$i];
-        return ($e, $i) if defined $e->{task_num} && $e->{task_num} == $num;
+        # `eq`: a task number is a string. Under `==`, 275.1 and 275.10 collide.
+        push @hits, [$e, $i] if defined $e->{task_num} && $e->{task_num} eq $num;
     }
-    return ();
+    return @hits;
 }
 
 # Find a subsection by name within an entry. Returns the subsection hashref or
@@ -684,37 +1127,47 @@ sub _find_subsection {
     return undef;
 }
 
-# Locate the `Retired Backlog Items` subsection. Creates it in canonical
-# position (after Notable → else after Changes → else at end) if absent.
-sub _ensure_retired_subsection {
-    my ($entry) = @_;
-    if (my $existing = _find_subsection($entry, 'Retired Backlog Items')) {
+# ensure_subsection($entry, $name) -> the subsection, created if absent.
+#
+# The one place a canonical subsection is positioned: after the last subsection
+# that @CANONICAL_SUBSECTIONS ranks before it, else before the first ranked
+# after it, else at the end. Unknown subsections are never reordered.
+sub ensure_subsection {
+    my ($entry, $name) = @_;
+    if (my $existing = _find_subsection($entry, $name)) {
         return $existing;
     }
-    my $sub = { name => 'Retired Backlog Items', lineno => undef, body_raw => [] };
-    my @subs = @{$entry->{subsections}};
-    my $insert_at;
-    for my $anchor ('Notable', 'Changes') {
-        for (my $i = 0; $i < @subs; $i++) {
-            if ($subs[$i]{name} eq $anchor) { $insert_at = $i + 1; last; }
-        }
-        last if defined $insert_at;
-    }
-    $insert_at //= scalar @subs;
-    splice(@{$entry->{subsections}}, $insert_at, 0, $sub);
+    my %rank = map { $CANONICAL_SUBSECTIONS[$_] => $_ } 0 .. $#CANONICAL_SUBSECTIONS;
+    my $want = $rank{$name} // die "[CWF] ERROR: ensure_subsection: '$name' is not canonical\n";
+    my $subs = $entry->{subsections};
+    my ($after)  = grep { ($rank{ $subs->[$_]{name} } // $want) < $want } reverse 0 .. $#$subs;
+    my ($before) = grep { ($rank{ $subs->[$_]{name} } // -1) > $want } 0 .. $#$subs;
+    my $at = defined $after ? $after + 1 : $before // scalar @$subs;
+    my $sub = { name => $name, lineno => undef, body_raw => [] };
+    splice(@$subs, $at, 0, $sub);
     return $sub;
 }
 
+# The body's own unfenced `####` lines are demoted to `#####`: under the
+# retired subsection every unfenced `####` is a block heading, and a body line
+# left at level 4 would read back as a block of its own.
 sub append_retired_block_tree {
-    my ($entry, $title, $body_raw, $note) = @_;
+    my ($entry, $title, $body_raw, $note, $uid) = @_;
     die "[CWF] ERROR: append_retired_block_tree: undefined entry\n" unless $entry;
-    my $sub = _ensure_retired_subsection($entry);
+    my $sub = ensure_subsection($entry, 'Retired Backlog Items');
     my @body = @{$body_raw // []};
     trim_blank_lines(\@body);
+    my $fence = fence_map(\@body);
+    for my $i (0 .. $#body) {
+        next if $fence->[$i];
+        my ($level) = heading_of($body[$i]);
+        $body[$i] =~ s/\A([ ]{0,3})####/$1#####/ if defined $level && $level == 4;
+    }
 
     my @block;
     push @block, "\n" if @{$sub->{body_raw}};
     push @block, "#### $title\n";
+    push @block, "\n", "<!-- UID: $uid -->\n" if defined $uid;
     push @block, "\n", @body if @body;
     push @block, "\n", "<!-- Note: $note -->\n" if defined $note && length $note;
     push @{$sub->{body_raw}}, @block;
@@ -728,67 +1181,46 @@ sub append_retired_block_tree {
 # `bootstrap_changelog_entry` constructs a minimal `## Task N: <title>` node
 # in-tree so `cmd_retire` can append its retired block in the same write pass.
 # `resolve_task_title_from_dir` derives the title deterministically from
-# `implementation-guide/N-<type>-<slug>/`; `<type>` is anchored against the
-# project's `supported-task-types` set so a future hyphenated type token does
-# not bleed into the slug capture. Both helpers die_user-style on any
-# precondition failure; `cmd_retire` writes nothing on a failure path.
-
-my @_SUPPORTED_TYPES;
-sub _load_supported_types {
-    return @_SUPPORTED_TYPES if @_SUPPORTED_TYPES;
-    my $cfg = load_config()
-        or die "[CWF] ERROR: backlog-manager: cannot load cwf-project.json\n";
-    my @raw = @{ $cfg->{'supported-task-types'} // [] };
-    @_SUPPORTED_TYPES = grep { /\A[a-z][a-z0-9-]{0,31}\z/ } @raw;
-    die "[CWF] ERROR: backlog-manager: cwf-project.json has no usable "
-      . "'supported-task-types' values\n" unless @_SUPPORTED_TYPES;
-    return @_SUPPORTED_TYPES;
-}
-
-sub _scan_task_dirs {
-    my ($task_num) = @_;
-    my $root = find_git_root()
-        or die "[CWF] ERROR: backlog-manager: not in a git repository\n";
-    my $base = "$root/implementation-guide";
-    opendir(my $dh, $base)
-        or die "[CWF] ERROR: backlog-manager: cannot read $base/: $!\n";
-    my @entries = grep { !/^\.\.?$/ } readdir $dh;
-    closedir $dh;
-    my $types = join('|', map { quotemeta } _load_supported_types());
-    my $re = qr/\A\Q$task_num\E-(?:$types)-(.+)\z/;
-    # Symlink-reject: cosmetic only (no I/O on these paths follows). Kept so a
-    # later helper that reads inside the matched dir inherits the discipline.
-    return grep { /$re/ && !-l "$base/$_" && -d _ } @entries;
-}
+# `implementation-guide/N-<type>-<slug>/`, found by the shared resolver
+# (resolve_num: the strict name rule, the broken-tree check, no symlinks) and
+# its type checked by the one membership test, is_supported_type (Task 289.4).
+# Both helpers die_user-style on any precondition failure; `cmd_retire` writes
+# nothing on a failure path.
 
 sub resolve_task_title_from_dir {
     my ($task_num) = @_;
     die "[CWF] ERROR: backlog-manager: invalid task num '"
       . (defined $task_num ? $task_num : '<undef>') . "'\n"
         unless defined $task_num && $task_num =~ /^\d+$/;
-    my @matches = _scan_task_dirs($task_num);
-    if (@matches == 0) {
+    my $root = find_git_root()
+        or die "[CWF] ERROR: backlog-manager: not in a git repository\n";
+    my $base = "$root/implementation-guide";
+    # Two top-level directories with this number are a broken tree, which
+    # stops in resolve_num as it does at every entry point.
+    my $hit = eval { CWF::TaskPath::resolve_num($task_num, $base) };
+    if (my $err = $@) {
+        CWF::TaskPath::trap_unreadable($err);
+        die "[CWF] ERROR: backlog-manager: cannot bootstrap CHANGELOG entry for Task "
+          . "$task_num: cannot read the task tree " . CWF::TaskPath::diag_path("$base/") . "\n";
+    }
+    CWF::TaskPath::refuse_if_unsupported($hit) if $hit;
+    unless ($hit && CWF::WorkflowFiles::is_supported_type($hit->{type})) {
         die "[CWF] ERROR: backlog-manager: cannot bootstrap CHANGELOG entry "
           . "for Task $task_num: no directory matching "
           . "'implementation-guide/$task_num-*/' found\n";
     }
-    if (@matches > 1) {
-        my $list = join(', ', map { "'$_'" } @matches);
-        die "[CWF] ERROR: backlog-manager: cannot bootstrap CHANGELOG entry "
-          . "for Task $task_num: multiple directories match ($list); "
-          . "manually create '## Task $task_num: <title>' in CHANGELOG.md "
-          . "first, then retry\n";
-    }
-    my $types = join('|', map { quotemeta } _load_supported_types());
-    (my $slug = $matches[0]) =~ s/\A\Q$task_num\E-(?:$types)-//;
-    (my $title = $slug) =~ tr/-/ /;
+    (my $title = $hit->{slug}) =~ tr/-/ /;
     my $bad;
     if    (length($title) == 0)              { $bad = 'empty' }
     elsif ($title =~ /:/)                    { $bad = 'contains :' }
     elsif ($title =~ /[\x00-\x08\x0a-\x1f]/) { $bad = 'contains control character' }
     if ($bad) {
-        die "[CWF] ERROR: backlog-manager: derived title '$title' violates "
-          . "CHANGELOG heading constraints ($bad)\n";
+        # The directory, clamped, not the title: the title is the bytes that
+        # just failed a check, and this message is printed.
+        my $dir = CWF::TaskLayout::clamp_name(File::Basename::basename($hit->{full_path}))
+               // '(withheld)';
+        die "[CWF] ERROR: backlog-manager: the title derived from implementation-guide/$dir/ "
+          . "violates CHANGELOG heading constraints ($bad)\n";
     }
     return $title;
 }
@@ -796,41 +1228,26 @@ sub resolve_task_title_from_dir {
 sub bootstrap_changelog_entry {
     my ($tree, $task_num, $title) = @_;
     my $entry = {
-        type             => 'Task',
-        task_num         => $task_num + 0,
-        title            => $title,
-        header_lineno    => undef,
-        metadata         => [
+        type          => 'Task',
+        task_num      => "$task_num",
+        title         => $title,
+        header_lineno => undef,
+        metadata      => [
             { key => 'Status', value => 'In Progress',       lineno => undef },
             { key => 'Impact', value => 'Task in progress.', lineno => undef },
         ],
-        subsections      => [
+        subsections   => [
             { name => 'Retired Backlog Items', lineno => undef, body_raw => [] },
         ],
-        body_raw         => [],
-        body_before_meta => 0,
+        body_raw      => [],
     };
     unshift @{$tree->{entries}}, $entry;
     return $entry;
 }
 
-sub block_exists_in_retired_tree {
-    my ($entry, $title) = @_;
-    return 0 unless $entry;
-    my $sub = _find_subsection($entry, 'Retired Backlog Items') or return 0;
-    my $needle = lc($title);
-    $needle =~ s/^\s+|\s+$//g;
-    for my $line (@{$sub->{body_raw}}) {
-        if ($line =~ /^####\s+(.*?)\s*$/) {
-            my $cand = lc($1);
-            $cand =~ s/^\s+|\s+$//g;
-            return 1 if $cand eq $needle;
-        }
-    }
-    return 0;
-}
-
 1;
+
+=encoding utf8
 
 =head1 NAME
 
@@ -858,27 +1275,33 @@ CWF::Backlog - Parse, validate, and edit BACKLOG.md and CHANGELOG.md
 A parsed file is `{ intro => [@raw_lines], entries => [...] }`. Each entry
 holds:
 
-  type             => 'Task' | 'Bug'           (BACKLOG)
-  task_num         => integer | undef          (CHANGELOG only)
-  title            => 'string'
-  header_lineno    => N
-  metadata         => [ { key, value, lineno }, ... ]   (H3 with `:`)
-  subsections      => [ { name, lineno, body_raw }, ... ] (H3 without `:`)
-  body_raw         => [ @raw_lines ]                    (entry body)
-  body_before_meta => 0 | 1                             (Postel-liberal flag;
-                                                         drives BACKLOG-007 /
-                                                         CHANGELOG-004 warnings)
+  type          => 'Task' | 'Bug'                      (BACKLOG)
+  task_num      => 'string' | undef                    (CHANGELOG only; e.g. '275.3')
+  title         => 'string'
+  header_lineno => N
+  metadata      => [ { key, value, lineno }, ... ]     (H3 `Key: value` in the leading block)
+  subsections   => [ { name, lineno, body_raw }, ... ] (every other H3)
+  body_raw      => [ @raw_lines ]                      (entry body)
 
-Entry boundaries: each `^## (Task|Bug):` (BACKLOG) or `^## Task N:`
-(CHANGELOG) opens a new entry. No `---` separators; the heading itself is the
-delimiter.
+Headings are recognised with C<CWF::MarkdownParser::heading_of>. Each level-2
+`## Task:` / `## Bug:` (BACKLOG) or `## Task <num>:` (CHANGELOG, C<num> a
+canonical task number: see C<canonical_task_num>) opens a new entry. Any other
+level-1 or level-2 heading after the first entry is a structure error
+(BACKLOG-008 / CHANGELOG-006), as is an unclosed fence or an entry heading inside
+a fence (BACKLOG-009 / CHANGELOG-007). Such a tree is marked
+C<_structure_invalid>, and C<write_tree> refuses it.
+
+A level-3 heading is metadata only while the entry's B<leading block> is open:
+the blank and C<### Key: value> lines directly under the entry heading. After
+the first other line it is a subsection, and BACKLOG-007 / CHANGELOG-004 warn
+when that subsection's name has the metadata shape.
 
 =head1 ROUND-TRIP
 
-`parse_*_tree → serialize_tree` is byte-identical for canonical inputs (the
-common case after migration to canonical form). For Postel-liberal inputs (e.g. body
-appearing before metadata), the serialiser canonicalises — output differs
-from input by design, and BACKLOG-007 / CHANGELOG-004 warn at validate time.
+`parse_*_tree → serialize_tree` is byte-identical for canonical inputs.
+C<write_tree> checks it before any I/O: it re-parses its own serialisation with
+C<parse_tree_string> and refuses unless that parses cleanly and serialises to the
+same bytes.
 
 =head1 SEE ALSO
 

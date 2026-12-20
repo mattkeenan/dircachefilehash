@@ -26,92 +26,369 @@
 #   - Collect every closed `cwf-review` fenced block whose single `state:`
 #     value (trimmed, whitespace-collapsed, lower-cased) is exactly one of
 #     the three canonical tokens.
-#   - Exactly one such valid block  -> print that token.
-#   - Zero, or more than one        -> print `error`.
+#   - stdin mode:  exactly one such valid block -> that token; zero or more
+#     than one -> `error`. STRICT, and deliberately unchanged.
+#   - file mode:   the LAST valid block wins; zero -> `error` (Task 243, D4).
 #   An echoed worked example using the non-token placeholder
 #   `state: <no findings|findings|error>` never validates, so it never counts.
 #
+# Why the two modes differ (Task 243). A captured report is a whole document
+# that may legitimately QUOTE a cwf-review block — a reviewer reviewing this
+# very changeset does exactly that — and under the strict rule a second block
+# turned a real verdict into `error`. The contract has always been "the verdict
+# block is the report's last element", so in file mode the last one is the
+# verdict and the earlier ones are prose. stdin mode keeps the strict rule: its
+# input is a message, not a document, and loosening both would let a reviewer
+# append a second block to overwrite its own earlier verdict in the one mode
+# where nothing else re-reads the file.
+#
 # Usage:
-#   security-review-classify < subagent-output.txt
+#   security-review-classify < subagent-output.txt          # stdin mode
+#   security-review-classify --dir <DIR> --phase-stem <STEM> --expect <A,B,...>
+#                                                           # discovery mode
+#
+# stdin mode (default): slurp stdin, print one canonical token.
+# discovery mode: classify every `*-review-output-<TOKEN>.out` entry in
+#   <DIR> (a symlink or other unreadable entry classifies `error`, never
+#   `missing:` and never `no findings`), printing one `<reviewer>: <token>`
+#   line per file in lexical filename order. The `-review-output-` infix
+#   excludes the larger `*-review-changeset-<TOKEN>.out` diff inputs sharing the
+#   dir. A single literal argv (no shell loop, no `$var` redirect) so it matches
+#   the `security-review-classify:*` allowlist and raises no permission prompt —
+#   the reason this mode exists. <DIR> is a trusted per-task scratch path.
+#
+#   `--expect <A,B,...>` is REQUIRED in discovery mode (Task 239): the
+#   comma-separated names of the reviewers that were launched. Each expected
+#   reviewer with no report on disk gets a `missing: <reviewer>` line. Without
+#   it, "three reviewers returned clean" and "three returned clean and two never
+#   wrote anything" produced identical output, and the caller read the second as
+#   the first. Names are charset-validated (`[a-z-]+`) before use.
 #
 # Output:
-#   stdout: one canonical token (`no findings` | `findings` | `error`).
+#   stdin mode:     stdout: one canonical token (`no findings`|`findings`|`error`).
+#   discovery mode: stdout: one `<reviewer>: <token>` line per discovered file
+#                   (empty if none), then one `missing: <reviewer>` line per
+#                   expected reviewer with no report, then — when a changeset
+#                   artefact for this phase exists — one
+#                   `changeset-context: present|absent|unreadable` line (see
+#                   .cwf/docs/skills/security-review.md § "The changeset context
+#                   block").
+#                   then one
+#                   `run-attribution: ok|ledger-absent|ledger-unavailable` line.
+#                   FOUR line shapes, not two. A `[CWF] WARNING:` goes to
+#                   stderr on zero matches, a per-file read failure (that file's
+#                   line is `error`), or a report that predates the run.
+#                   `changeset-context:` is NOT a reviewer and maps to no review
+#                   section: `absent` means the reviewers saw a changeset with no
+#                   record of its own anchor or exclusions, so coverage is intact
+#                   but the disclosure the block carries was not obtained.
+#                   `run-attribution:` (Task 273) is likewise NOT a reviewer.
+#                   `ok` means every report was dated against this run's marker.
+#                   There is no `unavailable` token: a round that cannot be dated
+#                   at all refuses instead (Task 277, see Exit).
+#                   `ledger-absent` means the
+#                   SubagentStart hook never ran (usually: not registered) and
+#                   `ledger-unavailable` means it ran but recorded nothing for
+#                   this run (correlation lapsed, or a drifted matcher). In both
+#                   the straggler refusal is silently off. A report NOT NEWER than
+#                   the run epoch is not classified at all — it gets a `missing:`
+#                   line, because this reviewer produced nothing this round.
+#                   When there is no run epoch at all, nothing is printed and the
+#                   helper exits 1 — see Exit.
 #
 # Exit:
-#   0 always. The token (including `error`) is the signal, not the exit code.
+#   0 on any successful run. The token (including `error`) and the `missing:`
+#   lines are the signal, not the exit code — a REVIEWER shortfall is a
+#   reportable state, not a helper failure.
+#   1 on a usage error (unknown argument, --dir/--phase-stem not paired, --expect
+#   absent or malformed in discovery mode), OR — discovery mode only, and only
+#   when this helper resolved attribution itself — when there is no run epoch to
+#   date the reports against (Task 277). Both mean NO classification was
+#   performed, so a caller must stop rather than read the empty stdout as
+#   "no reports". The second is not a reviewer shortfall: with the run-boundary
+#   sweep removed, the dating is the only thing separating this round's reports
+#   from a previous round's, so presenting undated verdicts as current is the
+#   failure it exists to stop. A caller that supplies its own `run_epoch` did
+#   its own dating and never reaches it.
+#   3 output-incomplete (discovery mode, Task 318): a verdict line could not be
+#   written or STDOUT did not close cleanly, so the lines printed are not the
+#   whole answer. Record nothing from the run; re-run the classify.
 #
 use strict;
 use warnings;
 use utf8;
+use FindBin;
+use lib "$FindBin::Bin/../../lib";
+use CWF::SecurityReview qw(classify_text classify_dir);
+use CWF::IO qw(decode_text init_script read_context_block read_stdin_bytes);
+use CWF::Common ();
+use CWF::TaskLayout ();
+use CWF::WorkflowFiles ();
+init_script();
 
 my $PROG = 'security-review-classify';
 
 sub usage {
-    return "Usage: $PROG < subagent-output\n"
-         . "  Reads the security-review subagent's response on stdin and prints\n"
-         . "  one canonical verdict token (no findings|findings|error) on stdout.\n"
-         . "  Exactly one valid cwf-review block -> its state; zero or many -> error.\n";
+    return "Usage: $PROG < subagent-output            (stdin mode)\n"
+         . "       $PROG --dir <DIR> --phase-stem <STEM> --expect <R,...>   (discovery mode)\n"
+         . "  stdin mode: reads the subagent response on stdin and prints one\n"
+         . "    canonical verdict token (no findings|findings|error) on stdout.\n"
+         . "    Exactly one valid cwf-review block -> its state; zero or many -> error.\n"
+         . "  discovery mode: classifies every *-review-output-<TOKEN>.out regular\n"
+         . "    file in <DIR>, printing one '<reviewer>: <token>' line each (lexical\n"
+         . "    order). --dir and --phase-stem must be given together. <DIR> is trusted.\n"
+         . "    <STEM> is a reviewed phase stem (requirements-plan, ..., testing-exec).\n"
+         . "    --phase <TOKEN> is its old name, taking the review token (requirements,\n"
+         . "    ..., testing-exec); it warns and is removed in v2.1.\n"
+         . "    --expect is REQUIRED: a comma-separated list of the reviewer names\n"
+         . "    that were launched (e.g. --expect security,improvements). Each\n"
+         . "    expected reviewer with no report gets a 'missing: <reviewer>' line,\n"
+         . "    so a reviewer that never wrote one cannot read as silence.\n";
 }
 
-for my $arg (@ARGV) {
-    if ($arg eq '--help' || $arg eq '-h') { print usage(); exit 0 }
-    warn "[CWF] ERROR: $PROG: unknown argument: $arg\n", usage();
+# ---- Argument parsing --------------------------------------------------------
+# No flags                -> stdin mode (default).
+# --dir <D> --phase-stem <S>  -> discovery mode (both required together).
+# Exactly one of the two  -> usage error. `=`-forms (--dir=<D>) also accepted.
+# --phase <TOKEN> is the old name (removed next minor).
+my ($dir, $phase, $phase_stem, $old_phase, $expect);
+while (@ARGV) {
+    my $arg = shift @ARGV;
+    if    ($arg eq '--help' || $arg eq '-h') { print usage(); exit 0 }
+    elsif ($arg eq '--dir')                  { $dir   = shift @ARGV }
+    elsif ($arg eq '--phase-stem')           { $phase_stem = shift @ARGV }
+    elsif ($arg eq '--phase')                { $old_phase = shift @ARGV }
+    elsif ($arg eq '--expect')               { $expect = shift @ARGV }
+    elsif ($arg =~ /^--dir=(.*)$/s)          { $dir   = $1 }
+    elsif ($arg =~ /\A--phase-stem=(.*)\z/s) { $phase_stem = $1 }
+    elsif ($arg =~ /\A--phase=(.*)\z/s)      { $old_phase = $1 }
+    elsif ($arg =~ /^--expect=(.*)$/s)       { $expect = $1 }
+    else {
+        warn "[CWF] ERROR: $PROG: unknown argument: $arg\n", usage();
+        exit 1;
+    }
+}
+
+# The two names take different kinds of value: the new a phase stem, the old a
+# review token. Either is checked against the derived set and mapped to the
+# token before anything below sees it; a refused value is not echoed.
+{
+    my ($value, $name) = CWF::Common::resolve_renamed_flag(
+        prog => $PROG, new => '--phase-stem', old => '--phase',
+        new_value => $phase_stem, old_value => $old_phase);
+    if (defined $value) {
+        # Allowlisted, not just charset-checked: the token becomes a path
+        # segment under the scratch and review directories.
+        $phase = CWF::TaskLayout::review_token_of_flag($name, $value);
+        unless (defined $phase) {
+            my @shown = CWF::TaskLayout::review_tokens();
+            @shown = sort map { CWF::TaskLayout::stem_of_review_token($_) } @shown
+                if $name eq '--phase-stem';
+            warn "[CWF] ERROR: $PROG: invalid $name (expected one of: "
+               . join(', ', @shown) . ")\n";
+            exit 1;
+        }
+    }
+}
+
+if (defined($dir) xor defined($phase)) {
+    warn "[CWF] ERROR: $PROG: --dir and --phase-stem must be given together\n", usage();
     exit 1;
 }
 
-my %VALID = ('no findings' => 1, 'findings' => 1, 'error' => 1);
+if (defined($expect) && !defined($dir)) {
+    warn "[CWF] ERROR: $PROG: --expect is only meaningful in discovery mode\n", usage();
+    exit 1;
+}
 
-# Slurp stdin.
-my $input = do { local $/; <STDIN> };
-$input = '' unless defined $input;
-
-# Walk lines, extracting closed cwf-review fenced blocks. A block opens with a
-# line of >=3 backticks followed by the `cwf-review` info string, and closes
-# with a line of at least as many backticks (and nothing else). This length
-# rule means a shorter nested fence inside the block does not close it early.
-my @valid_states;
-my @lines = split /\n/, $input, -1;
-my $in_block   = 0;
-my $fence_len  = 0;
-my @block_body;
-
-for my $line (@lines) {
-    if (!$in_block) {
-        if ($line =~ /^\s*(`{3,})\s*cwf-review\s*$/i) {
-            $in_block  = 1;
-            $fence_len = length $1;
-            @block_body = ();
+# --expect is REQUIRED in discovery mode (Task 239). Discovery alone can only
+# report what it found; it cannot tell "all five reviewers returned clean" from
+# "three reviewers never wrote a report at all". Both printed the same three
+# lines, and the caller read silence as success. Making the expected roster
+# mandatory means the shortfall is always computable — a caller cannot opt out
+# of the check by omitting the flag, because omitting it is now an error rather
+# than a quiet revert to the old behaviour.
+my @expected;
+if (defined $dir) {
+    unless (defined $expect && length $expect) {
+        warn "[CWF] ERROR: $PROG: --expect is required in discovery mode "
+           . "(comma-separated reviewer names)\n", usage();
+        exit 1;
+    }
+    # Comma-separated ONLY — no whitespace-separated form, so there is exactly
+    # one grammar to get right. Each name is charset-validated before it is used
+    # to form a filename: `/`, `..`, spaces and the empty string are all
+    # rejected, so a malformed roster can never become a path.
+    for my $name (split /,/, $expect, -1) {
+        unless ($name =~ /\A[a-z-]+\z/a) {
+            warn "[CWF] ERROR: $PROG: invalid --expect entry '$name' "
+               . "(expected /[a-z-]+/, comma-separated)\n", usage();
+            exit 1;
         }
-        next;
+        push @expected, $name;
+    }
+}
+
+# `classify_text`, `run_attribution`, `ledger_state` and the discovery
+# enumeration now live in CWF::SecurityReview (Task 274) — a second consumer,
+# `review-report-preserve`, needs each lens's state to decide what to preserve,
+# and it must reach that state the same way this reconcile does rather than by a
+# second implementation. This script is what is left: argument parsing, the
+# changeset-context probe, and the printer.
+#
+# The extraction is a MOVE, not a rewrite. Every line shape, its emission order
+# and its `warn` text are unchanged, and t/security-review-classify.t is
+# unedited — a test needing edits here would be evidence the factoring changed
+# behaviour rather than structure.
+
+# Returns one of:
+#   present      - the changeset carries a context block at its head
+#   absent       - a changeset carries none: the block did not run
+#   unreadable   - an artefact exists but could not be read
+#   no-changeset - no changeset artefact at all; nothing to annotate, so silence
+#                  here is correct rather than degraded
+#
+# An EMPTY artefact is no longer a state this can see: the context block is now
+# unconditional, so a zero-byte file means the block did not run and classifies
+# `absent`. That is the direction the rest of this file already takes — an
+# unreadable report classifies `error` rather than vanishing.
+#
+# `unreadable` is deliberately NOT folded into `no-changeset`. `no-changeset` is
+# the one state that prints no line at all, so folding them would make a planted
+# symlink or an EACCES on the artefact REMOVE the disclosure rather than raise
+# it — the opposite of the rule this file already applies to reports 50 lines
+# below, where an unreadable report classifies `error` rather than vanishing.
+#
+# Only the primary artefact is inspected. An over-cap run launches no reviewer
+# (Task 275), so there is no doc-scoped artefact anyone reads; a
+# `-docs.out` left by a pre-275 run describes a different changeset and must not
+# decide this one's state.
+#
+# The block is read by CWF::Common::read_context_block, the one reader its other
+# two parties share, so the open discipline (O_NOFOLLOW, O_NONBLOCK, a regular
+# file) and the \A-anchored header test are the same here as there. Its `absent`
+# is only ever a missing name — a dangling planted symlink is ELOOP, `unreadable`
+# — so it alone maps to `no-changeset`. An oversize block still began with the
+# header, which is all this state asks.
+sub context_state {
+    my ($dir, $phase) = @_;
+    my ($lines, $why) = read_context_block("$dir/security-review-changeset-$phase.out");
+    return 'present' if $lines || $why eq 'oversize';
+    return { absent => 'no-changeset', 'not-artefact' => 'absent' }->{$why} // 'unreadable';
+}
+
+# ---- Discovery mode ----------------------------------------------------------
+# A PRINTER over classify_dir's return (Task 274). The enumeration itself moved
+# to CWF::SecurityReview; what is left here is the emission order and the four
+# line shapes, which are this script's actual contract.
+if (defined $dir) {
+    my $res = classify_dir($dir, $phase, \@expected, prog => $PROG);
+
+    # An unreadable directory reconciles and stops: every expected reviewer is
+    # missing, and neither the context probe nor attribution has anything to
+    # report on a directory that could not be opened.
+    if ($res->{unreadable_dir}) {
+        emit("missing: $_") for @{ $res->{missing} };
+        finish($dir);
     }
 
-    # In a block: a run of >= $fence_len backticks (only) closes it.
-    if ($line =~ /^\s*(`{3,})\s*$/ && length($1) >= $fence_len) {
-        # Block closed: extract its single valid state, if any.
-        my @states;
-        for my $bl (@block_body) {
-            if ($bl =~ /^\s*state\s*:\s*(.*?)\s*$/i) {
-                my $val = $1;
-                $val =~ s/\s+/ /g;
-                $val =~ s/^\s+|\s+$//g;
-                push @states, lc $val;
-            }
-        }
-        if (@states == 1 && $VALID{ $states[0] }) {
-            push @valid_states, $states[0];
-        }
-        $in_block = 0;
-        next;
+    # ATTRIBUTION IS NOW LOAD-BEARING (Task 277). The run-boundary sweep is
+    # gone, so the dating in classify_dir is the only thing separating this
+    # round's reports from a previous round's. With no run epoch nothing was
+    # dated, and every line below would present a possibly-stale verdict as
+    # current — the exact failure the dating exists to stop, now with no
+    # backstop behind it. So this ONE shortfall refuses instead of reporting.
+    #
+    # Deliberately NOT a `missing:` line: `missing:` means "this reviewer wrote
+    # nothing", and saying that about reports we simply could not date would be
+    # a false statement about a reviewer. It is an error, and it is reported as
+    # one — nothing is printed on stdout, because nothing was classified.
+    #
+    # Scope: discovery mode where THIS helper resolved attribution. A caller
+    # that supplies its own `run_epoch` (review-report-preserve, under
+    # `ttl => 'exempt'`) did its own dating and is unaffected — classify_dir
+    # returns `attribution => undef` for exactly those callers.
+    #
+    # Every OTHER attribution shortfall keeps its existing non-fatal
+    # `run-attribution: unavailable (<reason>)` line below: `ledger-absent` and
+    # `ledger-unavailable` still have an epoch and still date their reports.
+    if (!defined $res->{run_epoch}) {
+        my $why = defined $res->{attribution} ? $res->{attribution} : 'unavailable (unknown)';
+        warn "[CWF] ERROR: $PROG: cannot date the reports against this review run "
+           . "($why) — refusing to classify, because an undated report cannot be "
+           . "told from a previous round's\n";
+        exit 1;
     }
 
-    push @block_body, $line;
-}
-# An unterminated block (opened, never closed) contributes nothing.
+    emit("$_->[0]: $_->[1]") for @{ $res->{states} };
 
-if (@valid_states == 1) {
-    print "$valid_states[0]\n";
+    # RECONCILIATION (Task 239). Every expected reviewer with no report gets an
+    # explicit `missing:` line. This is the whole point of --expect: an absent
+    # report is now a positive statement on stdout, not an absence the caller has
+    # to notice. The caller records each as `capture-absent` — never as
+    # `no findings`, which is what silence used to be read as.
+    #
+    # Exit code stays 0. This helper's contract is that the LINES are the signal,
+    # not the exit code (see the Exit section in the header); a shortfall is a
+    # reportable state, not a helper failure.
+    emit("missing: $_") for @{ $res->{missing} };
+
+    # CONTEXT DISCLOSURE. The changeset the reviewers were given declares its
+    # own anchor, the prior review verdicts it carries, and every exclusion it
+    # applied, in a `# changeset-context:` block at its head. That block is also
+    # the only evidence the disclosure ran: if it is absent, the reviewers saw a
+    # changeset with no record of what it left out. Coverage is fine — they saw
+    # strictly more — but the disclosure was not obtained.
+    #
+    # This check lives here, in the one deterministic helper that runs exactly
+    # once per REDUCE, rather than in the exec SKILL prose. A gate that must
+    # fire should not depend on a session-cached agent applying it.
+    # Printed only when there IS a changeset artefact to describe. Emitting a
+    # line unconditionally would change this helper's stdout for every caller
+    # that never had one — and six existing cases proved it, which is precisely
+    # the signal that an addition has reached past its subject.
+    my $context = context_state($dir, $phase);
+    emit("changeset-context: $context") if $context ne 'no-changeset';
+
+    # RUN ATTRIBUTION (Task 273). A FOURTH line shape, and like
+    # `changeset-context:` it is not a reviewer and maps to no review section.
+    #
+    # `ok` means the reports were dated against this run's marker and every one
+    # that survived is this round's. `unavailable (<reason>)` means they could
+    # not be dated — the verdicts above still stand, but nothing has been
+    # checked about their age. `ledger-absent` and `ledger-unavailable` are
+    # narrower and more alarming: the marker was fine, but no reviewer in this
+    # round has a launch record. They are separate tokens because they call for
+    # different responses — see CWF::SecurityReview::ledger_state.
+    emit("run-attribution: $res->{attribution}")
+        if defined $res->{attribution};
+    finish($dir);
 }
-else {
-    print "error\n";
+
+# Every verdict line goes through CWF::IO::print_bytes, which reports a failed
+# write or flush (Task 318, FR10): a verdict list cut short (a full disk, a
+# closed pipe) must not read as a complete one with a reviewer missing.
+my $OUTPUT_OK;
+BEGIN { $OUTPUT_OK = 1 }
+sub emit {
+    my ($line) = @_;
+    $OUTPUT_OK = 0 unless eval { CWF::IO::print_bytes(CWF::IO::encode_text("$line\n")) };
+    return;
 }
+
+# Exit 0 once every line was written and STDOUT closed cleanly; else exit 3,
+# output-incomplete, with one stderr line naming the directory and the remedy.
+sub finish {
+    my ($where) = @_;
+    $OUTPUT_OK = 0 unless close STDOUT;
+    exit 0 if $OUTPUT_OK;
+    print STDERR "[CWF] ERROR: $PROG: output-incomplete: the verdict lines for $where were "
+               . "cut short; record nothing from this run and re-run the classify\n";
+    exit 3;
+}
+
+# ---- stdin mode (default, unchanged contract) --------------------------------
+# Strict (D5): input that is not valid UTF-8 has no verdict to read.
+my $in = eval { decode_text(read_stdin_bytes(), 'STDIN') };
+print defined $in ? classify_text($in) : 'error', "\n";
 exit 0;

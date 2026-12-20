@@ -7,18 +7,15 @@
   },
   "security" : {
     "review" : {
-      "max-lines-exclude-paths" : [
-        "implementation-guide/**",
-        "**/*_test.go",
-        "docs/**",
-        "*.md"
-      ]
+      "exclude-paths" : {
+        "cap" : [
+          "implementation-guide/**",
+          "**/*_test.go",
+          "docs/**",
+          "*.md"
+        ]
+      }
     }
-  },
-  "source-management" : {
-    "branch-naming-convention" : "{task-type}/{task-id}-{task-description}",
-    "type" : "github",
-    "url" : "https://github.com/mattkeenan/dircachefilehash"
   },
   "supported-task-types" : [
     "feature",
@@ -47,10 +44,7 @@
   },
   "title" : "Coding with Files Project Configuration",
   "versioning" : {
-    "last_released" : "v0.13.34",
+    "last_released" : "v0.13.35",
     "major_minor" : "v0.13"
-  },
-  "wf_step_config" : {
-    "retrospective" : {}
   }
 }

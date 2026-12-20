@@ -5,53 +5,382 @@ use utf8;
 use FindBin;
 use lib "$FindBin::Bin/../../lib";
 use File::Basename;
-use CWF::TaskPath qw(resolve);
-use CWF::TaskState qw(status_set);
+use Getopt::Long ();
+use CWF::TaskPath qw(resolve_arg);
+use CWF::TaskState qw(status_set status_get status_is_terminal);
+use CWF::Seal ();
+use CWF::TaskLayout ();
+use CWF::WorkflowFiles qw(phase_stem_of);
+use CWF::SubtaskGate qw(nonterminal_children phase_is_gated format_blocked);
+use CWF::Common qw(find_git_root resolve_head_sha read_free_text_file printable);
+use CWF::TaskStack qw(end_guard);
+use CWF::Privacy ();
+use CWF::IO qw(decode_text encode_text init_script write_bytes);
+use File::Temp ();
+init_script();
 
 my $PROG = 'cwf-checkpoint-commit';
+my $ATTR_FORM = $CWF::Common::ATTR_FORM;
+my $WRAP = 72;
 
-unless (@ARGV == 3) {
-    warn "Usage: $PROG <task-path> <phase-letter> <why-message>\n";
+# prefix_pattern=--: a why-text starting with a single `-` (a Markdown bullet)
+# stays positional, while a misspelt `--` option is still refused by name.
+# permute explicitly: POSIXLY_CORRECT would otherwise switch it off.
+Getopt::Long::Configure('no_ignore_case', 'no_auto_abbrev', 'permute', 'prefix_pattern=--');
+my ($attr, $msg_file);
+unless (Getopt::Long::GetOptions('co-developed-by=s' => \$attr, 'message-file=s' => \$msg_file)
+        && @ARGV == (defined $msg_file ? 2 : 3)) {
+    warn "Usage: $PROG <task-id> <phase-letter> --message-file=<path> $ATTR_FORM\n"
+       . "       $PROG <task-id> <phase-letter> <why-message> $ATTR_FORM\n";
     exit 1;
 }
 
-my ($task_path, $letter, $why) = @ARGV;
-
-unless ($task_path =~ /^\d+(\.\d+)*$/) {
-    warn "$PROG: invalid task path: $task_path\n";
+# Validated before every gate and side effect (CWF::Common::attribution_ok). Not
+# echoed back, as it may carry control bytes.
+unless (CWF::Common::attribution_ok($attr)) {
+    warn "$PROG: --co-developed-by is required, as $ATTR_FORM: your own model name and "
+       . "model id, single spaces, at most 100 characters\n";
     exit 1;
 }
-unless ($letter =~ /^[a-j]$/) {
+
+my ($task_id, $letter, $why) = @ARGV;
+
+# Read before every gate and side effect, like the attribution above: a bad file
+# found after status_set would leave the phase Finished and staged but not
+# committed.
+if (defined $msg_file) {
+    eval { $why = read_free_text_file($msg_file, flag => '--message-file'); 1 }
+        or do { warn "$PROG: $@"; exit 1 };
+}
+else {
+    # @ARGV is bytes (init_script): the why-text is decoded here, once, so the
+    # wrap counts characters and the encode before `git commit` never doubles.
+    $why = eval { decode_text($why, 'the why-text') }
+        // do { warn "$PROG: the why-text is not valid UTF-8\n"; exit 1 };
+}
+
+# \A and \z, not ^ and $: `$` also matches before a trailing newline, so /^[a-j]$/
+# would accept "f\n" from @ARGV, and phase_is_gated would then report it ungated —
+# skipping the subtask gate below.
+unless ($letter =~ /\A[a-j]\z/) {
     warn "$PROG: invalid phase letter: $letter (expected a-j)\n";
     exit 1;
 }
 
-my $task = resolve($task_path)
-    or do { warn "$PROG: task not found: $task_path\n"; exit 1 };
+# Resolve the task from any task-id (task-num, slug, branch, or task-path; see
+# .cwf/docs/glossary.md). The reason is input-free; the resolver's \A…\z + /aa anchoring
+# closes the trailing-newline / Unicode-digit hole the old inline regex guarded.
+my ($task, $terr) = resolve_arg(undef, undef, $task_id);
+unless ($task) {
+    warn "$PROG: $terr\n";
+    exit 1;
+}
 
-my @matches = glob("$task->{full_path}/$letter-*.md");
+# A blocked phase must not reach status_set: recording it Finished would mark the
+# parent complete while a child is still open. A die from the gate aborts here.
+if (phase_is_gated($letter)) {
+    my @blocked = nonterminal_children($task->{num});
+    if (@blocked) {
+        warn format_blocked($task->{num}, $letter, \@blocked);
+        exit 3;
+    }
+}
+
+my ($files, $unreadable) = phase_files($task->{full_path});
+unless ($files) {
+    warn "$PROG: $unreadable\n";
+    exit 1;
+}
+my @matches = of_phase($files, $letter);
 unless (@matches == 1) {
-    warn "$PROG: expected 1 wf file for phase '$letter', found @{[scalar @matches]} in $task->{full_path}\n";
+    warn phase_files_problem($task->{full_path}, $letter, \@matches, '');
     exit 1;
 }
 my $wf_file = $matches[0];
 
-eval { status_set($wf_file, 'Finished') };
-if ($@) {
-    warn "$PROG: status update failed: $@";
-    exit 1;
+# FR2 (Task 317): private locations in the phase file, and in the Author
+# Response regions of the phase's preserved reports, are replaced before the
+# closure gate, so a location written after the review is refused there as
+# unreviewed content rather than committed. A configured scanner's redact runs
+# too; a broken one, or a location set that cannot be determined, refuses.
+#
+# First, though, a phase already closed is refused (c- D3): a second checkpoint
+# commit would add a phase boundary, and the gate would refuse a plan phase's
+# re-close with a route that reopens it.
+my $closed;
+eval { $closed = CWF::Seal::phase_closed($task, basename($wf_file)); 1 }
+    or do { warn "$PROG: refusing to close '$letter' — the closed-phase check could not run: "
+               . ($@ || 'unknown error') =~ s/\s+\z//r . "\n"; exit 4 };
+if (defined $closed) {
+    warn "$PROG: refusing to close '$letter' — '$letter' is already closed by " . substr($closed, 0, 7)
+       . "\n  route: commit any later edit to this phase with the current phase's work\n";
+    exit 4;
 }
+privacy_fix($task, $letter, $wf_file);
+
+# Reports, not refusals (Task 318, FR11 and FR4), before the closure gate: a
+# State line the gate could not read (v2.1 only: a v2.1 gate then reads that lens
+# unreviewed, the safe direction; v2.2 phase files carry no State lines and
+# closure reads seals), and every report held for this phase. Never the line's text.
+closure_notices($task, $letter, $wf_file);
+
+# THE CLOSURE GATE, and it runs BEFORE status_set — not after, and not after the
+# commit. A phase whose review round produced no evidence at all must not be
+# recorded Finished, and a refusal that leaves the status written but the phase
+# uncommitted is a half-closed phase nobody asked for.
+#
+# $letter is the already-validated @ARGV argument; re-deriving it from the
+# filename here would be a second answer to a question already settled above.
+#
+# `eval { …; 1 } or do { … }`, not `if ($@)`: $@ can be cleared by a destructor
+# running during stack unwinding. A thrown error REFUSES — fail closed — so no
+# uncaught croak escapes the enforcement path with a library-worded message and
+# a different exit code.
+my ($refusal, $route);
+eval { ($refusal, $route) = CWF::Seal::closure($task, $letter); 1 }
+    or do {
+        my $err = $@ || 'unknown error';
+        $err =~ s/\s+\z//;
+        warn "$PROG: refusing to close '$letter' — the closure gate could not run: $err\n";
+        exit 4;
+    };
+if (defined $refusal) {
+    warn "$PROG: refusing to close '$letter' — $refusal\n  route: $route\n";
+    exit 4;
+}
+
+# The message, composed before anything is staged or written, so the privacy
+# check below reads the exact bytes git will commit.
+my $subject = CWF::TaskLayout::checkpoint_subject($task->{num}, phase_stem_of(basename($wf_file)));
+my $msg = "$subject\n\n" . wrap_why($why)
+        . "\n\nCo-developed-by: $attr";
+my $msg_tmp = eval { CWF::Common::message_file($msg) }
+    // do { warn "$PROG: cannot write the commit message to a temp file: $@"; exit 1 };
 
 system('git', 'add', $wf_file) == 0
     or do { warn "$PROG: git add failed\n"; exit 1 };
 
-my $phase_name = basename($wf_file) =~ s/^[a-j]-//r =~ s/\.md$//r =~ s/-/ /gr;
-my $msg = "Task $task->{num}: Complete $phase_name phase\n\n$why\n\nCo-developed-by: Claude Opus 4.6 <noreply\@anthropic.com>";
+# The preserved review record goes in with the phase that produced it (Task 277).
+# review-report-preserve stages the reports it writes, but the Author Response is
+# written into them AFTERWARDS, `destination-exists` blocks a second preserve,
+# and this commit takes the index without `-a` — so without this the committed
+# record systematically carries pre-response bytes. Observed on Task 277's own
+# phase b, where the checkpoint committed the reports as captured and the
+# responses never reached git at all.
+#
+# `-u`, NOT a plain `git add <dir>`. The reports were already staged, path by
+# path, by review-report-preserve after its own length, containment and index
+# checks; all that is wanted here is the later modification to those same paths.
+# `-u` restricts to paths already known to the index, so a stray file dropped
+# under these directories is not swept into a commit unreviewed — and these two
+# prefixes are in the changeset excludes, so anything that landed there would
+# never be shown to a reviewer again.
+#
+# Directory-scoped: a task with no preserved round has neither directory, and a
+# phase must not fail to close over a review record that does not exist. `git
+# add` on an absent path is an error, so each is tested first — which means a
+# failure past that point is a real one, and fails the commit like the wf file's
+# own `git add` above. Carrying on would silently reinstate the defect this
+# block exists to fix, in the commit that closes the phase.
+for my $reviews (qw(plan-reviews changeset-reviews)) {
+    my $path = "$task->{full_path}/$reviews";
+    next unless -d $path;
+    next if system('git', 'add', '-u', '--', $path) == 0;
+    warn "$PROG: git add -u $reviews failed (git exit " . ($? >> 8) . ")\n";
+    exit 1;
+}
 
-system('git', 'commit', '-m', $msg) == 0
-    or do { warn "$PROG: git commit failed\n"; exit 1 };
+# THE PRIVACY CHECK (Task 317, C5), on the staged changes and the message,
+# before the status is written: a refusal (exit 5) leaves the phase In Progress
+# and the task stack as they were. Exit 5 is a finding only; a broken check is 1.
+my ($prc, $pwhy) = CWF::Common::privacy_check($FindBin::Bin, $msg_tmp);
+if ($prc) {
+    warn "$PROG: refusing to close '$letter' — $pwhy; nothing was committed\n";
+    exit $prc;
+}
 
-my $validate_exit = system("$FindBin::Bin/../cwf-manage", 'validate');
+# end_guard pops the task when this write ends it, and refuses the write when the
+# task is not the top of the task stack (FR4 of Task 283). It wraps the write
+# alone: the stack's lock is released before any git command below, so no git
+# hook can wait on it.
+my $old_status = status_get($wf_file);
+eval { end_guard($wf_file, 'Finished', sub { status_set($wf_file, 'Finished') }); 1 }
+    or do { warn "$PROG: status update failed: $@"; exit 1 };
+
+# Any failure from here puts the status and the task stack back, and the
+# restored phase file in the index, so nothing reads as Finished. A failed
+# commit's hook refusal shows here as exit 1, with the hook's own message above.
+system('git', 'add', $wf_file) == 0 or undo_close('git add of the phase file failed');
+# --allow-empty: a phase whose file already reads Finished has nothing to stage,
+# and its checkpoint commit is still the phase's end (c- D3).
+system('git', 'commit', '--allow-empty', '-F', $msg_tmp) == 0 or undo_close('git commit failed');
+
+sub undo_close {
+    my ($failed) = @_;
+    my $undone = eval {
+        CWF::TaskStack::end_guard_undo($wf_file, sub { status_set($wf_file, $old_status) }); 1
+    };
+    if ($undone) {
+        system('git', 'add', $wf_file) == 0
+            or warn "$PROG: the phase file's status was restored, but could not be re-staged; "
+                  . "run git add on it\n";
+    } else {
+        warn "$PROG: putting the phase back failed ($@): check that its status reads "
+           . "'$old_status' in " . printable($wf_file) . ", and run /cwf-current-task push "
+           . "$task->{num}\n";
+    }
+    warn "$PROG: $failed; the phase is not closed\n";
+    exit 1;
+}
+
+# One-shot, and not tied to validate below, which is non-fatal: a file left
+# behind would be committed as the next phase's message.
+if (defined $msg_file && !unlink $msg_file) {
+    warn "[CWF] WARNING: $PROG: could not remove " . printable($msg_file) . ": $!\n";
+}
+
+# A hook that rewrites the subject leaves the phase unclosed, and control would
+# ask for this commit again and again: stop and say so instead (Task 327).
+my ($head_subject, $log_code, $log_detail) = CWF::Common::capture_git({}, 'log', '-1', '--format=%s');
+if ($log_code) {
+    warn "$PROG: the commit was made, but its subject could not be read back ("
+       . CWF::Common::git_failed('log', $log_code, $log_detail) . ")\n";
+    exit 1;
+}
+if ($head_subject =~ s/\n\z//r ne $subject) {
+    warn "$PROG: the commit was made, but its subject is not the checkpoint subject, so the phase does"
+       . " not read as closed (a commit-msg hook rewrote it?)\n  route: stop the hook rewriting"
+       . " checkpoint subjects, then amend the commit's subject to: $subject\n";
+    exit 1;
+}
+
+my $cwf_manage = "$FindBin::Bin/../cwf-manage";
+my $validate_exit = system { $cwf_manage } $cwf_manage, 'validate';
 if ($validate_exit != 0) {
     warn "$PROG: cwf-manage validate reported issues (non-fatal)\n";
 }
+
+sub closure_notices {
+    my ($task, $letter, $wf_file) = @_;
+    my $shown = printable($wf_file);
+    my ($text) = CWF::IO::read_text($wf_file);
+    my @lines = split /^/m, $text // '';
+    my $version = eval { CWF::TaskPath::detect_format($task->{full_path}) } // '2.1';
+    my (undef, undef, undef, $about) = eval { CWF::TaskState::review_states_of_lines(\@lines, $version) };
+    for my $r (@{ $about->{rejected} // [] }) {
+        warn "$PROG: state line not read: $shown:$r->[0] ($r->[1]) — a v2.1 gate reads that lens as "
+           . "unreviewed; write it as **State**: <token> with a recorded token, or re-run the round\n";
+    }
+    for my $family (qw(changeset plan)) {
+        my $phase = CWF::TaskState::round_phase($family, $letter) // next;
+        require CWF::ReportPreserve;
+        my ($held, $why) = eval { CWF::ReportPreserve::held_reports($task->{full_path}, family => $family,
+                                      phase => $phase, task_num => $task->{num}) };
+        $why //= $@ =~ s/\s+\z//r unless $held;
+        warn "$PROG: held: unknown ($why)\n" if defined $why;
+        warn "$PROG: " . CWF::ReportPreserve::held_line($_) . "\n"
+            for @{ $held // [] };
+    }
+    return;
+}
+
+sub privacy_fix {
+    my ($task, $letter, $wf_file) = @_;
+    my $root = find_git_root();
+    my $refuse = sub { warn "$PROG: refusing to close '$letter' — $_[0]\n"; exit 1 };
+    my ($locs, $lwhy) = CWF::Privacy::locations($root);
+    $refuse->("the private locations could not be determined ($lwhy)") unless $locs;
+    my $state = CWF::Privacy::scanner_state($root);
+    $refuse->("the privacy scanner is broken: $state->{why}") if $state->{state} eq 'broken';
+    my $rel_of = sub { index($_[0], "$root/") == 0 ? substr($_[0], length($root) + 1) : undef };
+    my @todo = ([$rel_of->($wf_file)]);
+    # As the closure gate below: a step that throws or cannot list the rounds
+    # refuses, never reads as "no reports to fix".
+    my $family;
+    eval { $family = CWF::TaskState::round_family($letter, $task->{full_path}); 1 }
+        or $refuse->('the review rounds could not be determined (' . printable($@ =~ s/\s+\z//r) . ')');
+    if (defined $family) {
+        my ($runs, $rwhy) = CWF::TaskState::phase_round_records($task->{full_path},
+                                                                family => $family, letter => $letter);
+        $refuse->("the review rounds could not be listed ($rwhy)") unless $runs;
+        my $phase = CWF::TaskState::round_phase($family, $letter);
+        # Author Response regions of each round with a record; a round with
+        # none has no bound to fix within, and its reports are never rewritten.
+        for my $run (@$runs) {
+            my $rec = $run->{record} or next;
+            for my $lens (@{ $rec->{lens_order} }) {
+                my $bound = ($rec->{lens_detail}{$lens} // {})->{body} or next;
+                my $path = CWF::Common::preserved_report_path($task->{full_path}, $family,
+                                                             $phase, $run->{key}, $lens);
+                push @todo, [$rel_of->($path), $bound] if defined $path && -f $path;
+            }
+        }
+    }
+    for my $t (@todo) {
+        my ($rel, $bound) = @$t;
+        $refuse->('a phase file or report is outside the repository') unless defined $rel;
+        my ($done, $why) = CWF::Privacy::fix_file($root, $rel, locs => $locs, state => $state,
+                                                  (defined $bound ? (region => $bound) : ()));
+        $refuse->("cannot remove private locations: $why") unless defined $done;
+        warn "$PROG: replaced private locations in " . printable($rel) . "\n"
+            if $done eq 'changed';
+    }
+    return;
+}
+
+# The why-text hard-wrapped at $WRAP characters, each line on its own: the
+# author's line breaks, paragraphs and lists are kept, never reflowed. A break
+# lies only after a line's first non-space character, so an indent is never a
+# break point and every piece advances; a word wider than $WRAP stands alone.
+# Trailing blank lines go, so exactly one blank line precedes the trailer.
+sub wrap_why {
+    my ($why) = @_;
+    my @out;
+    for my $line (split /^/, $why) {
+        $line =~ s/\s+\z//;    # the terminator too
+        my $broke;
+        while (length $line > $WRAP) {
+            my ($piece) = substr($line, 0, $WRAP + 1) =~ /\A(\s*\S(?:.*\S)?) /;
+            ($piece) = $line =~ /\A(\s*\S+)/ unless defined $piece;
+            push @out, $piece;
+            ($line = substr $line, length $piece) =~ s/\A +//;
+            $broke = 1;
+        }
+        push @out, $line unless $broke && $line eq '';
+    }
+    return join("\n", @out) =~ s/\n+\z//r;
+}
+
+# The *.md files of a task directory, through list_md_files (Task 289.4): regular
+# files only, so a symlinked phase file is not one; an absent directory is empty;
+# one that cannot be read or searched is (undef, $reason), never an empty list
+# read as "found 0". Each caller lists ONCE, before it trusts anything about the
+# directory, and filters by letter with of_phase.
+#
+# Returns: (\@paths) | (undef, $reason)
+sub phase_files {
+    my ($dir) = @_;
+    my @md = eval { CWF::TaskPath::list_md_files($dir) };
+    return (undef, 'cannot read task directory (' . CWF::TaskPath::trap_unreadable($@) . ')')
+        if $@;
+    return (\@md);
+}
+
+# The files of phase $letter among phase_files' list: a LETTER glob, not a
+# set-membership test (see next_wf_file).
+sub of_phase {
+    my ($files, $letter) = @_;
+    return grep { basename($_) =~ /\A\Q$letter\E-.*\.md\z/ } @$files;
+}
+
+# One message shape for "which file is phase X", shared by both callers. Two
+# sites answering the same question in different words is what makes an operator
+# think they are two different conditions. The COUNT is what tells zero (create
+# the file) apart from many (remove one), so the two repairs stay distinguishable
+# without a second vocabulary.
+sub phase_files_problem {
+    my ($dir, $letter, $found, $consequence) = @_;
+    return "$PROG: expected 1 wf file for phase '$letter', found "
+         . scalar(@$found) . " in " . CWF::TaskPath::diag_path($dir) . "$consequence\n";
+}
+

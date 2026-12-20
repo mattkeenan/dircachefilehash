@@ -2,17 +2,13 @@
 
 The CWF hierarchical workflow system guides tasks through structured steps from planning to retrospective. This system enables infinite task nesting while maintaining clarity and preventing scope creep through universal decomposition signals.
 
-## Version Differences
+## Formats
 
-**v2.0 Format** (8 phases): Eight lettered workflow steps (a-h) covering plan, requirements, design, implementation, testing, rollout, maintenance, retrospective.
+New tasks use **format v2.2**, ten phases that separate planning from execution for implementation and testing: distinct phases for "what we'll do" (planning) versus "what we did" (execution). Test planning (e) comes before implementation execution (f), reflecting the philosophy that **test planning is a thinking tool** - it forces you to understand what "working" means before you start implementing. Format v2.1 has the same phases and file names and is deprecated; the older eight-file v2.0 names are no longer read (see the glossary's [v2.0 phase-file names](../glossary.md#v20-phase-file-names)).
 
-**v2.1 Format** (10 phases): Extends v2.0 by separating planning from execution for implementation and testing. This creates distinct phases for "what we'll do" (planning) versus "what we did" (execution). File order was corrected to place test planning (e) before implementation execution (f), reflecting the philosophy that **test planning is a thinking tool** - it forces you to understand what "working" means before you start implementing.
+## Ten Phases
 
-This document describes the v2.1 workflow format.
-
-## Ten Workflow Steps (v2.1)
-
-Each task progresses through lettered workflow steps (a-j), with each step having a dedicated workflow file and command:
+Each task progresses through lettered phases (a-j), each with a dedicated phase file and skill:
 
 ### Planning Phases
 1. **a-task-plan** (`/cwf-task-plan`) - Define goals, success criteria, and high-level approach
@@ -32,7 +28,7 @@ Each task progresses through lettered workflow steps (a-j), with each step havin
 
 ### Philosophy: Test Planning as Thinking Tool
 
-The v2.1 workflow places test planning (e-testing-plan.md) before implementation execution (f-implementation-exec.md) because **test planning is fundamentally a thinking tool**. By defining what "working" means and how you'll verify it before you start writing implementation code, you:
+The workflow places test planning (e-testing-plan.md) before implementation execution (f-implementation-exec.md) because **test planning is fundamentally a thinking tool**. By defining what "working" means and how you'll verify it before you start writing implementation code, you:
 - Clarify requirements and acceptance criteria
 - Identify edge cases and error conditions early
 - Establish measurable success criteria
@@ -42,18 +38,21 @@ This is planning-driven development with TDD principles, not traditional TDD. Yo
 
 ### Task Type Variations
 
-Not all task types require all steps:
-- **Feature**: All 10 steps (a-j)
-- **Bugfix**: 7 steps (a, c, d, e, f, g, h) - skips requirements, maintenance, retrospective
-- **Hotfix**: 5 steps (a, d, e, f, g) - emergency focus, minimal ceremony
-- **Chore**: 4 steps (a, d, f, h) - maintenance work, skips test planning/execution
-- **Discovery**: 7 steps (a, b, c, d, e, g, h) - research/analysis, skips implementation execution
+Not all task types require all steps. **The default per-type phase sets live in
+[Default Phase Sets](../skills/task-type-inference.md#default-phase-sets)** — that
+table is the one doc-side copy under test (`t/task-type-inference-rubric.t` pins it to the
+`.cwf/templates/<type>/` symlinks, which are what the phase set is derived from), so it is
+the one to read.
+Do not restate the sets here: an untested second copy drifts silently.
+
+Every type includes `a` and `b`: `b` carries the standing requirements, which reach
+every task through its requirements file. `c`, `h` and `i` are the discriminators.
 
 ## Universal Decomposition Principle
 
 Tasks should be decomposed into subtasks when any 2+ of these signals trigger:
 
-- **Time**: Estimated >1 week for a workflow step or >1 month total
+- **Time**: Estimated >1 week for a phase or >1 month total
 - **People**: Requires >2 people working on different parts
 - **Complexity**: Involves 3+ distinct technical concerns
 - **Risk**: Contains high-risk components needing isolation
@@ -67,4 +66,4 @@ Workflows are non-linear state machines. Each step suggests primary next step an
 
 ## Progressive Disclosure Pattern
 
-Documentation follows progressive disclosure: commands reference detailed workflow step documentation rather than duplicating guidance. Helper scripts encapsulate deterministic operations. LLM receives structural information and decides what details matter. This pattern reduces token consumption while preserving decision-making agency.
+Documentation follows progressive disclosure: commands reference detailed phase documentation rather than duplicating guidance. Helper scripts encapsulate deterministic operations. LLM receives structural information and decides what details matter. This pattern reduces token consumption while preserving decision-making agency.

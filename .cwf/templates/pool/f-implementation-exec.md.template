@@ -2,11 +2,11 @@
 **Task**: {{taskNum}} ({{taskType}})
 
 ## Task Reference
-- **Task ID**: {{taskId}}
+- **Tracker ID**: {{trackerId}}
 - **Task URL**: {{taskUrl}}
 - **Parent Task**: {{parentTask}}
 - **Branch**: {{branchName}}
-- **Template Version**: 2.1
+- **Template Version**: 2.2
 
 ## Goal
 Execute the implementation following the plan in d-implementation-plan.md and e-testing-plan.md.
@@ -15,15 +15,14 @@ Execute the implementation following the plan in d-implementation-plan.md and e-
 - [ ] Read d-implementation-plan.md and e-testing-plan.md thoroughly
 - [ ] Verify all prerequisites met
 - [ ] Execute implementation steps sequentially
-- [ ] Update "Actual Results" for each step
+- [ ] Update "Step Results" for each step
 - [ ] Document any deviations from plan
-- [ ] Update status to "Implemented" when complete
 
 ## Implementation Steps (from d-implementation-plan.md)
 
 [Reference to planning file, updated with actual results]
 
-## Actual Results
+## Step Results
 
 ### Step 1: [Step name from plan]
 - **Planned**: [What was planned]
@@ -50,7 +49,7 @@ Before marking status=Finished, verify:
 **Next Action**: {{nextAction}}
 **Blockers**: None identified
 
-**See `.cwf/docs/workflow/workflow-steps.md#status-values` for valid status values**
+**See `.cwf/docs/workflow/phases.md#status-values` for valid status values**
 
 ## Actual Results
 *To be filled upon completion*

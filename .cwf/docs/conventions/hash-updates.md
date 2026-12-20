@@ -1,5 +1,10 @@
 # Hash Updates
 
+## Index Entry
+- **Summary**: Refresh a file's `script-hashes.json` entry in the same task and commit as the edit itself; surface integrity violations, never smooth them.
+- **Applies-to**: .cwf/**, .claude/**
+- **Applies-when**: a change modifies any file recorded in `.cwf/security/script-hashes.json`, or changes a file's permissions.
+
 ## Convention
 
 Hash refreshes happen in the same task — and the same commit — as the underlying file modification. A refresh deferred to a later task, to retrospective, or to a "release-boundary cleanup" is a process error, not a tidy-up.
@@ -17,9 +22,16 @@ Each `sha256` entry in `.cwf/security/script-hashes.json` signs the file at the 
 
 ## Recorded permissions are a ceiling
 
-A manifest entry's `permissions` value is an **upper bound**, not an exact target. `cwf-manage validate` flags a file only when it is *more* permissive than recorded (carries a bit outside the recorded mask, including setuid/setgid/sticky); a file *less* permissive than recorded is always allowed. `cwf-manage fix-security` repairs by **clamping** — it clears the excess bits (`actual & recorded`) and never raises a bit. Working perms therefore *match* the recorded value (e.g. a script edited under `0500` is restored to `0500`, not bumped higher).
+A manifest entry's `permissions` value is an **upper bound**, not an exact target. `cwf-manage validate` flags a file only when it is *more* permissive than recorded (carries a bit outside the recorded mask, including setuid/setgid/sticky); a file *less* permissive than recorded is always allowed. `cwf-manage fix-security` repairs by **clamping** — it clears the excess bits (`actual & recorded`) and never raises a bit.
 
-When a hash refresh also records or changes a `permissions` value, the recorded ceiling for an **executable** entry MUST NOT carry group/other **write or execute** bits, nor setuid/setgid/sticky — otherwise a future refresh could silently re-open the exposure that the ceiling check exists to catch. Data entries legitimately keep group/other **read** (e.g. `0444`); the prohibition is on write/execute, not all group/other bits. Lib `.pm` modules carry no `permissions` key and are excluded from the check.
+**Every recorded mode carries owner bits only** (`(recorded & 077) == 0` — the parentheses
+are not decoration: in Perl `==` binds tighter than `&`, so the unbracketed form is the
+precedence trap that collapses to a constant, which is exactly the class of bug this rule
+exists alongside). That is what makes the recorded value *reachable*: git preserves only the execute bit, so a checkout lands a file at `0666 & ~umask` (or `0777 & ~umask`), and clamping that gives back the recorded mode exactly — under **any** umask — precisely when the recorded mode has no group or other bits. A recorded `0444` breaks this: under `umask 0077` the checkout gives `0600`, the clamp gives `0400`, and the file sits permanently below a value it can never reach. The rule is therefore not a style preference but the condition under which "clamp then validate" converges.
+
+A file sitting *below* its recorded mode is reported by `cwf-manage validate` as restrictive drift — named, but deliberately outside the exit code, because a ceiling means less-permissive is allowed. Reporting it is only quiet enough to be useful because of the owner-only rule above.
+
+When a hash refresh also records or changes a `permissions` value, that value MUST carry owner bits only, and MUST NOT carry setuid/setgid/sticky. For an **executable** entry the group/other prohibition was always absolute; for a **data** entry it now is too — a recorded `0444` is not "a data file that legitimately keeps group/other read", it is an unreachable ceiling. Lib `.pm` modules carry no `permissions` key and are excluded from the check.
 
 ## Fix permission drift on sight
 
@@ -62,8 +74,10 @@ Without all four, the carve-out does not apply. "Dedicated hash-fix task" is not
 
 Any tool, flag, or mode whose effect is to silence `cwf-manage validate` output without first surfacing it to a human is forbidden. Concrete anti-patterns this covers: a `recompute-hashes` helper; an auto-update hook; a `validate --fix` mode; a `validate --ignore=<path>` flag; a `validate --baseline=HEAD` flag. New surface that smooths a tampering signal into a no-op falls under the same prohibition even when not enumerated here.
 
+`cwf-manage update-phase-baseline` (Tasks 287, 307) is not one of these. What it covers is fixed in code (`CWF::PhaseBaseline`'s kind list): never-blocking report lines — off-set files, the `no-templates` and `root-commit` history lines, applied phase-set approvals (each keyed on its approved set and type, so a re-approval prints again), unrecorded phase sets, unusable type headers, unmigrated phase files, retired and renamed CONFIG keys, unresolved citation targets and unscanned files. Never a violation, a security line, either store's integrity line, a line saying a check did not run, or a file or citation outside the repository. An approvals-*store* line is integrity and is never baselinable; an applied approval is a reported line and is. A person runs it in a terminal and sees every entry it writes; it refuses when any source ran only partly. The file applies only once committed, every change to it (and to the approvals file) is always in the changeset review, so every waiver is in a reviewable diff. Waived warnings stay visible: a plain `validate` run prints one summary count, `--verbose-baseline` lists each, and `--verbose` prints them in full. See the glossary's [phase baseline](../glossary.md#phase-baseline).
+
 ## Historical example
 
-Task 147 (commit `246e6c4`) added two `CWF::Backlog` public helpers, one private helper, and 4 lines in `cmd_retire`, but did not refresh the two hash entries. Task 148 discovered the drift mid-flow but, correctly, did not absorb it — the side-quest fix was rebased out before squash and the drift left visible to `cwf-manage validate` as the explicit signal. Task 149 refreshes the hashes properly, with this convention doc as its co-deliverable.
+Task 147 (commit `3b428a0`) added two `CWF::Backlog` public helpers, one private helper, and 4 lines in `cmd_retire`, but did not refresh the two hash entries. Task 148 discovered the drift mid-flow but, correctly, did not absorb it — the side-quest fix was rebased out before squash and the drift left visible to `cwf-manage validate` as the explicit signal. Task 149 refreshes the hashes properly, with this convention doc as its co-deliverable.
 
-Tasks 139 (`d3d7b86`) and 140 (`f833bbf`) are the positive control: both touched `backlog-manager` and refreshed its `sha256` entry in the same commit. The convention is achievable; Task 147 is the outlier.
+Tasks 139 (`d7c1370`) and 140 (`42237e9`) are the positive control: both touched `backlog-manager` and refreshed its `sha256` entry in the same commit. The convention is achievable; Task 147 is the outlier.

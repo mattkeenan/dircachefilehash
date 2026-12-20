@@ -19,73 +19,93 @@ use utf8;
 use File::Temp qw(tempdir);
 use Cwd qw(getcwd);
 use Fcntl qw(:flock O_RDWR O_CREAT O_NOFOLLOW);
-use POSIX ();
 use Digest::SHA qw(sha256_hex);
 use JSON::PP;
+use POSIX ();
 use FindBin;
 use lib "$FindBin::Bin/../lib";
 use List::Util qw(first);
 use CWF::Common qw(parse_semver version_cmp);
-use CWF::ArtefactHelpers qw(read_json_file);
-use CWF::Validate::Config           ();
-use CWF::Validate::Workflow         ();
-use CWF::Validate::Consistency      ();
-use CWF::Validate::Security         ();
-use CWF::Validate::PerlConventions  ();
-use CWF::Validate::Templates        ();
-use CWF::Validate::TemplateRefs     ();
-use CWF::Validate::Agents           ();
+use CWF::IO qw(display encode_text init_script is_content_fault print_bytes read_bytes read_json read_text
+               write_bytes write_text);
+use CWF::ReportPreserve qw(expand_home_form home_locations normalise_paths source_form user_home);
+use CWF::ArtefactHelpers            ();
+use CWF::CommittedStore             ();
+use CWF::TaskPath                   ();   # the broken-tree trap
+use IO::Handle                      ();
+use CWF::TaskLayout                 ();   # clamp_name / clamp_task_path, for the phase-set lines
+use CWF::KeptPaths                  ();   # the files an update keeps (Task 313.3)
+use CWF::Upstream                   ();   # the four installed directories
+init_script();
+# The CWF::Validate::* modules are NOT loaded here: each is required inside its
+# own _run_validator call (Task 295), so a module that will not compile is an
+# internal-error row rather than an outage of every command this script has.
+# The row is usually that validator's own, but not always: a module that other
+# code also requires (Templates, through CWF::WorkflowFiles) can first fail in
+# whichever contained check reaches it.
 
 # --- Helpers ------------------------------------------------------------------
 
 sub log_msg { print "[CWF] @_\n"; return; }
 
-# Set true once cmd_update enters laydown; never reset (die_msg exits, and one
-# update runs per process). Gates the fresh-install suggestion in die_msg so it
-# fires only for laydown/artefact/perms/version-write failures — not pre-flight
-# guards or clone/checkout, where a same-source bootstrap would not help.
+my $RESTART_NOTICE = 'Restart Claude Code (or start a new session) to load the updated '
+                   . 'skills, agents, hooks and rules';
+
+# Set true once cmd_update enters laydown, which is also when it writes the resume
+# marker. Gates the re-run advice in die_msg so it fires only for
+# laydown/artefact/perms/version-write failures — not pre-flight guards or
+# clone/checkout, which change nothing.
 my $update_in_progress = 0;
 
-# Repo-relative path of the update lock — single source of truth shared by
-# acquire_update_lock (absolutised against $git_root for sysopen) and
-# check_clean_tree (passed BARE as a git exclude pathspec, resolved relative to
-# -C $git_root). The two MUST stay in sync; a drift re-opens the self-block.
-my $UPDATE_LOCK_REL = '.cwf/.update.lock';
+# Repo-relative path of the update lock. The clean-tree check exempts it as a
+# runtime file (CWF::KeptPaths always includes it in the matchers).
+my $UPDATE_LOCK_REL = CWF::KeptPaths::update_lock();
 
 sub die_msg {
     print STDERR "[CWF] ERROR: @_\n";
     if ($update_in_progress) {
         print STDERR
-            "[CWF] The update did not finish; this install may be in a partial state.\n",
-            "[CWF] You might want to consider a fresh install (a clean remove-then-add)\n",
-            "[CWF] by re-running the bootstrap installer for the target version:\n",
-            "[CWF]   CWF_FORCE=1 CWF_REF=<tag> CWF_SOURCE=<source-url> bash install.bash\n",
-            "[CWF] See INSTALL.md, \"Recovering an install stuck on an old cwf-manage\".\n";
+            "[CWF] The update stopped part-way. Fix the cause above, then re-run the same\n",
+            "[CWF] `cwf-manage update` command; it redoes the update from the laydown.\n",
+            "[CWF] If cwf-manage itself is now missing or broken, see INSTALL.md,\n",
+            "[CWF] \"Recovering an install stuck on an old cwf-manage\".\n";
     }
     exit 1;
 }
 
 # --- git capture --------------------------------------------------------------
 
-# git_capture(@argv) — run `git @argv`, capture stdout, discard stderr, and
-# return (\@chomped_lines, $exit_code). List-form (no shell), so arguments are
-# passed verbatim to execvp with no metacharacter exposure. Child stderr is
-# reopened on /dev/null before exec, replacing the `2>/dev/null` the previous
-# backtick callers relied on. The parent drains the pipe to EOF before close()
-# reaps the child, so large output (e.g. `git ls-remote --tags`) cannot deadlock.
-sub git_capture {
-    my (@argv) = @_;
-    my $pid = open my $fh, '-|';
-    die_msg("git_capture: fork failed: $!") unless defined $pid;
-    if ($pid == 0) {
-        open STDERR, '>', '/dev/null' or POSIX::_exit(127);
-        exec('git', @argv) or POSIX::_exit(127);
-    }
-    my @lines = <$fh>;
-    close $fh;
-    my $exit = $? >> 8;
+# capture_git_lines(@argv) — run `git @argv`, capture stdout, discard stderr, and
+# return (\@chomped_lines, $exit_code).
+#
+# A DELEGATING ADAPTER over CWF::Common::capture_git (Task 272): no fork, no exec
+# and no $? arithmetic of its own, only this file's failure policy (die_msg when
+# the child never started) and the chomped-lines shape its four callers
+# destructure. The deadlock property the previous copy documented — the parent
+# drains the pipe to EOF before close reaps the child, so `ls-remote --tags` on a
+# busy remote cannot wedge — now lives at the shared definition.
+#
+# RENAMED (Task 272). The previous name differed from the shared capture_git only
+# by word order; five spellings of this idiom existed across seven files and none
+# of them was a designed pair, so once the other four were retired the surviving
+# two would have read as a deliberate distinction rather than as the accident they
+# were. The suffix names what actually distinguishes this one — an arrayref of
+# chomped lines rather than a scalar — and matches capture_git_soft's
+# capture_git_<policy> form.
+#
+# `split /^/` then `chomp` is EXACTLY what <$fh> + chomp did, which is why it is
+# written this way rather than as a bare `split /\n/`: the terminator-preserving
+# split is the project's one line producer (docs/conventions/perl.md), and it
+# needs no %LINE_MODEL_EXEMPT entry, where the bare form would have cost this
+# whole file its line-model rule. It also handles a final line with no newline,
+# which the bare form only handles by accident. Empty output yields the empty
+# list, which is the shape find_git_root's `$cd->[0] // ''` depends on.
+sub capture_git_lines {
+    my ($out, $code, $detail) = CWF::Common::capture_git({ stderr => 'discard' }, @_);
+    die_msg("capture_git_lines: fork failed" . (defined $detail ? ": $detail" : '')) if $code == -1;
+    my @lines = split /^/, $out;
     chomp @lines;
-    return (\@lines, $exit);
+    return (\@lines, $code);
 }
 
 # --- Version file -------------------------------------------------------------
@@ -93,10 +113,10 @@ sub git_capture {
 sub find_git_root {
     # Worktree-safe (Task 173): cwf-manage installs/validates against the MAIN
     # tree, so derive it from the common git dir rather than --show-toplevel
-    # (which returns a linked worktree's root). Keep list-form git_capture and
+    # (which returns a linked worktree's root). Keep list-form capture_git_lines and
     # the die-on-no-repo contract. Fall back to --show-toplevel when the common
     # dir is not a .../.git directory (e.g. submodule gitdirs).
-    my ($cd, $crc) = git_capture('rev-parse', '--path-format=absolute', '--git-common-dir');
+    my ($cd, $crc) = capture_git_lines('rev-parse', '--path-format=absolute', '--git-common-dir');
     if ($crc == 0) {
         my $common = $cd->[0] // '';
         $common =~ s{/+$}{};
@@ -107,7 +127,7 @@ sub find_git_root {
             return $common if length $common;
         }
     }
-    my ($out, $rc) = git_capture('rev-parse', '--show-toplevel');
+    my ($out, $rc) = capture_git_lines('rev-parse', '--show-toplevel');
     my $root = $rc == 0 ? ($out->[0] // '') : '';
     die_msg("Not inside a git repository") unless length $root;
     return $root;
@@ -118,27 +138,36 @@ sub read_version_file {
     my $path = "$git_root/.cwf/version";
     die_msg("No .cwf/version file found — is CWF installed?") unless -f $path;
 
+    my ($text, $why, undef, $detail) = read_text($path);
+    die_msg("Cannot read " . display($path) . ": $why ($detail)") unless defined $text;
+    return parse_version_text($text);
+}
+
+# The key=value body of a version file, from disk or from HEAD's copy on a resume.
+sub parse_version_text {
+    my ($text) = @_;
     my %version;
-    open my $fh, '<', $path or die_msg("Cannot read $path: $!");
-    while (<$fh>) {
+    for (split /^/, $text) {
         chomp;
         next if /^\s*#/ || /^\s*$/;
-        if (/^(\w+)=(.*)$/) {
-            $version{$1} = $2;
-        }
+        $version{$1} = $2 if /^(\w+)=(.*)$/;
     }
-    close $fh;
     return %version;
 }
 
 sub write_version_file {
     my ($git_root, %version) = @_;
     my $path = "$git_root/.cwf/version";
-    open my $fh, '>', $path or die_msg("Cannot write $path: $!");
-    for my $key (sort keys %version) {
-        print $fh "$key=$version{$key}\n";
+    # One key per line: a newline in a value would add a key of its own. A value
+    # read from the record is one parsed line, so only a new value can hold one.
+    for my $k (sort keys %version) {
+        die_msg("Cannot write " . display($path) . ": the $k value holds a line break")
+            if defined $version{$k} && $version{$k} =~ /\n/;
     }
-    close $fh;
+    # 'preserve': the file's own mode, as the in-place rewrite it replaces kept.
+    eval { write_text($path, join('', map { "$_=$version{$_}\n" } sort keys %version),
+                      mode => 'preserve'); 1 }
+        or die_msg("Cannot write " . display($path) . ": " . eval_error());
     return;
 }
 
@@ -148,33 +177,37 @@ sub resolve_source {
     my ($v) = @_;
     my $env  = $ENV{CWF_SOURCE};
     my $file = $v->{cwf_source};
-    return ($env,  'CWF_SOURCE env var') if defined $env  && $env  ne '';
-    return ($file, '.cwf/version')        if defined $file && $file ne '';
+    return (resolve_home_form($env,  'CWF_SOURCE env var'), 'CWF_SOURCE env var')
+        if defined $env  && $env  ne '';
+    return (resolve_home_form(encode_text($file), '.cwf/version'), '.cwf/version')
+        if defined $file && $file ne '';
     die_msg("No CWF source: CWF_SOURCE unset and cwf_source missing/empty in .cwf/version");
+}
+
+# A recorded source may hold the home as `~` (source-record writes it so, and the
+# privacy step rewrites a home path the same way): expand it with the home the
+# writer used. Bytes in, bytes out, as CWF::IO keeps paths. A source starting with
+# `-` would reach git as an option, so it is refused here, before any git call.
+sub resolve_home_form {
+    my ($value, $origin) = @_;
+    my $stop = sub {
+        die_msg("The CwF source " . display($value) . " (from: $origin) cannot be used here: "
+              . "$_[0]. Set CWF_SOURCE to the source's absolute path or URL.");
+    };
+    $stop->('it starts with "-"') if $value =~ /\A-/;
+    my $form = source_form($value);
+    $stop->('it holds a placeholder the privacy step wrote') if $form eq 'unresolvable';
+    return $value unless $form eq 'home';
+    my ($home, undef, $detail) = user_home();
+    $stop->("the home directory is unknown ($detail)") unless defined $home;
+    return expand_home_form($value, $home);
 }
 
 # --- Working-tree safety -----------------------------------------------------
 
 sub check_clean_tree {
-    my ($git_root) = @_;
-
-    # Exclude CWF's own ephemeral lock: cmd_update creates it (D8 lock-before-
-    # check ordering) before this runs, so on installs whose .gitignore lacks the
-    # lock line it would otherwise read as a dirty path and block the very update
-    # that adds that line. BARE (not absolutised) so git resolves it relative to
-    # -C $git_root like the positive pathspecs.
-    open(my $fh, '-|', 'git', '-C', $git_root,
-         'status', '--porcelain', '-z', '--untracked-files=all',
-         '--', '.cwf', '.cwf-skills', '.cwf-rules', '.cwf-agents',
-         ":(exclude)$UPDATE_LOCK_REL")
-        or die_msg("Failed to spawn git status: $!");
-    local $/;
-    my $output = <$fh> // '';
-    close $fh;
-    die_msg("Failed to check working tree status (git status exited non-zero)")
-        if $? != 0;
-
-    my @records = grep { length } split /\0/, $output;
+    my ($git_root, $matchers) = @_;
+    my @records = dirty_records($git_root, $matchers);
     return unless @records;
 
     my $list = join("\n", map { "  $_" } @records);
@@ -186,6 +219,229 @@ Stash or commit them, then re-run:
   cwf-manage update [ref]
   git stash pop
 END
+}
+
+# The porcelain records of uncommitted changes under the four CwF directories,
+# minus CwF's own untracked runtime files (the update lock among them), so an
+# install whose .gitignore lacks their lines is not blocked by the very update
+# that adds them. Only an untracked regular file is exempt: a tracked runtime
+# file with changes, a link or a directory at a runtime path still refuses.
+sub dirty_records {
+    my ($git_root, $matchers) = @_;
+    my ($output, $code, $detail) = CWF::Common::capture_git({ chdir => $git_root },
+         'status', '--porcelain', '-z', '--untracked-files=all',
+         '--', CWF::Upstream::dests());
+    die_msg("Failed to check working tree status ("
+          . CWF::Common::git_failed('status', $code, $detail) . ")") if $code != 0;
+
+    return grep {
+        my ($path) = /\A\?\? (.+)\z/s;
+        !(defined $path && CWF::KeptPaths::is_runtime($path, $matchers)
+          && lstat("$git_root/$path") && -f _)
+    } grep { length } split /\0/, $output;
+}
+
+# The last eval's error for a message: chomped, and through display(), since
+# it can carry path bytes read from disk.
+sub eval_error {
+    my $err = $@ || 'unknown error';
+    chomp $err;
+    return display($err);
+}
+
+# The runtime matchers from a manifest's bytes, or a refusal naming the copy.
+sub parse_matchers {
+    my ($bytes, $which) = @_;
+    my $m;
+    eval { $m = CWF::KeptPaths::runtime_matchers($bytes); 1 } and return $m;
+    die_msg("cannot read CwF's runtime paths from $which: " . eval_error());
+}
+
+# --- Resuming an update that stopped part-way --------------------------------
+
+# The resume marker lives in the git directory: the laydown clears .cwf/, and
+# git status never shows the file, so it can never be committed. It holds only
+# the HEAD the update started from. Nothing in it chooses a source or a ref: on a
+# resume those come from HEAD's .cwf/version, so a forged marker can at most
+# claim a resume, which needs that HEAD and a dirty laydown to mean anything.
+sub resume_marker_path {
+    my ($git_root) = @_;
+    # The directory, not --git-path of the file: git resolves a symlink there, which
+    # would hide one planted at the marker's path from the check below. $git_root is
+    # always the main tree (find_git_root), so this is the main tree's git dir: the
+    # same scope as the update lock and the four directories it guards.
+    my ($out, $rc) = capture_git_lines('-C', $git_root, 'rev-parse', '--path-format=absolute',
+                                       '--git-dir');
+    my $dir = $out->[0] // '';
+    die_msg("cannot locate the git directory for the update's resume marker") if $rc != 0 || !length $dir;
+    return "$dir/cwf-update-in-progress";
+}
+
+sub head_sha {
+    my ($git_root) = @_;
+    my ($out, $rc) = capture_git_lines('-C', $git_root, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}');
+    return $rc == 0 ? $out->[0] : undef;
+}
+
+# HEAD's copy of a repo-relative file, or undef when HEAD does not track it. Read
+# pinned (CWF::CommittedStore), so a replace ref or graft cannot change what a
+# resume takes as the committed version; any other failure is fatal.
+sub head_blob {
+    my ($git_root, $rel) = @_;
+    my $got = CWF::CommittedStore::load($git_root, $rel, sub { return [$_[0]] });
+    return $got->{entries}[0] if $got->{state} eq 'ok';
+    return undef if $got->{state} eq 'none';
+    die_msg("cannot read $rel as committed at HEAD ($got->{why})");
+}
+
+# The resume marker also records the kept paths present before the laydown, so
+# a resumed run can still name a kept file the stopped run's release created.
+# Hex, so a name cannot break the format; bounded, so the read is bounded.
+my $KEPT_MAX       = 64;
+my $KEPT_NAME_MAX  = 255;
+my $MARKER_MAX     = 128 + $KEPT_MAX * (5 + 2 * $KEPT_NAME_MAX + 1) + 16;
+
+sub marker_text {
+    my ($head, @kept) = @_;
+    return join '', "resume_head=$head\n", (map { 'kept=' . unpack('H*', $_) . "\n" } @kept),
+                    "kept_end\n";
+}
+
+# (head, \@kept) from a marker's bytes, \@kept undef for the old one-line shape
+# (no record); () when it is neither shape.
+sub parse_marker {
+    my ($text) = @_;
+    my ($head, $body) = $text =~ /\Aresume_head=([0-9a-f]{40}|[0-9a-f]{64})\n(.*)\z/s or return;
+    return ($head, undef) if $body eq '';
+    my ($lines) = $body =~ /\A((?:kept=(?:[0-9a-f]{2})+\n)*)kept_end\n\z/ or return;
+    my @kept = map { pack 'H*', $_ } $lines =~ /^kept=([0-9a-f]+)$/mg;
+    return if @kept > $KEPT_MAX || grep { length > $KEPT_NAME_MAX } @kept;
+    return ($head, \@kept);
+}
+
+# (1, matchers, record) when this run resumes an update that stopped part-way,
+# else (0). A marker for another HEAD (the user committed since), or one whose
+# laydown is no longer on disk (the user restored the four directories), is
+# discarded, and the run is an ordinary update again, with the clean-tree check
+# in force. A resume takes the runtime paths from HEAD's manifest: the one on
+# disk is the stopped laydown's.
+sub resuming_update {
+    my ($git_root, $marker) = @_;
+    my ($text, $why, undef, $detail) = CWF::IO::read_bytes($marker, max => $MARKER_MAX);
+    return 0 if !defined $text && $why eq 'absent';
+    die_msg("cannot read " . display($marker) . " (" . display($detail) . "); remove it to start afresh") unless defined $text;
+    my ($started, $record) = parse_marker($text)
+        or die_msg(display($marker) . " is not a resume marker this cwf-manage wrote; remove it to start afresh");
+
+    my $discard = sub {
+        log_msg($_[0]);
+        unlink $marker or die_msg("cannot remove " . display($marker) . ": $!");
+        return 0;
+    };
+    my $head = head_sha($git_root) // '';
+    return $discard->("WARNING: discarding a stale resume marker from an update at $started")
+        if $head ne $started;
+    my $manifest = head_blob($git_root, '.cwf/install-manifest.json');
+    # Without a committed manifest, only the lock is exempt: more counts as dirt,
+    # so a restored tree still discards the marker, and a real resume refuses.
+    my $matchers = defined $manifest
+        ? parse_matchers($manifest, "HEAD's .cwf/install-manifest.json")
+        : CWF::KeptPaths::lock_matchers();
+    my @dirty = dirty_records($git_root, $matchers);
+    return $discard->("No unfinished update on disk; discarding its resume marker") unless @dirty;
+    defined $manifest or die_msg("cannot resume: .cwf/install-manifest.json is not committed. "
+        . "Reinstall with the bootstrap installer instead "
+        . "(CWF_FORCE=1; INSTALL.md, \"Recovering an install stuck on an old cwf-manage\").");
+    # Nothing can tell the stopped laydown's files from an edit made since, and the
+    # re-run replaces the four directories, so say what it is about to replace.
+    log_msg("Resuming the update that stopped part-way (from $started); "
+          . "these uncommitted changes are replaced by its laydown:");
+    print "  $_\n" for @dirty;
+    return (1, $matchers, $record);
+}
+
+# The kept paths present (path => {type, leaf}), minus the update lock, which
+# every run creates itself.
+sub kept_present {
+    my ($git_root, $matchers) = @_;
+    my $p = CWF::KeptPaths::present($git_root, $matchers);
+    delete $p->{$UPDATE_LOCK_REL};
+    return $p;
+}
+
+# The four restore lines of INSTALL.md, "Undoing an uncommitted upgrade", with
+# the kept paths left alone: `clean -e` adds an ignore rule (so `clean` without
+# -x spares them), and the check line excludes them.
+sub restore_lines {
+    my ($matchers) = @_;
+    my $dirs = join ' ', CWF::Upstream::dests(), '.githooks';
+    my @kept = ((map { join '/', @$_ } @$matchers), CWF::KeptPaths::layer_paths());
+    my $e = join ' ', map { "-e '/$_'" } @kept;
+    my $x = join ' ', map { /\*/ ? "':(exclude,glob)$_'" : "':(exclude,literal)$_'" } @kept;
+    return ("git -c core.hooksPath=/dev/null reset -q HEAD -- $dirs",
+            "git ls-tree -z --name-only HEAD -- $dirs | xargs -0 git -c core.hooksPath=/dev/null checkout HEAD --",
+            "git -c core.hooksPath=/dev/null clean -fd $e -- $dirs",
+            "git status --short -- $dirs $x");
+}
+
+# The restore, as message lines.
+sub restore_block {
+    my ($matchers) = @_;
+    return ("Restore the committed tree (INSTALL.md, \"Undoing an uncommitted upgrade\"):",
+            map { "  $_" } restore_lines($matchers));
+}
+
+# For a sha256 refusal: a removal line for each kept path present now that was
+# not before the laydown, so a release whose installer skipped the kept-path
+# check cannot leave its file behind the restore. Without a record (a marker an
+# older cwf-manage wrote) every untracked kept file is named, as unknown.
+sub created_kept_lines {
+    my ($git_root, $matchers, $before, $have_record) = @_;
+    my $now;
+    unless (eval { $now = kept_present($git_root, $matchers); 1 }) {
+        my $err = eval_error();
+        return ("Cannot list the files CwF keeps ($err); inspect .cwf/tool-check/ and CwF's runtime "
+              . "paths by hand.");
+    }
+    my @new = sort grep { !$before->{$_} } keys %$now;
+    if (!$have_record && @new) {
+        my ($out, $code) = CWF::Common::capture_git({ chdir => $git_root, stderr => 'discard' },
+            '--literal-pathspecs', 'ls-files', '-z', '--', @new);
+        my %tracked = $code == 0 ? (map { $_ => 1 } grep { length } split /\0/, $out) : ();
+        @new = grep { !$tracked{$_} } @new;
+    }
+    return () unless @new;
+    my @lines = $have_record
+        ? ("This update created files at paths CwF keeps; remove them:")
+        : ("The resume marker has no record of the files CwF keeps, so it cannot tell whether "
+         . "this update created these; check each, and remove the ones it did:");
+    for my $p (@new) {
+        my $rm = ($now->{$p}{type} eq 'file' || $now->{$p}{type} eq 'link') ? 'rm -f' : 'rm -rf';
+        # Allow-list, not deny-list: a name from disk is raw bytes, and anything
+        # outside the plain shape would be re-encoded on output and name another file.
+        push @lines, (grep { !CWF::KeptPaths::safe_component($_) } split m{/}, $p, -1)
+            ? '  ' . display($p) . ' (remove it by hand: its name cannot be printed as a safe command)'
+            : "  $rm -- '$p'";
+    }
+    return @lines;
+}
+
+# Refuse a release that carries a kept path (the trusted check, or the release's
+# own installer exiting 5). Exit 5 either way.
+sub refuse_kept_release {
+    my ($resume, $marker, $matchers, @hits) = @_;
+    print STDERR "[CWF] ERROR: the release carries a path CwF keeps in your tree: " . display($_) . "\n"
+        for @hits;
+    if ($resume) {
+        print STDERR "[CWF] The update that stopped part-way is still on disk. Do not re-run against this release; "
+            . "update to another release, or restore:\n";
+        print STDERR "[CWF] $_\n" for restore_block($matchers);
+    } else {
+        unlink $marker or $!{ENOENT}
+            or print STDERR "[CWF] Also remove the resume marker " . display($marker) . " ($!).\n";
+        print STDERR "[CWF] Nothing was changed. Do not re-run against this release; check the source.\n";
+    }
+    exit 5;
 }
 
 # --- Ref resolution -----------------------------------------------------------
@@ -209,24 +465,22 @@ sub resolve_ref {
     my ($clone_dir, $ref) = @_;
 
     if ($ref eq 'latest') {
-        open my $fh, '-|', 'git', '-C', $clone_dir, 'tag', '-l', 'v*',
-                     '--sort=-version:refname'
-            or die_msg("Failed to list tags: $!");
-        my @tags = <$fh>;
-        close $fh;
-        chomp @tags;
+        my ($out, $code, $detail) = CWF::Common::capture_git({ chdir => $clone_dir },
+            'tag', '-l', 'v*', '--sort=-version:refname');
+        die_msg("Failed to list tags (" . CWF::Common::git_failed('tag', $code, $detail) . ")")
+            if $code < 0;
+        my @tags = grep { length } map { s/\n\z//r } split /^/, $out;
         die_msg("No version tags found. Use a branch name or commit SHA instead.") unless @tags;
         my $latest = $tags[0];
         log_msg("Resolved 'latest' to $latest");
         return $latest;
     }
 
-    open my $fh, '-|', 'git', '-C', $clone_dir, 'rev-parse', '--verify',
-                 '--quiet', $ref
-        or die_msg("Failed to run git rev-parse: $!");
-    my $check = <$fh>;
-    close $fh;
-    chomp $check if defined $check;
+    my ($check, $code, $detail) = CWF::Common::capture_git({ chdir => $clone_dir },
+        'rev-parse', '--verify', '--quiet', $ref);
+    die_msg("Failed to run git rev-parse (" . CWF::Common::git_failed('rev-parse', $code, $detail) . ")")
+        if $code < 0;
+    chomp $check;
     die_msg("Invalid ref: $ref — not found in source repo")
         unless defined $check && length $check;
 
@@ -235,12 +489,12 @@ sub resolve_ref {
 
 sub resolve_sha {
     my ($clone_dir, $ref) = @_;
-    open my $fh, '-|', 'git', '-C', $clone_dir, 'rev-parse', "$ref^{commit}"
-        or die_msg("Failed to run git rev-parse: $!");
-    my $sha = <$fh>;
-    close $fh;
-    chomp $sha if defined $sha;
-    return $sha;
+    my ($sha, $code, $detail) = CWF::Common::capture_git({ chdir => $clone_dir },
+        'rev-parse', "$ref^{commit}");
+    die_msg("Failed to run git rev-parse (" . CWF::Common::git_failed('rev-parse', $code, $detail) . ")")
+        if $code < 0;
+    chomp $sha;
+    return length $sha ? $sha : undef;
 }
 
 # git_describe_version($clone_dir, $sha) — derive the version recorded in
@@ -253,7 +507,7 @@ sub resolve_sha {
 # so the field is never empty and never a bare ref.
 sub git_describe_version {
     my ($clone_dir, $sha) = @_;
-    my ($out, $rc) = git_capture('-C', $clone_dir, 'describe', '--tags', '--always', $sha);
+    my ($out, $rc) = capture_git_lines('-C', $clone_dir, 'describe', '--tags', '--always', $sha);
     return $sha if $rc != 0 || !defined $out->[0] || !length $out->[0];
     return $out->[0];
 }
@@ -286,51 +540,55 @@ sub validate_settings_parseable {
     my ($git_root) = @_;
     my $path = "$git_root/.claude/settings.json";
     return unless -f $path;
-    open my $fh, '<:raw', $path or die_msg("cannot read $path: $!");
-    local $/;
-    my $blob = <$fh>;
-    close $fh;
-    return unless length $blob;
-    eval { JSON::PP->new->decode($blob); 1 }
-        or die_msg(".claude/settings.json is not valid JSON: $@\nFix the file (or restore from git) and re-run.");
+    return if -z $path;   # an empty file is no settings, not a broken one
+    my ($data, $why, undef, $detail) = read_json($path);
+    die_msg(".claude/settings.json is not valid JSON: $detail\nFix the file (or restore from git) and re-run.")
+        if !defined $data && is_content_fault($why);
+    die_msg("cannot read " . display($path) . ": $why ($detail)") unless defined $data;
     return;
 }
 
 # validate_install_manifest_sha — D12. No-op when either side is absent
-# (pre-D12 install / pre-feature install). Mismatch aborts.
+# (pre-D12 install / pre-feature install). Mismatch aborts. The caller passes the
+# bytes it then parses: HEAD's copy on a resume (the on-disk one is the
+# half-laid-down target's), else the installed one, read once.
 sub validate_install_manifest_sha {
-    my ($git_root, $vref) = @_;
+    my ($vref, $bytes) = @_;
     my $expected = $vref->{cwf_install_manifest_sha};
     return unless defined $expected && length $expected;
-    my $path = "$git_root/.cwf/install-manifest.json";
-    return unless -f $path;
-
-    my $sha = compute_install_manifest_sha($git_root);
-    return if $sha eq $expected;
+    return if sha256_hex($bytes) eq $expected;
     die_msg(".cwf/install-manifest.json content does not match .cwf/version (cwf_install_manifest_sha); the manifest may have been tampered with. Restore with 'git checkout -- .cwf/install-manifest.json' or run 'cwf-manage update' to reinstall.");
 }
 
 sub compute_install_manifest_sha {
     my ($git_root) = @_;
-    my $path = "$git_root/.cwf/install-manifest.json";
-    return '' unless -f $path;
-    open my $fh, '<:raw', $path or return '';
-    local $/;
-    my $blob = <$fh>;
-    close $fh;
-    return sha256_hex($blob);
+    # follow => 1, as the validator's pin check hashes it: writer and checker
+    # must agree on a symlinked manifest. '' when it cannot be read.
+    return CWF::ArtefactHelpers::compute_file_sha256("$git_root/.cwf/install-manifest.json",
+                                                     follow => 1);
 }
 
-# run_apply_artefacts — invoke the helper as a subprocess; non-zero aborts.
+# child_status($rc, $err) — decode system()'s return. Returns (exit code) for a
+# child that exited, else (undef, how it ended). Decoded, not shifted: `$? >> 8`
+# reads a signal-killed child as exit 0.
+sub child_status {
+    my ($rc, $err) = @_;
+    return (undef, "could not be run: $err") if $rc == -1;
+    return (undef, 'killed by signal ' . POSIX::WTERMSIG($rc)) if POSIX::WIFSIGNALED($rc);
+    return (undef, "ended abnormally (status $rc)") unless POSIX::WIFEXITED($rc);
+    return POSIX::WEXITSTATUS($rc);
+}
+
+# run_apply_artefacts($helper_root, $git_root, $clone_dir, \@extra, @accept) — run
+# $helper_root's cwf-apply-artefacts against $git_root. Returns undef when it exited
+# with an accepted code, else how it ended, for the caller's message.
 sub run_apply_artefacts {
-    my ($git_root, $clone_dir) = @_;
-    my $helper = "$git_root/.cwf/scripts/command-helpers/cwf-apply-artefacts";
-    my $rc = system($helper, $git_root, $clone_dir);
-    if ($rc != 0) {
-        my $code = $rc >> 8;
-        die_msg("cwf-apply-artefacts failed (exit $code); aborting before version-file update");
-    }
-    return;
+    my ($helper_root, $git_root, $clone_dir, $extra, @accept) = @_;
+    my $helper = "$helper_root/.cwf/scripts/command-helpers/cwf-apply-artefacts";
+    my $rc = system { $helper } $helper, $git_root, $clone_dir, @$extra;
+    my ($code, $why) = child_status($rc, $!);
+    return $why unless defined $code;
+    return (grep { $_ == $code } @accept) ? undef : "exit $code";
 }
 
 # run_settings_merge — invoke cwf-claude-settings-merge; non-zero aborts.
@@ -338,10 +596,12 @@ sub run_settings_merge {
     my ($git_root) = @_;
     my $helper = "$git_root/.cwf/scripts/command-helpers/cwf-claude-settings-merge";
     return unless -x $helper;   # tolerated for installs that pre-date the helper
-    my $rc = system($helper);
-    if ($rc != 0) {
-        my $code = $rc >> 8;
-        die_msg("cwf-claude-settings-merge failed (exit $code); .claude/settings.json may be partially updated. Re-run 'cwf-manage update' after resolving the underlying error.");
+    # Block form: a one-string system() of this path would reach the shell (A1).
+    my $rc = system { $helper } $helper;
+    my ($code, $why) = child_status($rc, $!);
+    if (!defined $code || $code != 0) {
+        $why //= "exit $code";
+        die_msg("cwf-claude-settings-merge failed ($why); .claude/settings.json may be partially updated. Re-run 'cwf-manage update' after resolving the underlying error.");
     }
     return;
 }
@@ -355,7 +615,7 @@ sub run_settings_merge {
 sub run_detect_merges {
     my ($git_root) = @_;
     my $helper = "$git_root/.cwf/scripts/command-helpers/cwf-detect-merges";
-    system($helper, $git_root);
+    system { $helper } $helper, $git_root;
     return;
 }
 
@@ -370,8 +630,60 @@ sub cmd_status {
     printf "  %-12s %s\n", "Method:",  $v{cwf_method}  // 'unknown';
     printf "  %-12s %s\n", "Ref:",     $v{cwf_ref}     // 'unknown';
     printf "  %-12s %s\n", "SHA:",     $v{cwf_sha}     // 'unknown';
-    printf "  %-12s %s\n", "Source:",  $v{cwf_source}  // 'unknown';
+    printf "  %-12s %s\n", "Source:",  defined $v{cwf_source} ? display($v{cwf_source}) : 'unknown';
     printf "  %-12s %s\n", "Installed:", $v{cwf_installed} // 'unknown';
+    return;
+}
+
+# A release from before Task 321 cannot expand a recorded `~` (a rollback lays one
+# down): record the resolved source for it, as such a release recorded it.
+# The record is expanded, never this run's source: a CWF_SOURCE override is for
+# this run only.
+sub keep_source_readable {
+    my ($git_root, $v) = @_;
+    return unless defined $v->{cwf_source};
+    my $recorded = encode_text($v->{cwf_source});
+    return unless source_form($recorded) eq 'home';
+    my (undef, $code) = CWF::IO::capture_cmd({ chdir => $git_root, stderr => 'discard' },
+        "$git_root/.cwf/scripts/cwf-manage", 'source-record', '/');
+    return if $code == 0;
+    # Expanded here rather than by resolve_home_form, which would stop the update
+    # part-way on an unknown home; that case takes the NOTE below.
+    my ($home) = user_home();
+    my $chars = defined $home
+        ? eval { CWF::IO::decode_text(expand_home_form($recorded, $home)) }
+        : undef;
+    if (defined $chars) {
+        $v->{cwf_source} = $chars;
+        log_msg("NOTE: this release cannot read a ~ source, so cwf_source is recorded as " . display($chars));
+    } else {
+        log_msg("NOTE: this release cannot read the ~ in cwf_source; set CWF_SOURCE for its updates");
+    }
+    return;
+}
+
+# source-record <source>: the form install.bash records as cwf_source — the home
+# written as `~`, so the committed record names no home path and the privacy step
+# has nothing to rewrite (Task 321). resolve_home_form reads it back.
+sub cmd_source_record {
+    my @args = @_;
+    if (@args != 1) {
+        print STDERR "[CWF] ERROR: usage: cwf-manage source-record <source>\n";
+        exit 2;
+    }
+    my ($src) = @args;
+    my ($locs, undef, $detail) = home_locations();
+    if (!$locs) {
+        print STDERR "[CWF] NOTE: the source is recorded as given (" . display($detail) . ")\n";
+        print_bytes("$src\n");
+        return;
+    }
+    my $out = normalise_paths($src, $locs, literals_only => 1);
+    # The reader expands only a leading `~`: a second home in the value would not
+    # read back, so then the source is recorded as given.
+    my $tildes = sub { $_[0] =~ tr/~// };
+    my $ok = source_form($out) eq 'home' && $tildes->($out) == $tildes->($src) + 1;
+    print_bytes(($ok ? $out : $src) . "\n");
     return;
 }
 
@@ -387,18 +699,19 @@ sub cmd_list_releases {
     my ($git_root, $show_all) = @_;
     my %v = read_version_file($git_root);
     my ($source, $origin) = resolve_source(\%v);
+    my $shown = display($source);
     my $current = $v{cwf_version} // '';
 
-    log_msg("Available releases from $source (from: $origin)");
+    log_msg("Available releases from $shown (from: $origin)");
 
-    my ($lines, $rc) = git_capture('ls-remote', '--tags', $source, 'v*');
-    die_msg("Failed to query remote tags from $source") if $rc;
+    my ($lines, $rc) = capture_git_lines('ls-remote', '--tags', '--', $source, 'v*');
+    die_msg("Failed to query remote tags from $shown") if $rc;
 
     my @tags;
     for (@$lines) {
         push @tags, $1 if m{refs/tags/(v[^\^]+)$};
     }
-    die_msg("No version tags found at $source") unless @tags;
+    die_msg("No version tags found at $shown") unless @tags;
 
     my @sorted = reverse sort { version_cmp($a, $b) } @tags;
 
@@ -464,24 +777,68 @@ sub cmd_update {
     # delegation (lexical only — no side effects yet).
     validate_ref_lexical($ref);
 
-    my %v = read_version_file($git_root);
-    my $method = $v{cwf_method} or die_msg("No cwf_method in .cwf/version");
-    my ($source, $origin) = resolve_source(\%v);
-
     # D8: lock acquired BEFORE check_clean_tree so two concurrent updates do
-    # not both pass the clean-tree check before one blocks. $lock_fh stays in
-    # scope until cmd_update returns; closing the FH (or process exit)
+    # not both pass the clean-tree check before one blocks — and before the
+    # resume marker is read, so one update cannot discard another's. $lock_fh
+    # stays in scope until cmd_update returns; closing the FH (or process exit)
     # releases the lock.
     my $lock_fh = acquire_update_lock($git_root);
+
+    # A resume reads the pre-update version from HEAD: the stopped laydown may
+    # have removed .cwf/version, or rewritten it naming the deleted temporary
+    # clone as its source.
+    my $marker = resume_marker_path($git_root);
+    my ($resume, $matchers, $record) = resuming_update($git_root, $marker);
+    my %v;
+    if ($resume) {
+        my $text = head_blob($git_root, '.cwf/version');
+        defined $text or die_msg("cannot resume: .cwf/version is not committed, so the version before "
+            . "the update is unknown. Reinstall with the bootstrap installer instead "
+            . "(CWF_FORCE=1; INSTALL.md, \"Recovering an install stuck on an old cwf-manage\").");
+        %v = parse_version_text($text);
+    } else {
+        %v = read_version_file($git_root);
+    }
+    my $method = $v{cwf_method} or die_msg("No cwf_method in .cwf/version");
+    my ($source, $origin) = resolve_source(\%v);
+    my $shown = display($source);
 
     # FR12: catch unparseable settings.json before we begin side effects.
     validate_settings_parseable($git_root);
 
-    # D12: detect locally-tampered install-manifest.json before we trust it
-    # for baseline comparisons.
-    validate_install_manifest_sha($git_root, \%v);
+    # Task 292: refuse while $update_in_progress is still 0, so nothing has
+    # changed and the user can re-run the same command outside the sandbox.
+    if (my @bad = CWF::ArtefactHelpers::claude_targets_unwritable($git_root,
+            qw(.claude .claude/settings.json .claude/skills .claude/rules .claude/agents))) {
+        print STDERR CWF::ArtefactHelpers::claude_targets_message(@bad);
+        exit 1;
+    }
 
-    check_clean_tree($git_root);
+    # D12: detect locally-tampered install-manifest.json before we trust it
+    # for baseline comparisons. A resume skips the clean-tree check: the dirt is
+    # the stopped update's own laydown, which this run lays down again in full.
+    # The runtime paths are parsed once, here, from the copy just checked, and held
+    # in memory: nothing after the installer starts reads the laid-down manifest.
+    if ($resume) {
+        my $committed = head_blob($git_root, '.cwf/install-manifest.json');
+        validate_install_manifest_sha(\%v, $committed) if defined $committed;
+    } else {
+        # follow => 1, as compute_install_manifest_sha and validate's pin check
+        # read it: writer and checkers must agree on a symlinked manifest.
+        my ($bytes, $mwhy, undef, $mdetail)
+            = read_bytes("$git_root/.cwf/install-manifest.json", follow => 1);
+        if (defined $bytes) {
+            validate_install_manifest_sha(\%v, $bytes);
+            $matchers = parse_matchers($bytes, '.cwf/install-manifest.json');
+        } elsif ($mwhy eq 'absent') {
+            $matchers = CWF::KeptPaths::lock_matchers();
+            log_msg("NOTE: this install has no .cwf/install-manifest.json, so CwF's runtime files "
+                  . "are not exempt from the clean-tree check");
+        } else {
+            die_msg("cannot read .cwf/install-manifest.json: $mwhy (" . display($mdetail) . ")");
+        }
+        check_clean_tree($git_root, $matchers);
+    }
 
     log_msg("Updating CWF (method: $method, ref: $ref)");
 
@@ -489,9 +846,9 @@ sub cmd_update {
     # install.bash re-source from this local checkout via file://).
     my $tmpdir = tempdir(CLEANUP => 1);
     my $clone_dir = "$tmpdir/cwf-source";
-    log_msg("Cloning CWF source from $source (from: $origin)...");
-    system("git", "clone", "--quiet", $source, $clone_dir) == 0
-        or die_msg("Failed to clone $source");
+    log_msg("Cloning CWF source from $shown (from: $origin)...");
+    system("git", "clone", "--quiet", "--", $source, $clone_dir) == 0
+        or die_msg("Failed to clone $shown");
 
     # Resolve ref
     my $resolved = resolve_ref($clone_dir, $ref);
@@ -501,8 +858,65 @@ sub cmd_update {
     system("git", "-C", $clone_dir, "checkout", "--quiet", $resolved) == 0
         or die_msg("Failed to checkout $resolved");
 
+    # FR3, by trusted code before any of the release's code runs: a release must
+    # not create or overwrite a file CwF keeps in the owner's tree.
+    my @hits;
+    eval { @hits = CWF::KeptPaths::release_hits($clone_dir, $matchers, CWF::Upstream::source_pairs()); 1 }
+        or die_msg('cannot check the release for kept paths: ' . eval_error());
+    refuse_kept_release($resume, $marker, $matchers, @hits) if @hits;
+
+    # Refuse what the target's artefact apply would refuse (CLAUDE.md marker
+    # shape, manifest paths, a conflict needing a TTY) while nothing has changed.
+    # It is the clone's own code, which its install.bash would run next anyway.
+    # It only reads the clone, and logs ids and paths, never content. With a TTY
+    # it must not prompt: the answer would be thrown away and asked again in the
+    # real run, so it runs under keep, which this cwf-manage can set for any target
+    # version, even one whose --dry-run would prompt.
+    if (-x "$clone_dir/.cwf/scripts/command-helpers/cwf-apply-artefacts") {
+        my $why = do {
+            local %ENV = %ENV;
+            my $resolve = $ENV{CWF_UPGRADE_RESOLVE} // '';
+            if (($resolve eq '' || $resolve eq 'prompt') && -t STDIN && -t STDOUT) {
+                log_msg("Pre-update check: any conflict is asked about during the update itself");
+                $ENV{CWF_UPGRADE_RESOLVE} = 'keep';
+            }
+            run_apply_artefacts($clone_dir, $git_root, $clone_dir, ['--dry-run'], 0);  # as the real run
+        };
+        if (defined $why) {
+            die_msg($resume
+                ? "pre-update check failed (cwf-apply-artefacts $why). The update that stopped part-way "
+                  . "is still on disk: fix the cause above and re-run, or restore as INSTALL.md describes."
+                : "pre-update check failed (cwf-apply-artefacts $why); nothing was changed. "
+                  . "Fix the cause above and re-run.");
+        }
+    }
+
+    # The kept paths present before the laydown, so a refusal can name any the
+    # release's installer created. A resume uses the record its first run wrote.
+    my %before;
+    if ($resume) {
+        %before = map { $_ => 1 } @$record if $record;
+    } else {
+        my $p = eval { kept_present($git_root, $matchers) };
+        die_msg("cannot list the files CwF keeps: " . eval_error()) unless $p;
+        %before = map { $_ => 1 } keys %$p;
+        my @long = grep { length > $KEPT_NAME_MAX } keys %before;
+        die_msg("too many or too long kept paths under .cwf/tool-check/ (" . scalar(keys %before)
+              . "): remove the ones you do not need, then re-run")
+            if keys %before > $KEPT_MAX || @long;
+    }
+
+    # Loaded now, from the running version: print_remaining_steps runs it after
+    # the laydown, when lib/ holds the release's files. A copy that will not
+    # compile costs only that check (Task 295).
+    my $workflow_loaded = eval { require CWF::Validate::Workflow; 1 } ? 1 : 0;
+
     # Laydown begins: failures past here may leave a partial install, so die_msg
-    # now suggests a fresh install (see the flag declaration near die_msg).
+    # now says to re-run, which the marker turns into a resume.
+    if (!$resume && defined(my $head = head_sha($git_root))) {
+        eval { write_bytes($marker, marker_text($head, sort keys %before), mode => 0600); 1 }
+            or die_msg("cannot write the resume marker " . display($marker) . ": " . eval_error());
+    }
     $update_in_progress = 1;
 
     # FR1/FR2: both methods delegate laydown to the TARGET ref's install.bash.
@@ -537,25 +951,67 @@ sub cmd_update {
             CWF_METHOD => $laydown_method,
             CWF_SOURCE => "file://$clone_dir",
             CWF_REF    => $sha,
+            # The installer's own "restart, then /cwf-init" line is wrong advice
+            # here and premature mid-update; this command prints its own at the end.
+            CWF_UPDATE => '1',
         );
-        system('bash', $installer);   # cwd = $git_root (install.bash uses bare git)
+        # Run by its own shebang, so no shell is named (cwd = $git_root:
+        # install.bash uses bare git).
+        system { $installer } $installer;
     };
-    my $sys_err = $!;
+    my ($code, $why) = child_status($rc, $!);
     chdir($prev_cwd) or die_msg("Cannot chdir back to $prev_cwd: $!");
-    if    ($rc == -1) { die_msg("Failed to spawn install.bash: $sys_err"); }
-    elsif ($rc & 127) { die_msg(sprintf("install.bash killed by signal %d", $rc & 127)); }
-    elsif ($rc >> 8)  { die_msg(sprintf("install.bash laydown failed (exit %d)", $rc >> 8)); }
+    # A release that fails its own manifest is a tamper signal, not a step to
+    # retry: a re-run would execute the laid-down cwf-manage, one of the files
+    # that failed. So it ends with no resume marker and no re-run banner.
+    my $refuse_tampered = sub {
+        my ($what) = @_;
+        my @left = (unlink $marker or $!{ENOENT}) ? ()
+            : ("Also remove the resume marker " . display($marker) . " ($!), or the next update resumes this one.");
+        $update_in_progress = 0;
+        my @lines = (
+            "$what: the release ($shown at $ref) fails its own integrity manifest.",
+            "Do not run CwF from this tree, do not re-run this update, and do not start Claude Code "
+          . "in this repo until it is restored: hooks registered in .claude/settings.json run "
+          . "scripts from this tree. Quit any Claude Code session open in this repo now.",
+            "The restore resets .githooks too: first save any hook parts of your own that "
+          . "`git status --short -- .githooks` lists.",
+            created_kept_lines($git_root, $matchers, \%before, $record || !$resume),
+            restore_block($matchers),
+            "The last line must print nothing. Then restore any deleted cwf-* link under .claude, "
+          . "revert this update's changes to CLAUDE.md, .gitignore, .gitattributes and "
+          . ".claude/settings.json, and check the source.",
+            @left);
+        print STDERR "[CWF] ERROR: " . shift(@lines) . "\n";
+        print STDERR "[CWF] $_\n" for @lines;
+        exit 1;
+    };
+
+    if    (!defined $code) { die_msg("install.bash $why"); }
+    elsif ($code == 4)     { $refuse_tampered->("install.bash integrity check failed"); }
+    elsif ($code == 5)     {
+        # 5 is the release's own kept-path refusal, made before it changes
+        # anything; but under `set -e` any command exiting 5 ends with it too, so
+        # a changed tree is an ordinary laydown failure: marker kept, re-run advised.
+        my @changed = $resume ? () : dirty_records($git_root, $matchers);
+        die_msg("install.bash laydown failed (exit 5)") if @changed;
+        $update_in_progress = 0;
+        refuse_kept_release($resume, $marker, $matchers);
+    }
+    elsif ($code)          { die_msg("install.bash laydown failed (exit $code)"); }
 
     # D7/D9: apply non-script artefacts (.cwf-rules/, .gitignore, CLAUDE.md
     # preamble, .claude/rules/ symlinks).
-    run_apply_artefacts($git_root, $clone_dir);
+    if (defined(my $why = run_apply_artefacts($git_root, $git_root, $clone_dir, [], 0))) {
+        die_msg("cwf-apply-artefacts failed ($why); aborting before version-file update");
+    }
 
     # D7: settle .claude/settings.json (Bash allowlist + Stop hooks).
     run_settings_merge($git_root);
 
     # FR5: enforce exact recorded perms over the fully-laid-down tree (run last
     # so artefacts/symlinks are already in place). Fatal on sha mismatch.
-    apply_exact_perms_or_die($git_root);
+    apply_exact_perms_or_die($git_root, $refuse_tampered);
 
     # Authoritative version-file write (FR6): overwrites any base version file
     # install.bash wrote on the laydown path — restoring the real cwf_source
@@ -571,15 +1027,39 @@ sub cmd_update {
     $v{cwf_sha}                    = $sha;
     $v{cwf_installed}              = gmtime_iso();
     $v{cwf_install_manifest_sha}   = compute_install_manifest_sha($git_root);
+    keep_source_readable($git_root, \%v);
     write_version_file($git_root, %v);
 
+    # Every step is done; what remains is staging, whose failure gets its own one-step
+    # advice below rather than a resume.
+    unlink $marker or $!{ENOENT} or die_msg("Updated to $resolved, but cannot remove " . display($marker) . ": $!");
+
+    # read-tree stages the tree but not .cwf/version, which install.bash's
+    # remove-then-add left staged-deleted; -f because a consumer may ignore it.
+    if ($laydown_method eq 'read-tree') {
+        my (undef, $code) = CWF::Common::capture_git(
+            { chdir => $git_root, stderr => 'inherit' }, 'add', '-f', '--', '.cwf/version');
+        if ($code != 0) {
+            # The update itself is complete: give the one step left, not the
+            # partial-state reinstall banner.
+            $update_in_progress = 0;
+            print_remaining_steps($git_root, $workflow_loaded);
+            die_msg("Updated to $resolved, but staging .cwf/version failed (git add exit $code). "
+                . "Run: git add -f -- .cwf/version. $RESTART_NOTICE");
+        }
+    }
+
     log_msg("Updated to $resolved ($sha)");
+    print_remaining_steps($git_root, $workflow_loaded);
 
     # After a subtree→read-tree migration, surface any pre-existing merge
     # commits (the laydown is merge-free, but the consumer's history may still
     # carry the old subtree merges). Advisory only; rc is ignored so a
     # detection bug can never undo an otherwise-good migration.
     run_detect_merges($git_root) if $migrated_subtree;
+
+    # Last, so it is the line read: skills, agents and hooks load at session start.
+    log_msg($RESTART_NOTICE);
 
     return;
 }
@@ -600,27 +1080,178 @@ sub gmtime_iso {
 
 # --- Help ---------------------------------------------------------------------
 
+# ONE VALIDATOR'S FAILURE COSTS ONLY THAT VALIDATOR (Task 295). Every validator
+# runs through _run_validator: a die of any value, or a module that will not
+# load, becomes one internal-error row naming it, and every other validator
+# still runs and reports. A broken task tree is never contained here: it is
+# passed on to cmd_validate's trap and its exit 65. The row carries the error's
+# first line in Actual, as the phase-set row does, because the point is that
+# the report itself says why a validator is missing.
+my %VALIDATOR_CATEGORY = (
+    Agents => 'AGENTS', Config => 'CONFIG', Consistency => 'CONSISTENCY', Hooks => 'HOOKS',
+    PerlConventions => 'CONVENTIONS', SectionRefs => 'SECTION_REFS', Security => 'SECURITY',
+    TemplateRefs => 'TEMPLATE_REFS', Templates => 'TEMPLATES', Workflow => 'WORKFLOW',
+);
+
+# Whether each validator ran to completion. FAIL-STICKY: Security is two calls,
+# and the second succeeding must not hide the first failing — the reader gate
+# below reads this, and a hash check that died is not a hash check that passed.
+my %validator_ok;
+
+sub _run_validator {
+    my ($name, $code) = @_;
+    # $name becomes a require path: only the closed set may reach it.
+    die "_run_validator: unknown validator '$name'\n" unless exists $VALIDATOR_CATEGORY{$name};
+    my @rows;
+    my $ok = eval { require "CWF/Validate/$name.pm"; @rows = $code->(); 1 } ? 1 : 0;
+    unless ($ok) {
+        my $err = $@;                     # copied before anything can clobber it
+        CWF::TaskPath::rethrow_if_broken($err);
+        @rows = ({
+            category => $VALIDATOR_CATEGORY{$name},
+            file     => "CWF::Validate::$name",
+            field    => 'validator',
+            actual   => 'internal-error: ' . CWF::TaskPath::error_line($err),
+            expected => "the $name validator to run",
+            fix      => "The $name validator failed, so none of its checks ran. "
+                      . 'Fix the cause, then re-run validate.',
+        });
+    }
+    $validator_ok{$name} = $ok && ($validator_ok{$name} // 1) ? 1 : 0;
+    return @rows;
+}
+
+# The upgrade steps left after a completed update (INSTALL.md, "Upgrading an
+# existing install"; t/ compares the numbers and names). Step 7 is shown when
+# v2.1 phase files are present, and whenever that cannot be ruled out.
+#
+# The validator was loaded before the laydown; lib/ now holds the release's
+# files. Modules it requires on first call would load from there, so a hook at
+# the front of @INC refuses any CWF/ module not already loaded, and the run then
+# counts as failed. A broken task tree is trapped: it must not turn a completed
+# update into exit 65. Nothing here changes the update's exit status.
+sub print_remaining_steps {
+    my ($git_root, $loaded) = @_;
+    my ($show7, $broken) = (1, 0);
+    # No task tree: nothing to migrate (the validator then reads no pool either).
+    if (!lstat("$git_root/implementation-guide") && $!{ENOENT}) {
+        $show7 = 0;
+    } elsif ($loaded) {
+        delete $validator_ok{Workflow};
+        my $ok = eval {
+            local $CWF::TaskPath::TRAP_BROKEN_TREE = 1;
+            # The lib dir is dropped too, so a module outside CWF/ loaded late
+            # comes from Perl's own paths, never from the release's tree.
+            my $lib = "$FindBin::Bin/../lib";
+            local @INC = (sub {
+                my (undef, $file) = @_;
+                die "refused to load $file from the laid-down tree\n"
+                    if $file =~ m{\ACWF/} && !exists $INC{$file};
+                return;
+            }, grep { ref $_ || $_ ne $lib } @INC);
+            _run_validator(Workflow => sub { CWF::Validate::Workflow::validate($git_root) });
+            1;
+        };
+        $broken = 1 if !$ok && CWF::TaskPath::is_broken_tree($@);
+        if ($ok && $validator_ok{Workflow}) {
+            $show7 = (CWF::Validate::Workflow::unmigrated_count() > 0
+                      || !CWF::Validate::Workflow::pool_read()
+                      || CWF::Validate::Workflow::undetected_format_tasks()) ? 1 : 0;
+        }
+    }
+    log_msg('Upgrade steps left (INSTALL.md, "Upgrading an existing install"):');
+    log_msg('  3. Review what it changed, stage it and commit it (step 3 lists the files).');
+    log_msg('  4. Restart Claude Code (see the last line).');
+    log_msg('  5. Once the upgrade is committed: .cwf/scripts/cwf-manage fix-security');
+    log_msg('  6. Check the install: .cwf/scripts/cwf-manage validate, and act on each line it reports.');
+    log_msg('  7. Migrate v2.1 phase files in a task of their own.') if $show7;
+    log_msg('  The task tree is broken, so step 7 could not be checked: run '
+          . '.cwf/scripts/cwf-manage validate for the details.') if $broken;
+    return;
+}
+
 sub cmd_validate {
     my ($git_root) = @_;
 
-    my @all_violations = (
-        CWF::Validate::Config::validate($git_root),
-        CWF::Validate::Workflow::validate($git_root),
-        CWF::Validate::Consistency::validate($git_root),
-        CWF::Validate::Security::validate($git_root),
-        CWF::Validate::Security::validate_install_manifest($git_root),
-        CWF::Validate::PerlConventions::validate($git_root),
-        CWF::Validate::Templates::validate($git_root),
-        CWF::Validate::TemplateRefs::validate($git_root),
-        CWF::Validate::Agents::validate($git_root),
-    );
+    # --verbose and --verbose-baseline add lines, never a violation: the exit
+    # status is the same either way. Parsed as fix-security parses --dry-run.
+    my $verbose = grep { $_ eq '--verbose' } @ARGV;
+    my $verbose_baseline = grep { $_ eq '--verbose-baseline' } @ARGV;
+    my @rest = grep { $_ ne '--verbose' && $_ ne '--verbose-baseline' } @ARGV;
+    die_msg("validate: unknown argument '$rest[0]'") if @rest;
 
-    if (!@all_violations) {
-        log_msg("validate: OK");
-        return;
-    }
+    # Security runs FIRST and into its own variable, because the next decision
+    # depends on its result. SectionRefs is the only validator that EXECUTES a
+    # tracked artefact (cwf-markdown-reader) to do its work. In a plain list
+    # every element is evaluated, so appending it naively would report a
+    # tampered reader and then run it anyway - the integrity gate executing the
+    # artefact it is gating.
+    my @security = _run_validator(Security => sub { CWF::Validate::Security::validate($git_root) });
+    # The under-permissive note reads only what this first call collects, so it
+    # needs only this call to have completed — not the fail-sticky pair.
+    my $hash_check_ok = $validator_ok{Security};
+    push @security, _run_validator(Security => sub {
+        CWF::Validate::Security::validate_install_manifest($git_root);
+    });
+    my $gate = _reader_gate($git_root, \@security, $validator_ok{Security});
 
-    for my $v (@all_violations) {
+    # A BROKEN TASK TREE (Task 289.2, S3). Everything after the integrity check
+    # runs trapped, so a breach met anywhere in it still prints the @security
+    # report above, then the banner, and exits 65: the integrity report must not
+    # depend on the task tree, and no task-tree validator's output is printed
+    # over a tree it cannot describe.
+    my $ok = eval {
+        local $CWF::TaskPath::TRAP_BROKEN_TREE = 1;
+        _validate_tree($git_root, $verbose, \@security, $gate, $hash_check_ok, $verbose_baseline);
+        1;
+    };
+    my $err = $@;
+    return if $ok;
+    die $err unless CWF::TaskPath::is_broken_tree($err);
+    _print_violations(@security);
+    STDOUT->flush;      # the report reads first even where the two streams merge
+    print STDERR "$err";
+    exit 65;
+}
+
+my $READER = '.cwf/scripts/command-helpers/cwf-markdown-reader';
+
+# _reader_gate($git_root, \@security, $security_ok) -> { verified, flagged, why }
+# Whether SectionRefs may run the reader, from Security's own results: validate
+# passes the ones it printed, the update command the ones it just collected.
+# why is undef when verified.
+sub _reader_gate {
+    my ($git_root, $security, $security_ok) = @_;
+    my $reader = $READER;
+    # AFFIRMATIVE pass, not absence of badness. "No violation names the reader"
+    # is true in every case where Security could not check it at all: a missing,
+    # unreadable or unparseable script-hashes.json returns a single violation
+    # naming the MANIFEST, and a reader entry simply deleted from the manifest
+    # produces no violation whatsoever. An attacker replacing the reader has
+    # every reason to disturb the manifest too, and under a negative test doing
+    # so would DISABLE the guard rather than tighten it. So require both: the
+    # reader is recorded, and nothing was reported against it.
+    #
+    # Security reports its 'file' as an absolute path ("$git_root/$rel"), so
+    # match on that; a repo-relative comparison here would never fire, and the
+    # guard would read as passing while doing nothing.
+    #
+    # And a Security validator that died checked nothing, so it flagged nothing:
+    # its failure must close the gate too (Task 295). The lookup runs only after
+    # Security loaded, so the module it requires cannot fail to load there.
+    my $reader_abs = "$git_root/$reader";
+    my $recorded = $security_ok && _manifest_records($git_root, $reader);
+    my $flagged  = grep { ($_->{file} // '') eq $reader_abs } @$security;
+    my $why = $flagged      ? "'$reader' failed its integrity check"
+            : !$security_ok ? "the Security validator failed, so '$reader' could not be verified"
+            : !$recorded    ? "'$reader' has no verified entry in the hash manifest"
+            :                 undef;
+    return { verified => defined $why ? 0 : 1, flagged => $flagged ? 1 : 0, why => $why };
+}
+
+# Print violations as validate always has.
+sub _print_violations {
+    for my $v (@_) {
         printf "[%s] %s\n",        $v->{category}, $v->{file};
         printf "  Field:    %s\n", $v->{field};
         printf "  Actual:   %s\n", $v->{actual};
@@ -628,9 +1259,594 @@ sub cmd_validate {
         printf "  Fix:      %s\n", $v->{fix};
         print  "\n";
     }
+}
+
+# cmd_validate's body after the integrity check; runs under the broken-tree trap.
+sub _validate_tree {
+    my ($git_root, $verbose, $security, $gate, $hash_check_ok, $verbose_baseline) = @_;
+    my @security = @$security;
+    my $reader = $READER;
+    my $reader_verified = $gate->{verified};
+
+    # Consistency skips an unreadable directory, the root included, and reports
+    # nothing for it; Workflow, run beside it here, is the one reporter of each
+    # (Task 289.4). The two are a pair: neither is run without the other.
+    my @consistency = _run_validator(Consistency => sub { CWF::Validate::Consistency::validate($git_root) });
+
+    # Hoisted out of @all_violations, and back into it at the same position: the
+    # phase baseline below needs its off-set rows and scan.
+    my @workflow = _run_validator(Workflow => sub { CWF::Validate::Workflow::validate($git_root) });
+
+    # Not on _run_validator, deliberately: this check returns a report object
+    # ($h) that the baseline and _phase_set_lines consume, its failure must also
+    # reset the line array, and the report-line pass below reuses its
+    # closure. Those three would be options on the wrapper costing more than
+    # this closure does.
+    #
+    # THE PHASE-SET HISTORY CHECK (Task 286): each task's recorded phase set and
+    # type against its type's templates when the task was created. TRAPPED, and
+    # before @all_violations is assembled: nothing it does may cost the
+    # @security report above. The module is loaded
+    # here, not at compile time, so even a module that will not compile becomes
+    # an internal-error violation rather than an outage. $h stays undef when
+    # this failed.
+    my (@phase_set, @phase_set_lines, $h);
+    my $internal_error = sub {
+        CWF::TaskPath::rethrow_if_broken($_[0]);   # a broken tree, not an internal error
+        @phase_set_lines  = ();
+        @phase_set = ({
+            category => 'WORKFLOW',
+            file     => 'implementation-guide/',
+            field    => '**Phase Set**',
+            actual   => 'internal-error: ' . CWF::TaskPath::error_line($_[0]),
+            expected => 'the history check to run',
+            fix      => 'The phase-set history check failed, so no task was checked against history. '
+                      . 'Fix the cause, then re-run validate.',
+        });
+    };
+    unless (eval {
+        require CWF::PhaseSetHistory;
+        my $r = CWF::PhaseSetHistory::check($git_root);
+        @phase_set = CWF::PhaseSetHistory::violations($r);
+        $h = $r;
+        1;
+    }) {
+        $internal_error->($@);
+    }
+
+    # Hoisted out of @all_violations, and back into it at the same positions:
+    # the phase baseline below reads every baselinable source (Task 307, D5).
+    my @config = _run_validator(Config => sub { CWF::Validate::Config::validate($git_root) });
+    my @section_refs = $reader_verified
+        ? _run_validator(SectionRefs => sub { CWF::Validate::SectionRefs::validate($git_root) })
+        : ();
+
+    # THE PHASE BASELINE (Task 287, Task 307): the owner's committed
+    # acknowledgement of known reported warnings. ONE eval holds report() and
+    # the baseline's own lines; nothing is filtered unless both succeed, so a
+    # fault leaves every warning printing as it did before the baseline
+    # existed, with the "not applied" line saying so. It never touches a
+    # violation or the exit status. --verbose applies nothing.
+    #
+    # Each source is passed only when its validator ran to completion; a
+    # missing one costs only its own kinds (NFR5).
+    # $pb_fault: report() failed, so nothing is applied. $pb_partial: a lookup
+    # failed part-way, so lookups stop there and the baseline is only partly
+    # applied. Each line says which, so neither claim is ever false.
+    my (%covered, @pb_lines, $pb_fault, $pb_partial);
+    # Every baseline trap reports through this, so a broken tree is passed on
+    # in one place, never swallowed.
+    my $pb_rethrow_or_warn = sub {
+        my ($err) = @_;
+        CWF::TaskPath::rethrow_if_broken($err);
+        print STDERR '[CWF] validate: phase baseline failed: ', CWF::TaskPath::error_line($err), "\n";
+    };
+    unless (eval {
+        require CWF::PhaseBaseline;
+        require CWF::WarningBaseline;
+        my $src = CWF::PhaseBaseline::sources(
+            workflow_ok => $validator_ok{Workflow}, history => $h,
+            config_ok => $validator_ok{Config}, config_violations => \@config,
+            section_refs_ok => $reader_verified && $validator_ok{SectionRefs},
+            section_refs_violations => \@section_refs);
+        my $pb = CWF::PhaseBaseline::report($git_root, base_rel => 'implementation-guide', sources => $src);
+        my %c = $verbose ? ()
+              : map { CWF::WarningBaseline::key($_) => 1 } @{ $pb->{covered_list} };
+        my @lines = _phase_baseline_lines($pb, $verbose, $verbose_baseline);
+        %covered  = %c;
+        @pb_lines = @lines;
+        1;
+    }) {
+        my $err = $@ // '';
+        $pb_rethrow_or_warn->($err);
+        %covered  = ();
+        @pb_lines = ();
+        $pb_fault = 1;
+    }
+    # THE TRAPPED LOOKUP (D6): takes the validator's own row, builds its record
+    # and key through CWF::PhaseBaseline::record_for — the builder report()
+    # used — and looks it up. A fault returns 0 (uncovered, so the item prints),
+    # and every later lookup returns 0 too; lookups made before it stand, so
+    # the line says "applied only in part", never "not applied".
+    my $is_covered = sub {
+        my ($kind, $row) = @_;
+        return 0 unless %covered && !$pb_partial;
+        my $hit = eval {
+            my $r = CWF::PhaseBaseline::record_for($kind, $row);
+            # A record with no subject is never covered, whatever built it.
+            my $s = $r && CWF::WarningBaseline::subject($r);
+            defined $s && length $s && $covered{ CWF::WarningBaseline::key($r) } ? 1 : 0;
+        };
+        return $hit if defined $hit;
+        $pb_rethrow_or_warn->($@);
+        $pb_partial = 1;
+        return 0;
+    };
+    # The count-only lines' names (FR3), trapped the same way: on a fault the
+    # line prints without them, and coverage is unchanged, so no "applied" line
+    # is needed — only the stderr reason. An item is a task-path, or [ file, target ].
+    my $names = sub {
+        my ($items) = @_;
+        my $s = eval {
+            my $c = sub { CWF::TaskLayout::clamp_task_path($_[0]) // '(withheld)' };
+            my @shown = map { ref $_ ? $c->($_->[0]) . ' (' . $c->($_->[1]) . ')' : $c->($_) } @$items;
+            my $more = @shown > 10 ? @shown - 10 : 0;
+            ': ' . join(', ', @shown[0 .. ($more ? 9 : $#shown)]) . ($more ? ", and $more more" : '');
+        };
+        return $s if defined $s;
+        $pb_rethrow_or_warn->($@);
+        return '';
+    };
+
+    # The history report lines, trapped as the check is: a die here is still
+    # an internal-error violation, and still before @all_violations.
+    if ($h && !eval {
+        _phase_set_lines($h, $verbose, \@phase_set_lines, $is_covered);
+        1;
+    }) {
+        $internal_error->($@);
+    }
+
+    my @all_violations = (
+        @config,
+        @workflow,
+        @consistency,
+        @phase_set,
+        @security,
+        _run_validator(PerlConventions => sub { CWF::Validate::PerlConventions::validate($git_root) }),
+        _run_validator(Templates    => sub { CWF::Validate::Templates::validate($git_root) }),
+        _run_validator(TemplateRefs => sub { CWF::Validate::TemplateRefs::validate($git_root) }),
+        @section_refs,
+        _run_validator(Agents => sub { CWF::Validate::Agents::validate($git_root) }),
+        _run_validator(Hooks  => sub { CWF::Validate::Hooks::validate($git_root) }),
+    );
+
+    # A skipped gate must never read as a clean one. Announcing it via log_msg
+    # alone is not enough: log_msg is not a violation, so `validate: OK` would
+    # still print and every MACHINE consumer - a hook, CI, a wrapper - would see
+    # green over a security check that did not run. So the skip is also pushed
+    # as a violation, which carries it into the exit code.
+    if (!$reader_verified) {
+        my $why = $gate->{why};
+        log_msg("validate: SECTION_REFS SKIPPED - $why, so it was not run. Section citations are UNCHECKED.");
+        push @all_violations, {
+            category => 'SECTION_REFS',
+            file     => $reader,
+            field    => 'checker skipped',
+            actual   => $why,
+            expected => 'a hash-verified cwf-markdown-reader, so section citations can be checked',
+            fix      => "Restore $reader and its script-hashes.json entry, then re-run validate. Section citations are UNCHECKED until then.",
+        };
+    }
+    # Each note below reads state its validator left behind, so a note runs
+    # only when its validator ran to completion (Task 295).
+    elsif ($validator_ok{SectionRefs}) {
+        # Two distinct coverage gaps, reported separately. Collapsing them into
+        # one number sent an operator looking for a citation in the cases where
+        # the gap was a file that could not be scanned at all.
+        # A baselined citation or file is dropped (Task 307). Only an `absent`
+        # target and a declared unscanned reason can be covered.
+        my @cites = CWF::Validate::SectionRefs::unresolved_citations();
+        my @open = grep { !$is_covered->('unresolved-citation', $_) } @cites;
+        if (my $n = @open) {
+            log_msg("validate: SECTION_REFS - $n citation(s) name a target that does not resolve in this repository; their headings were not checked."
+                  . (@open < @cites ? $names->([ map { [ $_->{file}, $_->{target} ] } @open ]) : ''));
+        }
+        my @gaps = map { $_->{file} }
+                   grep { !$is_covered->('unscanned', $_) }
+                   CWF::Validate::SectionRefs::unscanned_detail();
+        if (@gaps) {
+            log_msg(sprintf 'validate: SECTION_REFS - %d file(s) were not fully scanned (unreadable, outside the repository or not a regular file, an unclosed fence blanking to EOF, or a skill link with no scanned body): %s',
+                scalar @gaps, join(', ', @gaps));
+        }
+    }
+
+    # Off-set phase files: reported, never blocking (Task 265). Files shaped
+    # like a workflow phase but not in their task type's set — a leftover
+    # c-design-plan.md in a chore directory. NOT a violation and deliberately
+    # not in the exit code: a task created before its type's phase set changed,
+    # or migrated between format versions, carries them legitimately, so
+    # counting them would make this gate permanently red over artefacts nobody
+    # should touch. Same split, and the same reasoning, as the SECTION_REFS
+    # coverage notes above.
+    #
+    # A baselined name is dropped; the line prints while any name or a withheld
+    # count remains. A row whose directory was withheld has no path and is never
+    # filtered.
+    for my $r ($validator_ok{Workflow} ? CWF::Validate::Workflow::off_set_files() : ()) {
+        my @names = grep { !(defined $r->{path} && $is_covered->('off-set', { task => $r->{path}, item => $_ })) }
+                    @{ $r->{names} };
+        next unless @names || $r->{hidden};
+        my $detail = join ', ', @names;
+        $detail .= sprintf '%s%d name(s) withheld as unprintable',
+                           (@names ? '; ' : ''), $r->{hidden}
+            if $r->{hidden};
+        log_msg("validate: WORKFLOW - $r->{task} holds phase-shaped file(s) "
+              . "outside its task type's phase set (reported, not a violation): $detail");
+    }
+
+    # Tasks with no recorded phase set (Task 285) or no recorded-type header
+    # (Task 286): reported, never blocking, for the same reason. Counts what the
+    # migration would record, top-level only. The wording is the owner's (Task
+    # 285 FR15) and is kept verbatim; the migration backfills both halves.
+    #
+    # Each count is of its uncovered tasks; when any is covered, the line also
+    # names them (FR3), so a delta can be traced.
+    my $uncovered = sub {
+        my ($kind, @tasks) = @_;
+        my @open = grep { !$is_covered->($kind, { task => $_ }) } @tasks;
+        return (scalar @open, @open < @tasks ? $names->(\@open) : '');
+    };
+    my $wf = $validator_ok{Workflow};
+    {
+        my ($n, $named) = $uncovered->('unrecorded', $wf ? CWF::Validate::Workflow::unrecorded_tasks() : ());
+        log_msg("validate: WORKFLOW - $n task(s) have no recorded phase set "
+              . "(reported, not a violation); run .cwf/scripts/migrations/record-phase-sets "
+              . "if you wish to backfill each task's recorded phase set$named") if $n;
+    }
+    # Unmigrated trees (Task 302.6, D10): reported, never blocking, and only once
+    # the pool is newer than the tree.
+    {
+        my ($n, $named) = $uncovered->('unmigrated', $wf ? CWF::Validate::Workflow::unmigrated_tasks() : ());
+        log_msg("validate: WORKFLOW - $n task(s) use the deprecated v2.1 format "
+              . "(reported, not a violation); run .cwf/scripts/migrations/migrate-v2.1-to-v2.2 "
+              . "(INSTALL.md, Update) to migrate them$named") if $n;
+    }
+    # v2.0 tasks (Task 308): reported, never blocking, always named.
+    {
+        my @open = grep { !$is_covered->('unsupported', { task => $_ }) }
+                   ($wf ? CWF::Validate::Workflow::unsupported_tasks() : ());
+        log_msg('validate: WORKFLOW - ' . scalar(@open) . " task(s) use $CWF::TaskPath::V20_NAMES, "
+              . "$CWF::TaskPath::V20_UNREAD (reported, not a violation); "
+              . "for each, $CWF::TaskPath::V20_REMEDY" . $names->(\@open)) if @open;
+    }
+    {
+        my ($n, $named) = $uncovered->('malformed-header',
+                                       $wf ? CWF::Validate::Workflow::malformed_type_header_tasks() : ());
+        log_msg("validate: WORKFLOW - $n task(s) with an unusable type header "
+              . "(reported, not a violation; the directory's type is used): the plan "
+              . "file's **Task**: line is malformed, names another task number, or an "
+              . "unsupported type$named") if $n;
+    }
+
+    # The phase-set history lines (Task 286), after the Task-285 lines.
+    log_msg($_) for @phase_set_lines;
+
+    # Retired config keys: reported, never blocking (Task 282), for the same
+    # reason. The key path and file only — never the configured value.
+    for my $r ($validator_ok{Config} ? CWF::Validate::Config::obsolete_keys() : ()) {
+        next if $is_covered->('config-retired', $r);
+        log_msg("validate: CONFIG - $r->{file} sets '$r->{key}', which CwF no longer "
+              . "reads (reported, not a violation); $r->{fix}");
+    }
+    # Renamed config keys still read (Task 306): validate is the one place that
+    # says so; no helper warns.
+    for my $r ($validator_ok{Config} ? CWF::Validate::Config::deprecated_keys() : ()) {
+        next if $is_covered->('config-renamed', $r);
+        log_msg("validate: CONFIG - $r->{file} sets '$r->{key}', which is renamed "
+              . "'$r->{by}' and is read until v2.1; v2.0.314 is the last release that "
+              . "reads it (reported, not a violation); "
+              . ($r->{both} ? "it also sets '$r->{by}', whose values win; merge them into '$r->{by}'"
+                            : "rename it to '$r->{by}'"));
+    }
+
+    # Restrictive drift: reported, never blocking. A file BELOW its recorded
+    # ceiling satisfies the model — that is what a ceiling means — so this
+    # cannot be a violation without inverting it. But a script that has silently
+    # lost its execute bit is broken, and before this the gate had no way to say
+    # so. One aggregated line, not one per file, for the same reason the
+    # SECTION_REFS gaps above are aggregated.
+    if (my @drift = $hash_check_ok ? CWF::Validate::Security::under_permissive_files() : ()) {
+        # Paths come from script-hashes.json, which is exactly the file a tamper
+        # touches, and this line prints on an otherwise GREEN run. An
+        # unprintable path could forge output an operator reads as clean, so
+        # names are filtered and the withheld count is stated — the same
+        # treatment, and the same reason, as the off-set report below.
+        my (@names, $hidden);
+        for my $d (@drift) {
+            if ($d->{path} =~ /\A[[:print:]]+\z/) {
+                push @names, sprintf '%s is 0%o, recorded 0%o',
+                                     $d->{path}, $d->{actual}, $d->{recorded};
+            }
+            else { $hidden++ }
+        }
+        my $detail = join ', ', @names;
+        $detail .= sprintf '%s%d name(s) withheld as unprintable',
+                           (@names ? '; ' : ''), $hidden
+            if $hidden;
+        log_msg(sprintf 'validate: SECURITY - %d file(s) sit BELOW their recorded '
+              . 'permissions (reported, not a violation): %s',
+            scalar @drift, $detail);
+    }
+
+    # The phase baseline's own lines, last among the report lines (FR4): the
+    # summary sums every kind filtered above. A lookup fault anywhere above
+    # adds the "not applied" line.
+    log_msg($_) for @pb_lines;
+    log_msg('validate: BASELINE - phase baseline not applied (internal-error); every warning is shown')
+        if $pb_fault;
+    log_msg('validate: BASELINE - phase baseline applied only in part (internal-error); '
+          . 'a baselined warning may be shown or hidden')
+        if $pb_partial;
+
+    if (!@all_violations) {
+        log_msg("validate: OK");
+        return;
+    }
+
+    _print_violations(@all_violations);
 
     printf "[CWF] %d violation(s) found.\n", scalar @all_violations;
     exit 1;
+}
+
+# The REPORTED rows of a CWF::PhaseSetHistory result (Task 286, c- D7), as log
+# lines; the violation rows are violations() and are not repeated. Every value
+# printed is a parse_dirname number, a clamped task-path or name, or a fixed
+# token. The approvals file's own text is never printed: an approval is named
+# only by the task-path it resolved to, and one that resolved to nothing is
+# counted.
+my %PS_REPORTED_REPO = map { $_ => 1 }
+    qw(git-unavailable not-a-work-tree no-commits shallow partial-clone no-task-base);
+my @PS_UNVERIFIABLE_REPORTED = qw(not-committed root-commit no-templates);
+
+# $is_covered is cmd_validate's lookup into the phase baseline's decisions; it
+# covers nothing when no baseline applies (none, failed, or --verbose).
+sub _phase_set_lines {
+    my ($h, $verbose, $lines, $is_covered) = @_;
+    my $pfx = 'validate: WORKFLOW - ';
+    my $num = sub { my $n = $_[0]; defined $n && $n =~ /\A[0-9]+(?:\.[0-9]+)*\z/a ? $n : '?' };
+    my $path = sub { CWF::TaskLayout::clamp_task_path($_[0]) // '(unprintable task path)' };
+
+    for my $r (@{ $h->{repo_wide} }) {
+        if ($PS_REPORTED_REPO{ $r->{token} }) {
+            push @$lines, "${pfx}phase-set history not checked ($r->{token}) (reported, not a violation)";
+        }
+    }
+
+    my @tasks = @{ $h->{tasks} };
+    for my $tok (@PS_UNVERIFIABLE_REPORTED) {
+        my @n = map { $num->($_->{num}) } grep { ($_->{token} // '') eq $tok
+                                                 && ($_->{class} // '') eq 'unverifiable'
+                                                 && !$is_covered->($tok, { task => $_->{task} }) } @tasks;
+        push @$lines, sprintf '%s%d task(s) cannot be checked against history (%s): %s',
+                              $pfx, scalar @n, $tok, join(', ', @n) if @n;
+    }
+
+    # An applied approval is listed on every run unless the owner baselined it
+    # (Task 307, OD1); the item is the approved set and type, so a re-approval
+    # prints again. The row is built inside the trapped lookup.
+    my @approved = grep { ($_->{class} // '') eq 'approved'
+                          && !$is_covered->('approved', $_) } @tasks;
+    push @$lines, sprintf '%s%d task(s) differ from history by owner approval: %s',
+                          $pfx, scalar @approved, join(', ', map { $num->($_->{num}) } @approved)
+        if @approved;
+
+    my $ap = $h->{approvals} // {};
+    my $store = CWF::TaskLayout::clamp_task_path($ap->{path} // '') // 'the approvals file';
+    my $hidden = 0;
+    for my $s (@{ $ap->{stale} // [] }) {
+        unless (defined $s->{task}) { $hidden++; next }
+        push @$lines, sprintf '%sphase-set approval for %s is stale (%s); remove it from %s',
+                              $pfx, $path->($s->{task}), $s->{why}, $store;
+    }
+    push @$lines, sprintf '%s%d phase-set approval(s) name no task (withheld); remove them from %s',
+                          $pfx, $hidden, $store
+        if $hidden;
+    push @$lines, "${pfx}phase-set approvals file could not be read; no approvals applied ($store)"
+        if ($ap->{state} // '') eq 'unreadable';
+    push @$lines, "${pfx}phase-set approvals file has uncommitted changes; only the committed "
+                . "copy is applied ($store)"
+        if $ap->{uncommitted};
+
+    return unless $verbose;
+    for my $t (grep { ($_->{class} // '') eq 'differs' && !defined $_->{token}
+                      && !@{ $_->{history_only} } && @{ $_->{record_only} } } @tasks) {
+        push @$lines, sprintf '%stask %s records phase(s) its type did not have when it was '
+                            . 'created (widened; reported, not a violation): %s',
+                              $pfx, $path->($t->{task}),
+                              join(', ', map { CWF::TaskLayout::clamp_name($_) // '(withheld)' }
+                                         @{ $t->{record_only} });
+    }
+    my $c = $h->{counts} // {};
+    push @$lines, sprintf '%sphase-set history: %s', $pfx,
+        join(', ', map { sprintf '%d %s', $c->{$_} // 0, $_ }
+                   qw(agrees approved differs unverifiable failed));
+    return;
+}
+
+# The phase baseline's own lines (Task 287, c- D5, D6; Task 307 D6), from
+# CWF::PhaseBaseline::report's data. Every value printed is a count, a fixed
+# token, or a live record's clamped subject and item; a stale entry is named
+# only by the clamped subject it resolved to, and its item never. The summary
+# line is the trace every waiver leaves on every run. Called inside
+# cmd_validate's baseline eval, whose fallback line replaces these on a die.
+sub _phase_baseline_lines {
+    my ($pb, $verbose, $verbose_baseline) = @_;
+    my $pfx = 'validate: BASELINE - ';   # every baseline line in this helper uses it
+    my @lines;
+    my $store = CWF::TaskLayout::clamp_task_path($pb->{store}{path} // '') // 'the phase baseline file';
+    my $remedy = 'run cwf-manage update-phase-baseline';
+
+    if (my @c = @{ $pb->{covered_list} }) {
+        if ($verbose || $verbose_baseline) {
+            push @lines, _baseline_listing(\@c, $store, $pfx);
+        }
+        unless ($verbose) {
+            push @lines, sprintf '%s%d item(s) baselined (reported, not a violation); view with --verbose-baseline',
+                                 $pfx, scalar @c;
+        }
+    }
+    push @lines, sprintf '%sphase baseline entry for %s (%s) is stale; %s', $pfx, $_->{subject}, $_->{kind}, $remedy
+        for @{ $pb->{stale}{named} };
+    push @lines, sprintf '%s%d phase baseline entr%s name no existing subject (withheld); %s', $pfx,
+                         $pb->{stale}{withheld}, ($pb->{stale}{withheld} == 1 ? 'y' : 'ies'), $remedy
+        if $pb->{stale}{withheld};
+    push @lines, sprintf '%sphase baseline file could not be read (%s); no entries applied; '
+                       . 'fix or remove it, then commit (%s)', $pfx, $pb->{store}{why} // 'unreadable', $store
+        if ($pb->{store}{state} // '') eq 'unreadable';
+    push @lines, "${pfx}phase baseline file has uncommitted changes; only the committed copy is "
+               . "applied; commit or discard them ($store)"
+        if $pb->{store}{uncommitted};
+    return @lines;
+}
+
+# The one listing of what the baseline covers (P1): --verbose and
+# --verbose-baseline both print it. One line per item, clamped; an item that
+# fails its clamp is withheld, never printed.
+sub _baseline_listing {
+    my ($covered, $store, $pfx) = @_;
+    my @lines = (sprintf '%s%d item(s) baselined in %s:', $pfx, scalar @$covered, $store);
+    for my $r (@$covered) {
+        my $subj = CWF::TaskLayout::clamp_task_path(CWF::WarningBaseline::subject($r)) // '(withheld)';
+        my $item = defined $r->{item}
+                 ? ' (' . (CWF::PhaseBaseline::render_item($r->{kind}, $r->{item}) // '(withheld)') . ')' : '';
+        push @lines, "$pfx  $r->{kind} $subj$item";
+    }
+    return @lines;
+}
+
+# The one line a human-only command reports for a caught die. Library dies
+# usually carry [CWF] ERROR: (CWF::ArtefactHelpers, CWF::CommittedStore) but not
+# always, so it is removed when present and the caller adds it exactly once.
+sub _error_reason {
+    my ($err) = @_;
+    (my $line = CWF::TaskPath::error_line($err)) =~ s/\A\[CWF\] ERROR: //;
+    return $line;
+}
+
+# update-phase-baseline (Task 287, c- D8). HUMAN-ONLY, as approve-phase-set is:
+# the owner runs it in their own terminal and commits the file. The terminal
+# test is FRICTION, not a control — script(1) can supply a pty. The controls are
+# that the baseline counts only once committed, so it is in a reviewable
+# changeset, and that a plain validate run counts what it covers every time.
+sub cmd_update_phase_baseline {
+    my ($git_root) = @_;
+    if (@ARGV) {
+        print STDERR "[CWF] ERROR: usage: cwf-manage update-phase-baseline\n";
+        exit 2;
+    }
+    unless (-t STDIN && -t STDOUT) {
+        print STDERR "[CWF] ERROR: update-phase-baseline must be run by a person, in a terminal. "
+                   . "It records an owner's acknowledgement of validate's warnings; an agent never runs it.\n";
+        exit 1;
+    }
+    exit _update_phase_baseline($git_root, \*STDOUT);
+}
+
+# The testable body, as _approve_phase_set is: CWF::PhaseBaseline::update dies
+# on a refusal or a failure, and this reports it. Returns the exit status.
+#
+# The update runs SectionRefs, which executes cwf-markdown-reader, so it takes
+# validate's integrity gate first: an unverified reader is never run, and its
+# source then counts as partial, so the update refuses (D8).
+sub _update_phase_baseline {
+    my ($git_root, $out) = @_;
+    return 0 if eval {
+        my @security = _run_validator(Security => sub { CWF::Validate::Security::validate($git_root) });
+        my $gate = _reader_gate($git_root, \@security, $validator_ok{Security});
+        require CWF::PhaseBaseline;
+        CWF::PhaseBaseline::update($git_root, $out, section_refs_allowed => $gate->{verified},
+                                   section_refs_why => $gate->{why});
+        1;
+    };
+    print STDERR '[CWF] ERROR: update-phase-baseline: ' . _error_reason($@) . "\n";
+    return 1;
+}
+
+# approve-phase-set <task-path> (Task 286, c- D6). HUMAN-ONLY: the owner runs it
+# in their own terminal and commits the file, and only the committed copy is
+# applied. The terminal test is FRICTION, not a control — script(1) can supply
+# a pty — and it is the same inline test cwf-apply-artefacts uses. The control
+# is that an approval counts only once committed, so it is in a reviewable
+# changeset (the approvals file is in the changeset review's floor), and every
+# applied approval is listed on every validate run unless the owner baselined
+# it (Task 307): then it is counted in the BASELINE summary and listed by
+# --verbose-baseline, and a re-approval to another set prints again.
+sub cmd_approve_phase_set {
+    my ($git_root) = @_;
+    unless (@ARGV == 1) {
+        print STDERR "[CWF] ERROR: usage: cwf-manage approve-phase-set <task-path>\n";
+        exit 2;
+    }
+    unless (-t STDIN && -t STDOUT) {
+        print STDERR "[CWF] ERROR: approve-phase-set must be run by a person, in a terminal. "
+                   . "It records an owner's approval of a task's phase set; an agent never runs it.\n";
+        exit 1;
+    }
+    exit _approve_phase_set($git_root, $ARGV[0], \*STDOUT);
+}
+
+# The testable body: check, display, write. Returns the exit status.
+sub _approve_phase_set {
+    my ($git_root, $task_path, $out) = @_;
+    require CWF::PhaseSetHistory;
+    require CWF::TaskPath;
+    my $refuse = sub { print STDERR "[CWF] ERROR: approve-phase-set: $_[0]\n"; return 1 };
+
+    my $h = CWF::PhaseSetHistory::check($git_root);
+    return $refuse->("the history check could not run ($h->{repo_wide}[0]{token})")
+        if @{ $h->{repo_wide} };
+
+    # Exact match against the checked task-paths; the argument is never echoed.
+    my ($row) = grep { $_->{task} eq ($task_path // '') } @{ $h->{tasks} };
+    return $refuse->('no task has that task-path (give the path under implementation-guide/, '
+                   . 'e.g. 260-bugfix-slug or 275-feature-x/275.1-bugfix-y)') unless $row;
+    my $shown = CWF::TaskLayout::clamp_task_path($row->{task}) // '(unprintable task path)';
+    return $refuse->("$shown does not differ from history; nothing to approve")
+        unless CWF::PhaseSetHistory::approvable($row);
+    return $refuse->("$shown has no recorded phase set to approve") unless $row->{record};
+
+    my $list = sub { join(', ', map { CWF::TaskLayout::clamp_name($_) // '(withheld)' } @{ $_[0] }) || '(none)' };
+    my $tok = $row->{token} // '';
+    print {$out} "Task:          $shown\n";
+    if ($tok eq 'type-changed') {
+        printf {$out} "Type:          created as %s, now %s\n",
+            CWF::TaskLayout::clamp_name($row->{from_type}) // '(withheld)',
+            CWF::TaskLayout::clamp_name($row->{to_type}) // '(withheld)';
+    }
+    elsif ($tok) {
+        print {$out} "Difference:    $tok\n";
+    }
+    else {
+        my @dir = ((@{ $row->{history_only} } ? 'narrowed' : ()),
+                   (@{ $row->{record_only} }  ? 'widened'  : ()));
+        print {$out} 'Direction:     ' . join(' and ', @dir) . "\n";
+        print {$out} 'History only:  ' . $list->($row->{history_only}) . "\n";
+        print {$out} 'Record only:   ' . $list->($row->{record_only}) . "\n";
+    }
+    print {$out} 'Approving:     ' . $list->($row->{record}) . "\n";
+
+    my $base = CWF::TaskPath::find_base_dir();
+    my $ok = eval {
+        CWF::PhaseSetHistory::write_approval($base, $row->{task}, $row->{record},
+                                             $tok eq 'type-changed' ? $row->{from_type} : undef);
+        1;
+    };
+    return $refuse->(_error_reason($@)) unless $ok;
+    my $store = CWF::TaskLayout::clamp_task_path($h->{approvals}{path} // '') // 'the approvals file';
+    print {$out} "Written to $store. It applies only once committed.\n";
+    return 0;
 }
 
 # Recovery hints for unfixable violations, keyed by validator field.
@@ -658,6 +1874,28 @@ sub _print_unfixable {
     return;
 }
 
+# Did CWF::Validate::Security actually hash-check this repo-relative path?
+#
+# Used by cmd_validate's SectionRefs guard to turn "nothing was reported
+# against the reader" into an affirmative "the reader was actually checked".
+#
+# Delegates the traversal to Security::verified_paths rather than walking the
+# JSON here. A private walk would be free to disagree with Security about
+# manifest shape, and the disagreement is exploitable one way round: an entry
+# nested deeper than Security's iteration reaches is never hash-checked, so no
+# violation names it, and a deeper private walk would nonetheless report it
+# "recorded" - the guard would then authorise executing an unverified artefact.
+#
+# Returns 0 whenever the manifest cannot be read or parsed, so an unusable
+# manifest fails closed rather than silently authorising execution.
+sub _manifest_records {
+    my ($git_root, $rel) = @_;
+    my ($data, $err) = _read_hashes_data($git_root);
+    return 0 if $err || !ref $data;
+    require CWF::Validate::Security;
+    return CWF::Validate::Security::verified_paths($data)->{$rel} ? 1 : 0;
+}
+
 # Read+decode .cwf/security/script-hashes.json. Returns ($data, undef) on
 # success, or (undef, $err) where $err is a hashref suitable for
 # _print_unfixable. Never exits — callers decide (fix-security exits; the
@@ -674,19 +1912,14 @@ sub _read_hashes_data {
         });
     }
 
-    my $json_text;
-    {
-        open my $fh, '<', $hashes_path or return (undef, {
+    my ($data, $why, undef, $detail) = read_json($hashes_path);
+    if (!defined $data && !is_content_fault($why)) {
+        return (undef, {
             rel => $hashes_rel, field => 'file',
-            actual => "(unreadable: $!)", expected => 'script-hashes.json readable',
+            actual => "(unreadable: $why)", expected => 'script-hashes.json readable',
         });
-        local $/;
-        $json_text = <$fh>;
-        close $fh;
     }
-
-    my $data = eval { JSON::PP::decode_json($json_text) };
-    if ($@ || !ref $data) {
+    unless (defined $data) {
         return (undef, {
             rel => $hashes_rel, field => 'json',
             actual => '(parse error)', expected => 'valid JSON',
@@ -734,14 +1967,9 @@ sub _apply_recorded_perms {
                 next;
             }
 
-            # sha256 in binary mode, matching Validate::Security::_sha256.
-            my $sha = '';
-            if (open my $fh, '<:raw', $abs) {
-                local $/;
-                my $content = <$fh>;
-                close $fh;
-                $sha = Digest::SHA::sha256_hex($content);
-            }
+            # As Validate::Security::_sha256: a recorded file laid down as a
+            # symlink is hashed through it.
+            my $sha = CWF::ArtefactHelpers::compute_file_sha256($abs, follow => 1);
 
             if ($sha ne $expected_sha) {
                 push @unfixable, {
@@ -758,10 +1986,22 @@ sub _apply_recorded_perms {
 
             my $want;
             if ($mode eq 'exact') {
+                # `exact` is the ONE place a bit may be RAISED, and it is safe
+                # only because of who calls it: apply_exact_perms_or_die has a
+                # single caller, cmd_update, immediately after the installer has
+                # laid the tree down. Its invariant is "the laydown just wrote
+                # these files", not "an installer is running" — a second caller
+                # elsewhere would be raising permissions on files it did not
+                # write. t/cwf-manage-update.t holds that call-site count.
                 $want = $recorded;
                 next if $actual_perms == $want;          # already exact
             } else {
                 # clamp: strip bits outside the recorded ceiling, never raise.
+                # This is the paired expression to the ceiling test in
+                # CWF::Validate::Security::validate — `actual & ~recorded` there
+                # asks "is there excess?", `actual & recorded` here removes it.
+                # The two must stay in step; there is no shared module for them
+                # because two expressions are not an abstraction.
                 $want = $actual_perms & $recorded;
                 next if $actual_perms == $want;          # no excess ⇒ no-op
             }
@@ -821,7 +2061,9 @@ sub cmd_fix_security {
         printf "[CWF] %sfix-security: %s %d file(s); %d unfixable\n",
             $pfx, ($dry_run ? 'would repair' : 'repaired'),
             scalar @$repaired, scalar @$unfixable;
-        exit 1;
+        # 3: a file differs from or is missing against the manifest, which
+        # install.bash reports as a tampered tree; 1: only a chmod failed.
+        exit((grep { $_->{field} eq 'sha256' || $_->{field} eq 'existence' } @$unfixable) ? 3 : 1);
     }
 
     if ($dry_run) {
@@ -835,9 +2077,9 @@ sub cmd_fix_security {
 
 # Enforce exact recorded perms after a laydown (FR5). A sha mismatch or missing
 # file here means a corrupt laydown, so it is fatal — abort before the manifest
-# pin. Called by cmd_update.
+# pin, through $refuse_tampered rather than die_msg. Called by cmd_update.
 sub apply_exact_perms_or_die {
-    my ($git_root) = @_;
+    my ($git_root, $refuse_tampered) = @_;
     my ($data, $err) = _read_hashes_data($git_root);
     die_msg("exact-perms: cannot read script-hashes.json ($err->{field}); aborting")
         if $err;
@@ -848,10 +2090,11 @@ sub apply_exact_perms_or_die {
     }
     if (@$unfixable) {
         _print_unfixable($_) for @$unfixable;
-        die_msg(sprintf(
-            "exact-perms: %d unfixable entr%s after laydown (corrupt laydown); "
-          . "aborting before version-file update",
-            scalar @$unfixable, (@$unfixable == 1 ? 'y' : 'ies')));
+        my $what = sprintf("exact-perms: %d unfixable entr%s after laydown",
+            scalar @$unfixable, (@$unfixable == 1 ? 'y' : 'ies'));
+        $refuse_tampered->($what)
+            if grep { $_->{field} eq 'sha256' || $_->{field} eq 'existence' } @$unfixable;
+        die_msg("$what (chmod failed); aborting before version-file update");
     }
     return;
 }
@@ -869,10 +2112,24 @@ Commands:
   rollback <ref>   Revert to a previous version
   check-merges     Report merge commits on this branch and the subset that
                    originate from old CWF subtree installs (read-only, advisory)
-  validate         Validate config and workflow files; exit non-zero on violations
+  validate [--verbose] [--verbose-baseline]  Validate config and workflow
+                   files; exit non-zero on violations.
+                   --verbose adds report lines, never a violation, and
+                   shows the warnings the phase baseline covers.
+                   --verbose-baseline keeps the baseline applied and lists
+                   each item it covers.
+  approve-phase-set <task-path>  Owner only, in a terminal: approve a task's
+                   recorded phase set where it differs from history; commit
+                   implementation-guide/phase-set-approvals.json to apply it.
+  update-phase-baseline  Owner only, in a terminal: make the phase baseline
+                   match validate's current reported warnings (workflow,
+                   history and approvals, CONFIG and SECTION_REFS); commit
+                   implementation-guide/phase-baseline.json to apply it.
   fix-security [--dry-run]  Repair fixable integrity violations (perms when
                    sha256 matches); exit non-zero on tampering or missing files.
                    --dry-run previews the changes without modifying any files.
+  source-record <source>  For the installer: print the form of <source> that
+                   .cwf/version records (the home directory written as ~).
   help             Show this help message
 
 Environment:
@@ -910,6 +2167,9 @@ sub main {
         'check-merges'  => sub { cmd_check_merges($git_root) },
         'validate'      => sub { cmd_validate($git_root) },
         'fix-security'  => sub { cmd_fix_security($git_root) },
+        'approve-phase-set' => sub { cmd_approve_phase_set($git_root) },
+        'update-phase-baseline' => sub { cmd_update_phase_baseline($git_root) },
+        'source-record' => sub { cmd_source_record(@ARGV) },
         'help'          => sub { cmd_help() },
     );
 

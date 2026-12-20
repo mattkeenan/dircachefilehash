@@ -2,7 +2,17 @@
 #
 # status-aggregator-v2.1 - Calculate task progress from status markers (v2.1 format)
 #
-# Usage: status-aggregator-v2.1 [task-path] [--format=json]
+# Usage: status-aggregator-v2.1 [<task-id>] [--format=json]
+#
+# <task-id> is any accepted identifier: task-num, slug, branch, or task-path
+# (see .cwf/docs/glossary.md). Without one, every task is listed.
+#
+# Exit codes:
+#   0  - Complete
+#   1  - Usage error, or the task root is absent or unreadable
+#   2  - Task-id unresolved, including an unreadable level met while resolving
+#   3  - Partial: a subtree could not be read; it is reported after the view
+#   65 - Broken task tree (the banner is on stderr)
 #
 # v2.1 changes:
 #   - Uses 10-phase workflow (a-j) with explicit execution phases
@@ -15,12 +25,19 @@ use utf8;
 use FindBin;
 use lib "$FindBin::Bin/../../lib";
 use File::Basename;
+use JSON::PP ();
 use List::Util qw(max);
 
-use CWF::TaskPath qw(normalize validate resolve find_base_dir);
-use CWF::WorkflowFiles::V21;
+use CWF::TaskPath qw(list_md_files);
+use CWF::Common ();
+use CWF::WorkflowFiles qw(phase_letter_of);
+use CWF::TaskLayout qw(clamp_name clamp_status_value);
 use CWF::TaskState qw(state_done status_percent status_get);
+use CWF::StatusAggregator::Core qw(view_scope unreadable_text EX_UNREADABLE);
 use CWF::Options;
+use CWF::IO qw(init_script);
+use CWF::Common qw(capture_git);
+init_script();
 
 # Parse arguments using CWF::Options
 my $spec = {
@@ -34,7 +51,7 @@ my $spec = {
         { long => 'limit', type => 'value', desc => 'Limit output to N top-level tasks (applies to tasks only, not subtasks or workflow files)' },
         { long => 'format', type => 'value', desc => 'Output format (markdown|json, default: markdown)' },
     ],
-    positional => { name => 'task-path', optional => 1, desc => 'Task number to filter (e.g., "1", "1.1")' }
+    positional => { name => 'task-id', optional => 1, desc => 'Task to filter: task-num, slug, branch, or task-path (e.g., "1", "1.1", "1-feature-x")' }
 };
 
 my $opts = CWF::Options::parse($spec, @ARGV);
@@ -50,7 +67,7 @@ if ($opts->{_positional} && !$depth_explicitly_set) {
     $opts->{depth} = -1;
 }
 
-my $task_path = $opts->{_positional} // "";
+my $task_id = $opts->{_positional} // "";
 my $format = $opts->{format};
 
 # Validate --depth option
@@ -80,52 +97,138 @@ if (defined $opts->{limit}) {
     }
 }
 
+# Task types already reported as undeterminable. A warned-set, not a cache: it
+# holds nothing that is returned. Keyed by type because that is the granularity
+# of the fault — the phase set is a function of type alone.
+my %_warned_types;
+
+# The local task_type_of was deleted in Task 265. It was the third copy of the
+# same sniff, and the only one of the three that defaulted to 'feature' — which
+# is how an unparseable directory name got measured against somebody else's
+# phase set. The canonical strict sniff is CWF::TaskPath::task_type_of, which
+# CWF::TaskLayout::resolve calls; it has no default, and a name that does not
+# parse is undeterminable.
+
 # List workflow files in a v2.1 task directory
-# Uses V21's file list and checks which exist
+#
+# Returns an arrayref of the files that exist, or UNDEF when the phase set could
+# not be determined. The two are different answers and must not share a value:
+# an empty arrayref means "this task holds none of its expected files", which is
+# a measurement; undef means there was nothing to measure against. Before Task
+# 264 both arrived as an empty list and the caller's loop simply did not run,
+# reporting 0% for a task nobody could assess.
+#
+# EVERY name of the phase set, in phase order (Task 285): a present file as
+# { path, name, missing => undef }, a missing one as { path, name,
+# missing => 'absent' | 'not-a-regular-file' }. Listing only the present files
+# was how a task missing its retrospective showed no sign of it. A missing
+# entry's path is NEVER opened — a symlinked phase file's target is exactly what
+# must not reach a reader — so every consumer below checks `missing` first.
+#
+# compare() rather than a -f loop of its own (Task 265): the owner classifies on
+# lstat, so a symlinked phase file is malformed rather than counted.
 sub list_v21 {
     my ($task_dir) = @_;
 
-    # Detect task type from directory name
-    my $dir_name = basename($task_dir);
-    my ($task_type) = $dir_name =~ /^[0-9.]+-([a-z]+)-/;
-    $task_type ||= 'feature';  # Default
+    my $cmp = CWF::TaskLayout::compare($task_dir);
+    return undef unless $cmp->{determined};
 
-    # Get expected workflow files for this task type
-    my $workflow_files = CWF::WorkflowFiles::V21::get_workflow_files($task_type);
-
-    my @files;
-    for my $file_name (@$workflow_files) {
-        my $file_path = "$task_dir/$file_name";
-        if (-f $file_path) {
-            push @files, {
-                path => $file_path,
-                name => $file_name,
-            };
-        }
-    }
-
-    return \@files;
+    my %reason = map { $_->{name} => $_->{reason} } @{ $cmp->{missing} };
+    return [ map { { path => "$task_dir/$_", name => $_, missing => $reason{$_} } }
+                 @{ $cmp->{layout}{files} } ];
 }
 
 # Calculate progress for a task directory
+#
+# Returns undef when the task's phase set could not be determined. state_done
+# would answer 0 there, which is indistinguishable from a fresh task and is a
+# confident number over a denominator nobody knows.
 sub calculate_progress {
-    my ($dir) = @_;
+    my ($dir, $num) = @_;
 
-    # Use TaskState library for completion calculation
-    my $progress = CWF::TaskState::state_done($dir);
-
-    # Warn on unknown statuses (for backward compatibility)
     my $files = list_v21($dir);
-    if ($files && @$files) {
-        for my $file (@$files) {
-            my $status = CWF::TaskState::status_get($file->{path});
-            my $pct = CWF::TaskState::status_percent($status);
-
-            if (defined($pct) && $pct == 0 && $status ne "Unknown" && $status !~ /^(Backlog|To-Do|Cancelled|Skipped)$/i) {
-                my $filename = "$dir/" . $file->{name};
-                print STDERR "Warning: Unknown status \"$status\" in $filename\n";
-            }
+    unless (defined $files) {
+        # Advisory on stderr, exit status unchanged: this helper is consumed by
+        # machine callers, for which a non-zero exit is not a degradation path.
+        #
+        # Names the TYPE, not the task directory. The damaged thing is
+        # .cwf/templates/<type>/; the task is the innocent party, and pointing an
+        # operator at it sends them to the wrong path. The type is also the only
+        # constrained string available here — CWF::TaskPath::task_type_of admits
+        # only [a-z]+ — where the directory name carries an unfiltered slug.
+        #
+        # Keyed on the type for the same reason the producer keys its own
+        # warned-set: one broken type directory in a tree of N tasks of that type
+        # would otherwise emit N identical lines, which is how a real signal gets
+        # learned as noise.
+        #
+        # The type can now be undef — a directory name that does not parse has
+        # no type, which since Task 265 is stated rather than defaulted away.
+        # That is its own condition and gets its own key, so it cannot silence
+        # the per-type reports or be silenced by them.
+        my $type = CWF::TaskPath::task_type_of($dir);
+        unless (defined $type) {
+            print STDERR "Warning: task directory name carries no task type; "
+                       . "progress not assessed\n"
+                unless $_warned_types{"\0notype"}++;
+            return undef;
         }
+        print STDERR "Warning: phase set undeterminable for task type "
+                   . "'$type'; progress not assessed\n"
+            unless $_warned_types{$type}++;
+        return undef;
+    }
+
+    # Use TaskState library for completion calculation. Scalar context, per that
+    # function's contract.
+    my $progress = scalar CWF::TaskState::state_done($dir);
+
+    # The THIRD condition, which has no type-level cause and so cannot use the
+    # warning above (Task 265): the phase set resolved and the files are on
+    # disk, but not one of their statuses could be parsed. Keyed by task
+    # directory, because that is the granularity of this fault — one damaged
+    # directory, not one damaged type — and the directory name is the KEY, never
+    # the message: it carries an unfiltered slug, and this line goes verbatim to
+    # operator- and model-visible stderr.
+    if (!defined $progress) {
+        print STDERR "Warning: no parseable status in a task directory; "
+                   . "progress not assessed\n"
+            unless $_warned_types{"\0unparseable\0$dir"}++;
+    }
+
+    # Warn on unknown statuses (for backward compatibility), and collect the
+    # phases state_done counted as 0% from the same walk — no second read.
+    my (@zeroed, $present);
+    for my $file (@$files) {
+        if ($file->{missing}) {
+            push @zeroed, "$file->{name} ($file->{missing})";
+            next;
+        }
+        $present++;
+        my $status = CWF::TaskState::status_get($file->{path});
+        my $pct = CWF::TaskState::status_percent($status);
+
+        if ($status eq "Unknown") {
+            push @zeroed, "$file->{name} (no parseable status)";
+        }
+        # A terminal status is scored by state_done whatever the map says.
+        elsif (!defined $pct && !CWF::TaskState::status_is_terminal($status)) {
+            # The task by number and the phase-set name, never the directory:
+            # its slug is filesystem-supplied, and diag_path passes C1 bytes.
+            my $shown = clamp_status_value($status) // '(withheld)';
+            print STDERR "Warning: Unknown status \"$shown\" in task $num, $file->{name}\n";
+        }
+    }
+
+    # Exactly when state_done appended zeros (Task 285): a score, at least one
+    # phase on disk, at least one missing or unparseable. A fresh task and the
+    # undeterminable rows above print nothing here. Names the TASK NUMBER
+    # (parse_dirname's, through the walk's record) and phase-set names, never
+    # the directory, whose slug is unfiltered.
+    if (defined $progress && $present && @zeroed && defined $num) {
+        print STDERR "Warning: task $num: phase file(s) counted as 0%: "
+                   . join(', ', @zeroed) . "\n"
+            unless $_warned_types{"\0zeroed\0$dir"}++;
     }
 
     return $progress;
@@ -138,20 +241,38 @@ sub get_task_timestamps {
     my $created;
     my $modified;
 
-    # Try git log for creation timestamp (first commit adding any workflow file)
-    my $git_created = `git log --diff-filter=A --format=%ct -- "$task_dir"/*.md 2>/dev/null | sort -n | head -1`;
-    chomp($git_created);
-    $created = $git_created if $git_created =~ /^\d+$/;
+    # LIST-FORM, NO SHELL, and the pathspec is the enumerated file list rather
+    # than a shell-expanded "$task_dir"/*.md.
+    #
+    # The backtick form these replaced was a live command-execution path, and
+    # Task 271 is what made it live: $task_dir is a full path from
+    # list_task_dirs, so its final component is a directory name off the disk,
+    # and parse_dirname's slug capture is `.+` — which admits `$(...)`. Double
+    # quotes stop word splitting, not command substitution. Before this task the
+    # enumeration returned NOTHING under a checkout path containing whitespace,
+    # so the sink was unreachable for exactly the population this task unblocks;
+    # fixing the enumeration without fixing this would have converted a dormant
+    # path into a reachable one. A repo can be cloned; cwf-new-task's slug rules
+    # do not bound what git can check out.
+    #
+    # The `| sort -n | head -1` pipeline is gone with the shell: --reverse plus
+    # -1 asks git for the same first record directly.
+    my @md = list_md_files($task_dir);
+    if (@md) {
+        # The first output line, if any; no shell, git's stderr discarded.
+        my ($git_created) = (capture_git({ stderr => 'discard' }, 'log', '--diff-filter=A',
+                          '--format=%ct', '--reverse', '-1', '--', @md))[0] =~ /\A([^\n]+)/;
+        $created = $git_created if defined $git_created && $git_created =~ /^\d+$/;
 
-    # Try git log for modification timestamp (most recent commit)
-    my $git_modified = `git log -1 --format=%ct -- "$task_dir"/*.md 2>/dev/null`;
-    chomp($git_modified);
-    $modified = $git_modified if $git_modified =~ /^\d+$/;
+        my ($git_modified) = (capture_git({ stderr => 'discard' }, 'log', '-1', '--format=%ct',
+                           '--', @md))[0] =~ /\A([^\n]+)/;
+        $modified = $git_modified if defined $git_modified && $git_modified =~ /^\d+$/;
+    }
 
     # Fallback to filesystem mtime if git fails
     unless (defined $created && defined $modified) {
         my @mtimes;
-        for my $file (glob("$task_dir/*.md")) {
+        for my $file (list_md_files($task_dir)) {
             my $mtime = (stat($file))[9];
             push @mtimes, $mtime if defined $mtime;
         }
@@ -169,162 +290,223 @@ sub get_task_timestamps {
     };
 }
 
-# Natural numeric sort comparator for task numbers
-sub natural_cmp {
-    my ($a_num, $b_num) = @_;
-
-    my @a_parts = split(/\./, $a_num);
-    my @b_parts = split(/\./, $b_num);
-
-    for (my $i = 0; $i < @a_parts || $i < @b_parts; $i++) {
-        my $a_val = $a_parts[$i] // 0;
-        my $b_val = $b_parts[$i] // 0;
-        return $a_val <=> $b_val if $a_val != $b_val;
-    }
-    return 0;
-}
-
 # Get workflow file statuses for a task directory
 sub get_workflow_status {
     my ($task_dir) = @_;
 
+    # undef, not an empty list: an undeterminable phase set has no file roster
+    # to report, and an empty one would read as "this task has no phases".
     my $files = list_v21($task_dir);
+    return undef unless defined $files;
+
     my @workflow_files;
 
     for my $file (@$files) {
-        my $status = CWF::TaskState::status_get($file->{path});
-        my $percent = CWF::TaskState::status_percent($status);
+        # A missing phase is a constant, and its path is never read (FR4):
+        # 'Missing' is set by code, never parsed, and lies outside the
+        # configured status values.
+        if ($file->{missing}) {
+            push @workflow_files, {
+                name        => $file->{name},
+                path        => $file->{path},
+                status      => 'Missing',
+                percent     => 0,
+                code_review => undef,
+                missing     => $file->{missing},
+            };
+            next;
+        }
 
+        my $status = CWF::TaskState::status_get($file->{path});
+        my $percent = CWF::TaskState::status_percent($status) // 0;
+
+        # The code-review disposition, surfaced from the walk this sub ALREADY
+        # performs over every phase file — no new file read, and the retrospective
+        # SKILL already mandates running this command first.
+        #
+        # DETERMINISTIC, not skill prose. A waiver's whole value is that the rate
+        # of them stays visible; an instruction telling a model to go and read
+        # each phase file asserts nothing, because nothing fails when it does not
+        # happen. The trade-off is stated and accepted: this is installed surface,
+        # so the output shape binds every adopter.
         push @workflow_files, {
             name => $file->{name},
             path => $file->{path},
             status => $status,
-            percent => $percent
+            percent => $percent,
+            code_review => undef,    # Task 324: no disposition records; seals are in git log
+            audit => review_audit($file->{path}),
+            missing => undef,
         };
     }
 
     return \@workflow_files;
 }
 
-# Build task tree recursively
-sub build_tree {
-    my ($base_path, $indent, $task_num, $max_depth, $current_depth) = @_;
-    $indent //= "";
-    $task_num //= "";
-    $max_depth //= -1;
-    $current_depth //= 0;
+# The phase's review rounds and limit decision (CWF::TaskState::phase_review_audit),
+# for a phase that keeps round records, else undef. A croak is caught and reported
+# as a fixed token, never its text, and the walk carries on (NFR5).
+sub review_audit {
+    my ($path) = @_;
+    my $letter = phase_letter_of(basename($path));
+    return undef unless defined $letter;
+    # A format version that cannot be read is reported by its class, a fixed
+    # token, with no round lookup; the walk carries on (Task 302.6).
+    my ($family, @a);
+    my $ok = eval { $family = CWF::TaskState::round_family($letter, $path); 1 };
+    unless ($ok) {
+        my $err = $@;
+        return { rounds => undef,
+                 why => CWF::TaskPath::is_format_version_refusal($err) ? $err->class : 'audit-failed' };
+    }
+    return undef unless defined $family;
+    $ok = eval { @a = CWF::TaskState::phase_review_audit($path); 1 };
+    return { rounds => undef, why => 'audit-failed' } unless $ok;
+    return { rounds => $a[0], why => $a[1], limit => $a[2] };
+}
 
-    # Stop recursion if depth limit reached (unless -1 = unlimited)
-    return () if $max_depth >= 0 && $current_depth > $max_depth;
+# The `code review:` record an agent close derives (Task 305, c- D8), from the
+# records alone, or undef: AGENT-CLOSED once the phase is Finished (the close is
+# the commit), else `agent close eligible` or `flags pending`. An owner answer
+# at the limit is shown too, so no limit state is silent.
+sub limit_code_review {
+    my ($audit, $status) = @_;
+    my $ld = $audit && $audit->{limit} or return undef;
+    my ($ans, $d) = @$ld;
+    if ($ans eq 'agent-close') {
+        my %cr = (round => $d->{round}, fixed => $d->{fixed}, declined => $d->{declined},
+                  security => $d->{security} // []);
+        return { %cr, kind => 'agent-closed' } if ($status // '') eq 'Finished';
+        return { %cr, kind => 'agent-close-eligible' };
+    }
+    return { kind => 'flags-pending', labels => $d->{labels} } if $ans eq 'flags-pending';
+    return { kind => 'owner-needed', condition => $d->{condition}, detail => $d->{detail} };
+}
 
-    my @output;
+sub limit_code_review_text {
+    my ($cr) = @_;
+    my $k = $cr->{kind};
+    my $sec = @{ $cr->{security} // [] } ? '; security ' . join(',', @{ $cr->{security} }) : '';
+    return "AGENT-CLOSED (round $cr->{round}; fixed unreviewed $cr->{fixed}, declined $cr->{declined}$sec)"
+        if $k eq 'agent-closed';
+    return "agent close eligible (round $cr->{round})" if $k eq 'agent-close-eligible';
+    return 'flags pending (' . join(', ', @{ $cr->{labels} }) . ')' if $k eq 'flags-pending';
+    return 'owner needed at the round limit ('
+         . CWF::TaskState::limit_owner_text($cr->{condition}) . ": $cr->{detail})";
+}
 
-    # Build search pattern
-    my $pattern;
-    if ($task_num) {
-        $pattern = "$base_path/*-*-*";  # Glob all, filter below for hierarchical matching
+# Every ref under refs/cwf/, listed once per walk, or undef when the listing
+# failed. Each task's keepalive line counts its share with ref_in_task, the
+# sweep's own scope, so the walk counts exactly what the sweep can delete.
+sub keepalive_refs {
+    my ($out, $code) = CWF::Common::capture_git({stderr => 'discard'},
+        'for-each-ref', '--format=%(refname)', 'refs/cwf/');
+    return undef if $code;
+    return [$out =~ /([^\n]+)/g];
+}
+
+# The task's `keepalive refs:` count, `none` or `N kept`, or undef when there is
+# nothing to say: no ref stands and no review run was found, as for every task
+# that predates keepalive refs. A fact about what stands, not a record of a sweep.
+sub keepalive_count {
+    my ($t, $refs) = @_;
+    my $n = grep { CWF::TaskPath::ref_in_task($_, $t->{num}) } @$refs;
+    return "$n kept" if $n;
+    my $runs = grep { $_->{audit} && $_->{audit}{rounds} && @{ $_->{audit}{rounds} } }
+               @{ $t->{workflow_files} || [] };
+    return $runs ? 'none' : undef;
+}
+
+# The `review round` lines of one audited phase.
+sub round_lines {
+    my ($audit) = @_;
+    return ("review rounds: unverified ($audit->{why})") unless $audit->{rounds};
+    my @out;
+    for my $r (@{ $audit->{rounds} }) {
+        my $line = "review round $r->{key}: "
+                 . (defined $r->{shape} ? $r->{shape} : "unverified ($r->{why})");
+        if (defined $r->{resolutions_why}) {
+            $line .= "; flags: unverified ($r->{resolutions_why})";
+        }
+        elsif ($r->{flags_owed}) {
+            my $res = $r->{resolutions};
+            my @uids = $res ? @{ $res->{backlog} } : ();
+            $line .= !$res ? '; flags: absent'
+                   : "; flags: applied $res->{applied}, backlog " . scalar(@uids)
+                     . (@uids ? ' (' . join(', ', @uids) . ')' : '') . ", raised $res->{raised}, declined $res->{declined}";
+        }
+        push @out, $line;
+    }
+    return @out;
+}
+
+# One row of the view: a walk record, measured, at display level $level.
+sub task_row {
+    my ($t, $level) = @_;
+    my ($dir, $num, $type) = @{$t}{qw(full_path num type)};
+
+    # A v2.0 task is listed and never read (Task 308): no measure, no phase
+    # files, and nothing a parent's progress could count.
+    my $unsupported = CWF::TaskPath::dir_is_v20($dir);
+
+    # Calculate progress
+    my $progress = $unsupported ? undef : calculate_progress($dir, $num);
+
+    # Determine status indicator (single-width ASCII)
+    my $indicator;
+    if (!defined $progress) {
+        $indicator = "?";  # Unassessable — distinct from "-", not started
+    } elsif ($progress >= 100) {
+        $indicator = "*";  # Finished
+    } elsif ($progress > 0) {
+        $indicator = "+";  # In Progress
     } else {
-        $pattern = "$base_path/[0-9]*-*-*";
+        $indicator = "-";  # Not Started
     }
 
-    # Get all matching directories and extract task numbers for sorting
-    my @dirs = grep { -d $_ } glob($pattern);
+    # Something in place of a percentage, never beside one: a 0% printed
+    # here reads as a measured fact.
+    #
+    # "not measurable", not "phase set undeterminable". $progress is undef
+    # for three reasons after Task 265 and only one of them is the phase
+    # set — the other two (files present but nothing parseable; statuses
+    # parse but none maps to a percentage) arrive with a determined set and
+    # a supported type. Naming the phase set for all three sends the
+    # operator to .cwf/templates/<type>/ for a fault that is not there. The
+    # specific cause is already on stderr, keyed per directory; this column
+    # is one cell wide and says only that there is no number to print.
+    my $measure = $unsupported       ? "not read ($CWF::TaskPath::V20_NAMES)"
+                : defined $progress ? "${progress}%" : 'not measurable';
 
-    # Sort directories by task number (natural numeric sort)
-    @dirs = sort {
-        my $a_name = (split('/', $a))[-1];
-        my $b_name = (split('/', $b))[-1];
-
-        # Extract task numbers
-        my ($a_num) = $a_name =~ /^([0-9.]+)-/;
-        my ($b_num) = $b_name =~ /^([0-9.]+)-/;
-
-        natural_cmp($a_num // "", $b_num // "");
-    } @dirs;
-
-    for my $dir (@dirs) {
-
-        # Filter for hierarchical task matches
-        if ($task_num) {
-            my $dir_name = (split('/', $dir))[-1];
-            # Match task_num followed by dot (subtask) or hyphen (same level)
-            # e.g., task_num="1" matches "1-*" and "1.1-*" but not "10-*"
-            # Edge cases handled: 1 vs 10, 1.1 vs 1.10, 99 vs 999
-            next unless $dir_name =~ /^${task_num}(?:\.|-)./;
-        }
-
-        # Extract task info from directory name
-        my $dir_name = (split('/', $dir))[-1];
-        next unless $dir_name =~ /^([0-9.]+)-([a-z]+)-(.+)$/;
-
-        my ($num, $type, $slug) = ($1, $2, $3);
-
-        # Calculate progress
-        my $progress = calculate_progress($dir);
-
-        # Determine status indicator (single-width ASCII)
-        my $indicator;
-        if ($progress >= 100) {
-            $indicator = "*";  # Finished
-        } elsif ($progress > 0) {
-            $indicator = "+";  # In Progress
-        } else {
-            $indicator = "-";  # Not Started
-        }
-
-        push @output, {
-            line => "${indent}${indicator} ${num} (${type}): ${slug} - ${progress}%",
-            task => $dir_name,
-            num => $num,
-            type => $type,
-            slug => $slug,
-            progress => $progress,
-            dir => $dir,
-        };
-
-        # Recursively process subtasks (increment depth)
-        my @subtasks = build_tree($dir, "${indent}  ", $num, $max_depth, $current_depth + 1);
-        push @output, @subtasks;
-    }
-
-    return @output;
+    # The slug and the basename are directory names off the disk (FR4): shown
+    # when clamp_name passes them, withheld otherwise. The raw slug stays in the
+    # record as --limit's grouping key, and is never printed.
+    my $slug = clamp_name($t->{slug}) // '(withheld)';
+    return {
+        line => ('  ' x $level) . "${indicator} ${num} (${type}): ${slug} - ${measure}",
+        task => clamp_name(basename($dir)),
+        num => $num,
+        type => $type,
+        slug => $t->{slug},
+        progress => $progress,
+        dir => $dir,
+        ($unsupported ? (unsupported => 1) : ()),
+    };
 }
 
-# Main execution
-my $base_dir = find_base_dir();
-unless ($base_dir) {
-    print STDERR "Error: Cannot find implementation-guide directory\n";
-    exit 1;
+# Main execution: the rows in scope and the skipped subtrees, from the view
+# (CWF::StatusAggregator::Core::view_scope).
+my ($scope, $exit, $message) = view_scope($task_id, $opts->{depth});
+unless ($scope) {
+    print STDERR "$message\n";
+    exit $exit;
 }
-
-# If specific task path provided, validate it
-if ($task_path) {
-    $task_path = normalize($task_path);
-    unless (validate($task_path)) {
-        print STDERR "Error: Invalid task path format: $task_path\n";
-        exit 1;
-    }
-
-    my $result = resolve($task_path, $base_dir);
-    unless ($result) {
-        print STDERR "Error: Task not found: $task_path\n";
-        exit 2;
-    }
-
-    # FIX 2: For nested tasks (depth > 1), search within parent directory
-    # This enables direct nested queries like "status-aggregator-v2.1 1.4"
-    # to work correctly by searching in the parent's subdirectories
-    if ($result->{depth} > 1) {
-        $base_dir = dirname($result->{full_path});
-    }
-}
-
-# Build tree
-my @tree = build_tree($base_dir, "", $task_path, $opts->{depth}, 0);
+my @tree = map { task_row(@$_) } @{ $scope->{rows} };
+my $partial = @{ $scope->{skipped} };
 
 # Enrich with workflow file details if --workflow flag set (and NOT suppressed by --no-workflow)
 if ($opts->{workflow} && !$opts->{'no-workflow'}) {
-    for my $task (@tree) {
+    for my $task (grep { !$_->{unsupported} } @tree) {
         $task->{workflow_files} = get_workflow_status($task->{dir});
     }
 }
@@ -343,7 +525,7 @@ if ($opts->{sort} eq 'date') {
     # Sort by most recent first (descending order)
     @tree = sort { $b->{timestamps}{modified} <=> $a->{timestamps}{modified} } @tree;
 }
-# numeric sort is already applied in build_tree()
+# numeric order is the walk's, sorted above
 
 # Apply --limit to top-level tasks only (not subtasks or workflow files)
 if (defined $opts->{limit} && $opts->{limit} > 0) {
@@ -380,37 +562,55 @@ if (defined $opts->{limit} && $opts->{limit} > 0) {
 
 # Output
 if ($format eq "json") {
-    print "{\n  \"tasks\": [\n";
-    for my $i (0 .. $#tree) {
-        my $t = $tree[$i];
-        print "    {";
-        print "\"task\": \"$t->{task}\", ";
-        print "\"num\": \"$t->{num}\", ";
-        print "\"type\": \"$t->{type}\", ";
-        print "\"progress\": $t->{progress}";
-
-        # Include workflow files if present
+    # ENCODED, not interpolated. `task` is a task-directory BASENAME, which was
+    # carried here unfiltered (Task 289.3 clamps it, null when withheld), and
+    # the old emitter put it between literal quotes — so a
+    # directory named `1-feature-a", "injected": "yes` forged a key into the
+    # status map an agent reads. Demonstrated by execution at the Pass 3 review,
+    # not inferred. Same defect, same class of sink and the same fix as
+    # context-inheritance's two emitters; fixed in the same commit because a
+    # rule that holds at two of three consumers is not a rule.
+    #
+    # progress stays JSON null when undef — a machine consumer must be able to
+    # tell an unassessable task from one measured at zero — which the encoder
+    # gives for free rather than through a ternary. percent gains the same
+    # property: the old line interpolated it bare, so an undef would have
+    # emitted `"percent": }` and broken the document outright.
+    my @tasks;
+    for my $t (@tree) {
+        my %record = (
+            task     => $t->{task},
+            num      => $t->{num},
+            type     => $t->{type},
+            progress => defined $t->{progress} ? $t->{progress} + 0 : undef,
+            ($t->{unsupported} ? (unsupported => JSON::PP::true) : ()),
+        );
         if ($t->{workflow_files}) {
-            print ", \"workflow_files\": [";
-            for my $j (0 .. $#{$t->{workflow_files}}) {
-                my $wf = $t->{workflow_files}[$j];
-                print "{\"name\": \"$wf->{name}\", ";
-                print "\"status\": \"$wf->{status}\", ";
-                print "\"percent\": $wf->{percent}}";
-                print "," if $j < $#{$t->{workflow_files}};
-            }
-            print "]";
+            $record{workflow_files} = [ map { +{
+                name        => $_->{name},
+                status      => scalar clamp_status_value($_->{status}),
+                percent     => defined $_->{percent} ? $_->{percent} + 0 : undef,
+                code_review => code_review_json($_->{code_review}),
+                do { my $lcr = limit_code_review($_->{audit}, $_->{status});
+                     $lcr ? (round_limit => limit_code_review_json($lcr)) : () },
+                missing     => $_->{missing},
+            } } @{ $t->{workflow_files} } ];
         }
-
-        print "}";
-        print "," if $i < $#tree;
-        print "\n";
+        push @tasks, \%record;
     }
-    print "  ]\n}\n";
+
+    # `unreadable` only when something was skipped, so a complete view's
+    # document is unchanged.
+    print JSON::PP->new->pretty->indent_length(2)->canonical
+                  ->encode(CWF::Common::json_text({ tasks => \@tasks, ($partial ? (unreadable => $scope->{unreadable}) : ()) }));
 } else {
     print "Task Progress:\n\n";
+    my $show_wf = $opts->{workflow} && !$opts->{'no-workflow'};
+    my $refs = $show_wf ? keepalive_refs() : undef;
     for my $t (@tree) {
         print "$t->{line}\n";
+        my $kept = $refs ? keepalive_count($t, $refs) : undef;
+        print "  keepalive refs: $kept\n" if defined $kept;
 
         # Show workflow files if --workflow flag set
         if ($t->{workflow_files}) {
@@ -421,12 +621,79 @@ if ($format eq "json") {
                 my $indicator = defined($wf->{percent}) && $wf->{percent} >= 100 ? "*" :
                                defined($wf->{percent}) && $wf->{percent} > 0 ? "+" : "-";
                 my $padding = " " x ($max_name_len + 2 - length($wf->{name}));
-                my $suffix = $wf->{status} eq "Skipped" ? "(N/A)" : sprintf("(%d%%)", $wf->{percent});
+                my $suffix = $wf->{missing}              ? "(0%, $wf->{missing})"
+                           : $wf->{status} eq "Skipped" ? "(N/A)"
+                           : sprintf("(%d%%)", $wf->{percent});
                 printf "  %s %s%s%s\t%s\n",
-                    $indicator, $wf->{name}, $padding, $wf->{status}, $suffix;
+                    $indicator, $wf->{name}, $padding,
+                    clamp_status_value($wf->{status}) // '(withheld)', $suffix;
+
+                # Rounds print whether or not the phase has a disposition record.
+                print "      $_\n" for $wf->{audit} ? round_lines($wf->{audit}) : ();
+                if (my $lcr = limit_code_review($wf->{audit}, $wf->{status})) {
+                    print '      code review: ' . limit_code_review_text($lcr) . "\n";
+                }
+
+                # A phase whose code was never reviewed says so HERE, where the
+                # retrospective reads. An UNPARSABLE record is surfaced as
+                # unparsable and never skipped: for a surfacing feature, silent
+                # omission is the failure that matters — a waiver nobody sees has
+                # not, in any practical sense, been recorded.
+                #
+                # `(Reviewed)` prints as DISCHARGED: true whether the bar was a
+                # halt or a deferral, and not a claim that review happened.
+                my $cr = $wf->{code_review} or next;
+                my $what = !defined $cr->{kind}        ? 'UNPARSABLE'
+                         : $cr->{kind} eq 'reviewed'   ? 'DISCHARGED'
+                         :                               uc $cr->{kind};
+                my $detail = defined $cr->{why} ? " ($cr->{why})" : '';
+                $detail .= defined $cr->{window} ? " [$cr->{window}]"
+                         : defined $cr->{phase}  ? " phase $cr->{phase}" : '';
+                my @superseded = map { $_->{kind} . (defined $_->{round} ? " round $_->{round}" : '')
+                                       . ($_->{verified} ? '' : ' unverified') }
+                                 @{ $cr->{superseded} || [] };
+                $detail .= '; superseded: ' . join(', ', @superseded) if @superseded;
+                printf "      code review: %s%s\n", $what, $detail;
             }
         }
     }
+
+    # Not a scope gap, so the exit status stays the skipped-subtree signal.
+    print "keepalive refs: not listed\n" if $show_wf && !$refs;
+    print unreadable_text($scope);
 }
 
-exit 0;
+exit($partial ? EX_UNREADABLE : 0);
+
+# The limit record for the JSON document, field by field as code_review_json.
+# The owner condition's `detail` is free text built from record content, so it
+# stays in the text view only; `condition` is a closed-set key.
+sub limit_code_review_json {
+    my ($cr) = @_;
+    return { kind => $cr->{kind},
+             map { exists $cr->{$_} ? ($_ => $cr->{$_}) : () }
+                 qw(round fixed declined security labels condition) };
+}
+
+# The disposition for the JSON document: null when the phase carries none,
+# otherwise the reader's fields with its flags as JSON booleans.
+#
+# FIELD BY FIELD, never the reader's hashref passed through: the document is read
+# by agents, and a field added to the reader later must not reach it without
+# someone deciding it should. The reader returns no reason text by construction,
+# and this names no field that could carry one.
+sub code_review_json {
+    my ($cr) = @_;
+    return undef unless $cr;
+    return {
+        kind       => $cr->{kind},
+        window     => $cr->{window},
+        phase      => $cr->{phase},
+        why        => $cr->{why},
+        verified   => $cr->{verified} ? JSON::PP::true() : JSON::PP::false(),
+        superseded => [ map { +{ kind     => $_->{kind},
+                                 verified => $_->{verified} ? JSON::PP::true()
+                                                            : JSON::PP::false() } }
+                        @{ $cr->{superseded} || [] } ],
+    };
+}

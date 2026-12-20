@@ -1,12 +1,15 @@
 #!/usr/bin/env perl
 #
-# workflow-control - Determine workflow continuation based on current step status
+# workflow-manager control - Determine workflow continuation based on the current phase's status
 #
-# Usage: workflow-control --current-step <step-name> --task-path <task-path>
+# Usage: workflow-manager control --current-phase=<phase-file> --task-num=<task-id>
+#
+# --task-num and --task-path are synonyms; either takes any task-id (task-num,
+# slug, branch, or task-path; see .cwf/docs/glossary.md).
 #
 # Examples:
-#   workflow-control --current-step c-design-plan --task-path 28
-#   workflow-control --current-step b-requirements-plan --task-path 1.2
+#   workflow-manager control --current-phase=c-design-plan --task-num=28
+#   workflow-manager control --current-phase=b-requirements-plan --task-path=1-feature-x/1.2-bugfix-y
 #
 # Exit codes:
 #   0 - Success
@@ -17,61 +20,83 @@
 #
 # Output format:
 #   <action>
-#   <human-readable-message>
+#   <human-readable-message>   (on Finished: the next skill, or why none is named)
 
 use strict;
 use warnings;
 use utf8;
 use FindBin;
 use lib "$FindBin::Bin/../../../lib";
-use CWF::Common qw(check_perl5opt);
+use CWF::Common ();
+use CWF::Seal ();
 
-check_perl5opt();
 
 use CWF::Options qw(parse);
-use CWF::TaskPath qw(validate resolve);
-use CWF::TaskState qw(status_get);
+use CWF::TaskPath qw(resolve_arg reason_class);
+use CWF::TaskState qw(status_get finding_resolution_refusal third_round_refusal owner_question
+                      round_family resolves_findings limit_decision);
+use CWF::TaskLayout ();
+use CWF::WorkflowFiles qw(phase_letter_of);
+use CWF::ArtefactHelpers qw(one_line);
+use CWF::IO qw(init_script);
+init_script();
 
 # Parse arguments
 my $spec = {
-    description => "Determine workflow continuation based on current step status",
+    description => "Determine workflow continuation based on the current phase's status",
     options => [
-        { long => 'current-step', type => 'value', desc => 'Current workflow step name (e.g., c-design-plan)' },
-        { long => 'task-path', type => 'value', desc => 'Hierarchical task number (e.g., 28, 1.2, 3.1.4)' },
+        { long => 'current-phase', type => 'value', desc => 'Current phase file name without .md (e.g., c-design-plan)' },
+        { long => 'current-step', type => 'value', desc => 'Old name of --current-phase; warns; removed in v2.1' },
+        { long => 'task-path', type => 'value', desc => 'Task-id: task-num, slug, branch, or task-path (e.g., 28, 1.2, 28-feature-foo)' },
+        { long => 'task-num',  type => 'value', desc => 'Synonym for --task-path (takes any task-id); if both given they must agree' },
     ],
 };
 
 my $opts = parse($spec, @ARGV);
 
-# Validate required arguments
-unless ($opts->{'current-step'} && $opts->{'task-path'}) {
-    print STDERR "Error: Missing required arguments\n";
-    print STDERR "Usage: workflow-control --current-step <step-name> --task-path <task-path>\n";
+# --current-phase is always required; the task identifier may come from either flag.
+my ($current_phase) = CWF::Common::resolve_renamed_flag(
+    prog => 'workflow-manager control', new => '--current-phase', old => '--current-step',
+    new_value => $opts->{'current-phase'}, old_value => $opts->{'current-step'});
+unless ($current_phase) {
+    print STDERR "Error: Missing required argument --current-phase\n";
+    print STDERR "Usage: workflow-manager control --current-phase=<phase-file> --task-num=<task-id>\n";
     exit 1;
 }
 
-my $current_step = $opts->{'current-step'};
-my $task_path = $opts->{'task-path'};
-
-# Validate task-path format
-unless (validate($task_path)) {
-    print STDERR "Error: Invalid task-path format: $task_path\n";
-    print STDERR "Task path must be hierarchical numbers (e.g., '28', '1.2', '3.1.4')\n";
-    exit 1;
+# The value becomes a path component: it must be a phase file name of some
+# supported type and format version (the .md dropped), checked before any path is
+# built and never echoed. A valid name with no file in this task is still exit 3.
+{
+    # The union skips an undetermined set and the v2.0 names never are, so an
+    # unreadable v2.1 set would otherwise read as an invalid name.
+    my (undef, $why) = CWF::TaskLayout::known_phase_stems();
+    if (defined $why) {
+        print STDERR "Error: cannot list the phases ($why)\n";
+        exit 1;
+    }
+    my %allowed = map { (my $n = $_) =~ s/\.md\z//; ($n => 1) }
+                  @{ CWF::TaskLayout::phase_names_union() };
+    unless ($allowed{$current_phase}) {
+        print STDERR "Error: invalid --current-phase (expected a phase file name without .md,"
+                   . " e.g. c-design-plan)\n";
+        exit 1;
+    }
 }
 
-# Resolve task directory
-my $task_info = resolve($task_path);
-
+# Resolve the task from any accepted identifier form. The reason string is
+# input-free (never echoes the raw argument); an unresolvable/missing identifier
+# is an arg error (1), a real no-match/ambiguity is task-not-found (2).
+my ($task_info, $err) = resolve_arg($opts->{'task-num'}, $opts->{'task-path'}, undef);
 unless ($task_info) {
-    print STDERR "Error: Task not found: $task_path\n";
-    exit 2;
+    print STDERR "Error: $err\n";
+    exit(reason_class($err) eq 'unresolved' ? 2 : 1);
 }
 
 my $task_dir = $task_info->{full_path};
 
 # Construct workflow file path
-my $workflow_file = "$task_dir/$current_step.md";
+my $workflow_file = "$task_dir/$current_phase.md";
 
 # Check if workflow file exists
 unless (-f $workflow_file) {
@@ -87,10 +112,102 @@ if ($status eq 'Unknown') {
     exit 4;
 }
 
+# --- The owner question for d- and g- (Task 302.4, parent c- D-J) -----------
+#
+# The stop the skill follows comes from code. Only D-J's question is asked here:
+# finding_resolution_refusal is called directly, not through closure_refusal, so
+# a pending fix that the post-round gate refuses first cannot hide a raised or
+# open finding. Every other closure class is left to cwf-set-status and
+# cwf-checkpoint-commit, which refuse with the full explanation. Anything that
+# cannot be read asks the owner; it never continues. Two lines, always. A
+# Finished phase is first checked for its checkpoint commit (Task 327): a closed
+# phase skips these questions, and only then may `continue` name the next phase.
+my $letter = phase_letter_of("$current_phase.md") // '';
+# A seal refusal (Task 326) asks the owner: its cause, then its route whole, so
+# the owner's line can be copied. Kind history is an error to report.
+sub refusal_exit {
+    my ($err) = @_;
+    die $err unless CWF::TaskState::is_refusal($err);
+    print "ask-user\n";
+    print(($err->kind eq 'history' ? 'error: ' : '') . one_line($err->message)
+          . (defined $err->route ? '; route: ' . ($err->route =~ s/[\x00-\x1f\x7f]/ /gr) : '') . "\n");
+    exit 0;
+}
+# Seals judge by history as well as the headers (D9), for every phase: a 2.2
+# task whose headers read 2.1 would otherwise route as a v2.1 phase here.
+# An unreadable format version is round_family's to report, just below; any
+# other failure (git could not answer) dies rather than route unjudged.
+unless (eval { CWF::Seal::seals_judge($task_info); 1 }) {
+    my $e = $@;
+    refusal_exit($e) unless CWF::TaskPath::is_format_version_refusal($e);
+}
+# A format version that cannot be read asks the owner (Task 302.6): it never
+# reads as a phase that keeps no rounds.
+my $family = eval { round_family($letter, $workflow_file) };
+if (my $err = $@) {
+    my ($class, $detail) = CWF::TaskPath::trap_format_version($err);
+    print "ask-user\n";
+    print "format version unreadable ($class): " . one_line($detail) . "\n";
+    exit 0;
+}
+# A Finished phase ends at its checkpoint commit (Task 327 c- D4). A closed
+# phase's agent close is settled, so its line is not repeated; any other owner
+# question (an open finding on its own tip seal) still asks.
+my $closed;
+if ($status eq 'Finished') {
+    $closed = eval { CWF::Seal::phase_closed($task_info, "$current_phase.md") };
+    if (my $e = $@) {
+        refusal_exit($e) if CWF::TaskState::is_refusal($e);
+        print "ask-user\nthe closed-phase check could not run: " . one_line($e) . "\n";
+        exit 0;
+    }
+}
+# Seals judge by history (Task 326 D9): a refusal asks the owner with its route.
+my $resolves = defined $family && eval { resolves_findings($letter, $workflow_file) };
+if (my $e = $@) { refusal_exit($e) }
+if ($resolves) {
+    # At the round limit (Task 305) the one decision answers; below it, D-J.
+    my @ld = limit_decision($task_dir, $family, $letter, $workflow_file);
+    # The tip seal's round (Task 324, c- D8): nothing to resolve unless it is
+    # this phase's own review seal.
+    my @j = $ld[0] eq 'not-at-limit' ? eval {
+        # A task with no commit yet has no seal, so nothing to resolve (Task 326).
+        my $ctx = eval { CWF::Seal::task_context($task_info) };
+        if (!$ctx) {
+            my $e = $@;
+            return () if CWF::TaskState::is_refusal($e) && $e->kind eq 'uncommitted';
+            refusal_exit($e) if CWF::TaskState::is_refusal($e);
+            die $e;
+        }
+        my (undef, $seal) = CWF::Seal::tip($ctx, CWF::Seal::chain_of($letter));
+        $seal && $seal->{phase} eq $letter ? finding_resolution_refusal($workflow_file, $letter, seal => $seal) : ();
+    } : ();
+    my $lines = owner_question(\@j, $@ || undef, sub {
+        third_round_refusal($task_dir, $family, $letter, $workflow_file)
+    }, \@ld);
+    if ($lines && !(defined $closed && $ld[0] eq 'agent-close')) {
+        print "$_\n" for @$lines;
+        exit 0;
+    }
+}
+
 # Return guidance based on status
 if ($status eq 'Finished') {
-    print "ask-user\n";
-    print "Suggest next workflow step\n";
+    # The successor comes from this task's own phase set, so a skill never names a
+    # phase its type lacks. Only the stem is interpolated, and only for a v2.1
+    # layout: v2.0 stems (plan, design, ...) are not skill names.
+    unless (defined $closed) {
+        print "continue\nThe phase is Finished but not yet committed: commit the phase (cwf-checkpoint-commit)\n";
+        exit 0;
+    }
+    my $layout = CWF::TaskLayout::resolve($task_dir, $task_info->{type});
+    my $next   = CWF::TaskLayout::next_phase($layout, $current_phase);
+    my $named  = !$next->{last} && !$next->{unknown} && $next->{stem} && ($layout->{version} // '') eq '2.1';
+    print $named ? "continue\n" : "ask-user\n";
+    print $next->{last}    ? "Task complete: no further workflow phase\n"
+        : $next->{unknown} ? "Current phase is not a phase of this task's type; cannot name the next phase\n"
+        : $named           ? "Next phase: /cwf-$next->{stem}\n"
+        :                    "Phase set could not be determined; cannot name the next phase\n";
     exit 0;
 } elsif ($status eq 'Blocked') {
     print "ask-user\n";
@@ -99,6 +216,6 @@ if ($status eq 'Finished') {
 } else {
     # Other statuses: Backlog, To-Do, In Progress, Implemented, Testing
     print "continue\n";
-    print "If workflow step complete: update status to 'Finished' and re-run workflow-control. Otherwise: continue this workflow step.\n";
+    print "If the phase is complete: update its status to 'Finished' and re-run workflow-manager control. Otherwise: continue this phase.\n";
     exit 0;
 }

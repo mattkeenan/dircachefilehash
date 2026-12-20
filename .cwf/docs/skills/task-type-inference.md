@@ -2,15 +2,15 @@
 
 This rubric guides the `cwf-new-task` and `cwf-new-subtask` skills when `<type>`
 is omitted from the argument list. The skills read this file at invocation
-time and use it to (1) infer which wf steps the described work needs, then
-(2) pick the supported task type whose canonical step set is the closest fit.
+time and use it to (1) infer which phases the described work needs, then
+(2) pick the supported task type whose default phase set is the closest fit.
 
 The rubric is also the human-readable documentation for what each task type
 means. No code parses this file; the LLM reads and reasons over it directly.
 
-## Step Semantics
+## Phase Semantics
 
-| Letter | Step | Purpose |
+| Letter | Phase | Purpose |
 |---|---|---|
 | a | task-plan | Frame the work: goal, success criteria, milestones, risks. |
 | b | requirements | Elicit and record functional/non-functional requirements when scope is fuzzy or has multiple defensible interpretations. |
@@ -23,37 +23,41 @@ means. No code parses this file; the LLM reads and reasons over it directly.
 | i | maintenance | Establish ongoing care: cron entries, dashboards, runbooks, monitoring. |
 | j | retrospective | Capture what was learned; surface drift between plan and reality. |
 
-## Always-Required Steps
+## Always-Required Phases
 
-Every task type includes `a, d, e, f, g, j`. Rationale:
+Every task type includes `a, b, d, e, f, g, j`. Rationale:
 
 - `a` frames the work — without it the rest is undirected.
+- `b` carries the standing requirements. Every task is judged against
+  them whether or not it elicits requirements of its own, and they reach
+  the task through its b-file — so `b` is not a discriminator and cannot be
+  skipped. A task with nothing of its own to elicit still has a b-phase; it is
+  short.
 - `d, e, f, g` are the minimum execute-and-verify loop.
 - `j` is the project's quality-feedback channel; skipping it breaks the
   "eat-your-own-dog-food" loop CWF depends on.
 
-The remaining four steps (`b`, `c`, `h`, `i`) are what distinguish one task
-type from another.
+The remaining three steps (`c`, `h`, `i`) are what distinguish one task type
+from another.
 
 ## Discriminating Questions
 
-For a given task description, answer four yes/no questions. The combined
-answers form a 4-bit signature `(b, c, h, i)` that determines which canonical
-task type fits.
+For a given task description, answer three yes/no questions. The combined
+answers form a 3-bit signature `(c, h, i)`. Where that signature does not
+separate two types on its own, the tiebreaker below decides.
 
-### b — Does this task need requirements elicitation?
+### Is the correct end state known at the outset?
 
-Include `b` when:
-- The user describes outcomes ("make the dashboard faster") rather than a
-  specific change ("rewrite the n+1 query in get_dashboard()").
-- Multiple plausible "what should it do?" interpretations exist.
-- Acceptance criteria are elastic or undefined at task start.
+This does not add a step; it separates `bugfix` from `discovery`, which carry
+the same `(c, h, i)` signature.
 
-Skip `b` when:
-- The change has a clear, single, externally-defined target (a bug report,
-  a precise mechanical migration, a known deprecation).
-- A reasonable engineer reading the description would arrive at the same
+- **Known** ⇒ `bugfix`. There is a defined target — a bug report, a stated
+  wrong behaviour, a precise mechanical migration, a known deprecation — and a
+  reasonable engineer reading the description would arrive at the same
   acceptance criteria without further conversation.
+- **Not known** ⇒ `discovery`. The user describes an outcome ("make the
+  dashboard faster") rather than a change, several plausible readings of "what
+  should it do?" survive, or the acceptance criteria are elastic at task start.
 
 ### c — Does this task need design?
 
@@ -93,30 +97,35 @@ Skip `i` when:
 - The change is self-contained and complete at merge.
 - No future-dated obligation is created by the work.
 
-## Canonical Step Sets
+## Default Phase Sets
 
 The five supported task types are exhaustive over the practically relevant
-`(b, c, h, i)` combinations. The mapping is fixed and version-controlled here.
+`(c, h, i)` combinations. The mapping is fixed and version-controlled here.
 
-| Type | (b,c,h,i) | Step letters |
+`bugfix` and `discovery` share a signature; the tiebreaker above separates them.
+
+| Type | (c,h,i) | Phase letters |
 |---|---|---|
-| chore | (0,0,0,0) | a,d,e,f,g,j |
-| hotfix | (0,0,1,0) | a,d,e,f,g,h,j |
-| bugfix | (0,1,0,0) | a,c,d,e,f,g,j |
-| discovery | (1,1,0,0) | a,b,c,d,e,f,g,j |
-| feature | (1,1,1,1) | a,b,c,d,e,f,g,h,i,j |
+| chore | (0,0,0) | a,b,d,e,f,g,j |
+| hotfix | (0,1,0) | a,b,d,e,f,g,h,j |
+| bugfix | (1,0,0) | a,b,c,d,e,f,g,j |
+| discovery | (1,0,0) | a,b,c,d,e,f,g,j |
+| feature | (1,1,1) | a,b,c,d,e,f,g,h,i,j |
 
 ## Resolution Algorithm
 
 1. Read this rubric.
 2. Apply the discriminating questions to the task description to produce a
-   step set `S ⊆ {a..j}`, always including the six always-required steps.
-3. For each candidate type `T` in the canonical table above, compute the
-   symmetric-difference distance `d(T) = |S Δ C_T|` where `C_T` is the step
+   phase set `S ⊆ {a..j}`, always including the seven always-required steps.
+3. For each candidate type `T` in the default table above, compute the
+   symmetric-difference distance `d(T) = |S Δ C_T|` where `C_T` is the phase
    set listed for `T`.
-4. If exactly one type has `d(T) == 0`, select it silently. Proceed to
-   `task-workflow create` with that type as the resolved `<type>`.
-5. Otherwise, show the user the ambiguity prompt (next section). Do not
+4. If exactly one type has `d(T) == 0`, select it silently as the resolved
+   `<type>` and return to the calling skill's flow.
+   `bugfix` and `discovery` have identical phase sets, so both reach `d == 0`
+   together: break that tie with the *is the correct end state known at the
+   outset?* question, and select silently on its answer rather than prompting.
+5. Otherwise, unless step 6 applies, show the user the ambiguity prompt (next section). Do not
    pick a type silently when `min d(T) > 0`.
 6. If `min d(T) >= 3` across all types, treat the inference as degenerate:
    show the inferred set, all distances, and the 3-arg-form fallback hint.
@@ -128,20 +137,20 @@ The five supported task types are exhaustive over the practically relevant
 When no exact match exists, show the user something like:
 
 ```
-No exact task-type match for description: "Investigate why X is slow and fix it"
-Inferred steps: a, b, c, d, e, f, g, j  (requirements + design + standard execution + retrospective, no rollout/maintenance)
+No exact task-type match for description: "Ship the new export format to customers"
+Inferred steps: a, b, c, d, e, f, g, h, j  (design + standard execution + rollout, no maintenance)
 
 Closest matches:
-  1. discovery  (distance 0)  — differs in: none (exact)
-  2. bugfix     (distance 1)  — differs in: b   (would drop requirements)
-  3. feature    (distance 2)  — differs in: h, i (would add rollout + maintenance)
+  1. feature    (distance 1)  — differs in: i   (would add maintenance)
+  2. hotfix     (distance 1)  — differs in: c   (would drop design)
+  3. bugfix     (distance 1)  — differs in: h   (would drop rollout)
 
 Pick a type (1/2/3), or rerun with explicit type (e.g. /cwf-new-task <num> feature "...").
 ```
 
 Response handling:
-- Numeric pick in `1..N` → use that candidate, proceed to
-  `task-workflow create`.
+- Numeric pick in `1..N` → use that candidate as the resolved `<type>` and
+  return to the calling skill's flow.
 - Any other input (empty, `q`, out-of-range) → cancel. Print the 3-arg
   form fallback and exit. No directory created, no branch checked out.
 
@@ -151,12 +160,23 @@ Adding a new task type (e.g. a future `spike`) requires three coordinated
 edits. All three are needed before the type is selectable:
 
 1. Create `.cwf/templates/<new-type>/` containing symlinks to the
-   appropriate templates in `.cwf/templates/pool/`.
+   appropriate templates in `.cwf/templates/pool/`. **Each entry must be
+   named `<a-j>-<lowercase-hyphen-slug>.md.template`** — that shape is what
+   the phase set is derived from, so an entry outside it (an underscore, an
+   uppercase letter, a letter past `j`) is copied into new tasks and then
+   counted by nothing. `cwf-manage validate` reports such an entry; the
+   copier does not.
 2. Add `<new-type>` to `cwf-project.json:supported-task-types`. The
    `template-copier-v2.1::validate_task_type` gate enforces this list.
-3. Add a row to the canonical-step-set table above:
-   `<new-type> | (b,c,h,i tuple) | <step letters>`.
+3. Add a row to the default-phase-set table above:
+   `<new-type> | (c,h,i tuple) | <phase letters>`.
+4. Add `<new-type>` to `@SUPPORTED_TYPES` in
+   `.cwf/lib/CWF/WorkflowFiles.pm`. There is no second phase list to write:
+   since Task 261 the phase set is *derived* from the symlinks created in
+   step 1. This list only says which type names are real — a well-formed
+   type absent from it resolves to the feature set.
 
 The drift-detection test `t/task-type-inference-rubric.t` enforces
-consistency between the rubric's table and the actual template
-directories — a missing or mismatched row fails the test.
+consistency between the rubric's table and the actual template directories —
+a missing or mismatched row fails the test. It no longer has a hash to check
+the symlinks against, because there is no longer a second copy to disagree.

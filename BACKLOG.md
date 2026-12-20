@@ -4,6 +4,7 @@ Open work for dircachefilehash. Managed with the CWF `backlog-manager` helper.
 
 ## Task: Phase 1b-2: Fix primitive + dcfhfix restructure
 
+### UID: TecwlB9cSMWOtfHO6xmmjw
 ### Task-Type: feature
 ### Priority: Medium
 
@@ -59,6 +60,7 @@ the remote host holds no dcfh state to repair.
 
 ## Task: Implement dry-run mode for `dcfh update`
 
+### UID: ySDqq0U4Jb-Cm84hX4KYgw
 ### Task-Type: feature
 ### Priority: Medium
 
@@ -66,6 +68,7 @@ The global `--dry-run` flag is honoured by `snapshot` and `dupes` but `cmd/dcfh/
 
 ## Task: Add progress reporting for long-running operations
 
+### UID: U8GuxHcIHlF1PtVju8z9Wg
 ### Task-Type: feature
 ### Priority: Medium
 
@@ -73,6 +76,7 @@ Long scans/updates currently appear silent — no spinner, no entries-processed 
 
 ## Task: Handle edge cases in ignore pattern matching
 
+### UID: 2z8kdFYvIAsQ5xuRVeJiAA
 ### Task-Type: bugfix
 ### Priority: Medium
 
@@ -80,6 +84,7 @@ Long scans/updates currently appear silent — no spinner, no entries-processed 
 
 ## Task: Implement coloured output for better readability
 
+### UID: 5cx5neGZz9ViFvvTbhp5Vw
 ### Task-Type: feature
 ### Priority: Medium
 
@@ -87,6 +92,7 @@ Status output (modified/added/deleted) and diagnostics would benefit from termin
 
 ## Task: Add `dcfh config validate` subcommand
 
+### UID: 1K_8efLE3603M8hZ82l9Vg
 ### Task-Type: feature
 ### Priority: Medium
 
@@ -94,6 +100,7 @@ Status output (modified/added/deleted) and diagnostics would benefit from termin
 
 ## Task: Clean up stale scan temp files at startup
 
+### UID: pg_7Jn7frWayODmiHjlo5Q
 ### Task-Type: feature
 ### Priority: Low
 
@@ -101,6 +108,7 @@ Status output (modified/added/deleted) and diagnostics would benefit from termin
 
 ## Task: Add metrics collection for performance monitoring
 
+### UID: 1MIYKtNtW6TgaGyw0zClFw
 ### Task-Type: feature
 ### Priority: Low
 
@@ -108,6 +116,7 @@ No prometheus/expvar/metrics hooks exist anywhere. Optional metrics (timings, th
 
 ## Task: Test on additional Unix variants
 
+### UID: oH4LfksjRTvo3EtZ8NYuJg
 ### Task-Type: chore
 ### Priority: Low
 
@@ -115,6 +124,7 @@ No prometheus/expvar/metrics hooks exist anywhere. Optional metrics (timings, th
 
 ## Task: Test with various Go versions
 
+### UID: UiLDgMItkzLjl2jRzyOv2w
 ### Task-Type: chore
 ### Priority: Low
 
@@ -122,6 +132,7 @@ CI now resolves the toolchain from `go-version-file: go.mod` (single version, no
 
 ## Task: Fix stale 'see CHANGELOG' reference in pkg/ignore.go
 
+### UID: OWZLA_nr31gxkHKKoRMb_g
 ### Task-Type: chore
 ### Priority: Low
 ### Identified in: Task 1 retrospective (j-retrospective.md)
@@ -133,32 +144,9 @@ staleness — left untouched in Task 1 to keep that docs-conformance chore free 
 Go change. Either repoint the message at concrete docs or drop the "see CHANGELOG"
 clause.
 
-## Task: Configure security.review.test-paths to exclude upstream-shipped CWF directories
-
-### Task-Type: chore
-### Priority: Low
-### Status: Follow-up from Task 5
-### Identified in: Task 5 retrospective (j-retrospective.md)
-
-The exec-phase security-review changeset helper (T168 in CWF v1.1.168) caps the review at 500 production-weighted lines, where "production" means added+deleted lines outside any `security.review.test-paths` glob in `cwf-project.json`. This repo currently declares no `test-paths` patterns, so every line counts as production — including upstream-shipped CWF content laid down by `cwf-manage update`. Task 5's f-exec and g-exec both recorded `error: cap exceeded: 1632 production lines > 500` for this reason, even though the actually-new-in-task surface was tiny (settings.json hook entries + .cwf/version + workflow MD). **Task 9 (v1.1.169→v1.1.177 upgrade) is a second data point** — f-exec `1759` / g-exec `1906` production lines, an even-purer case where the *only* consumer-authored surface was `.cwf/version` + the task's own workflow MD.
-
-**Caveat surfaced by Task 9 (weigh before implementing):** the (renamed) `security.review.max-lines-exclude-paths` only discounts paths from the *cap count* — the **full changeset is always emitted to the subagent regardless of the cap**. So adding `.cwf/**` et al. to the exclude list would, for a *pure* CWF-upgrade task, flip its disposition from "cap exceeded → error → subagent skipped" to "cap not reached → subagent **invoked on the entire vendored delta**" (reviewing all of upstream's source change). For a pure upgrade the current error/skip outcome — backed by the deterministic `cwf-manage validate` (sha256 + perms) integrity gate — may be preferable to spending a subagent pass on upstream-vetted code. The config fix is best-aimed at *mixed* tasks where CWF laydown is incidental to consumer-authored work; the two cases deserve separate consideration.
-
-**Task 14 (v1.1.177→v1.1.183 upgrade) empirically confirms the caveat.** This repo *already* lists `implementation-guide/**` in `max-lines-exclude-paths`, yet both exec phases still tripped the cap (1302 / 1305 production lines) on the vendored `.cwf/` delta alone. The user chose to raise the cap once per phase (`--max-lines=5000`, no persistent config) and let the `cwf-security-reviewer-changeset` subagent review the full delta — outcome `no findings` both phases, at ~95–100k subagent tokens each. So the Task-9 prediction is now observed fact: excluding `.cwf/**` would route every CWF self-upgrade through a full subagent pass over upstream-vetted code at real token cost. Decision still pending: for *pure* upgrades the cheap deterministic `cwf-manage validate` gate may be preferable; reserve the exclude for *mixed* tasks.
-
-**Task 29 (v1.1.189→v1.1.201 upgrade) is the fourth data point.** Both exec phases exited 2 (`1384 production lines > 500`) on the relaid `.cwf/**` delta — consistent with Tasks 5/9/14. Handling differed from Task 14: rather than raise the cap and spend a full subagent pass on upstream-vetted code, Task 29 built a **55-line inter-repo-only changeset** (`.claude/settings.json` + `.gitignore` + `CLAUDE.md`) and reviewed *that* with `cwf-security-reviewer-changeset` → `no findings`, recording the mechanical exit-2 verbatim alongside the scoped verdict. This is the cheapest defensible option for a *pure* upgrade (it reviews exactly the consumer-authored surface) and reinforces the standing decision: reserve any `.cwf/**` exclude for *mixed* tasks; pure upgrades are better served by the scoped review + the deterministic `cwf-manage validate` integrity gate than by routing the whole vendored delta through a subagent.
-
-Scope when picked up:
-- Add `security.review.test-paths` to `implementation-guide/cwf-project.json` covering upstream-shipped CWF directories (candidate patterns: `.cwf/**`, `.cwf-skills/**`, `.cwf-rules/**`, `.cwf-agents/**`, `.claude/skills/**`, `.claude/agents/**`).
-- Verify the cap measures only consumer-authored code by re-running `security-review-changeset --max-lines=500` against a CWF-upgrade-shaped changeset.
-- Document the conscious decision that consumer overrides under `.claude/` (if any) are reviewed only when they sit *outside* these prefixes.
-
-Rationale: the cap is a useful gate for consumer-authored code, but tripping it on upstream-vetted laydown content is noise that masks signal. The fix is configuration, not code.
-
-Identified in: Task 5 retrospective.
-
 ## Task: Remove stale tracked root debris cache.idx and cache-2.idx
 
+### UID: FyXn20pXSWoJTZ21HC_hKA
 ### Task-Type: chore
 ### Priority: Low
 ### Status: Follow-up from Task 3
@@ -177,6 +165,7 @@ robustness review and deferred.
 
 ## Task: dcfhfix: .pre-fix-* sibling retention/GC
 
+### UID: i9xFFN8Iyi0E-eNYVBewQQ
 ### Task-Type: feature
 ### Priority: Low
 ### Status: Follow-up from Task 8
@@ -194,6 +183,7 @@ accumulation becomes a real annoyance in practice.
 
 ## Task: Fault-injection seam for dcfhfix preserveOriginal
 
+### UID: k3dU1PYpbyWnifE2Rm1U0A
 ### Task-Type: chore
 ### Priority: Low
 ### Status: Follow-up from Task 8
@@ -211,6 +201,7 @@ known live trigger.
 
 ## Task: Wide-rune (CJK) column width in interactive-tree viewer
 
+### UID: jVOUOkGmOUREiMmdwoH1yQ
 ### Task-Type: bugfix
 ### Priority: Low
 ### Identified in: task 11
@@ -219,6 +210,7 @@ The tcell viewer (cmd/dcfh/internal/tui) treats every rune as one display column
 
 ## Task: CI enhancements deferred in Task 19 (coverage, caching, actionlint)
 
+### UID: FiNAuoQYCjQeG_dbAe_rSQ
 ### Task-Type: chore
 ### Priority: Low
 ### Identified in: Task 19 retrospective (j-retrospective.md)
@@ -241,6 +233,7 @@ matrix half of the same theme; fold together if picked up. Scope is
 
 ## Task: Reconcile ValidateIndexHeader checksum with production writer
 
+### UID: _4D6MTwY8HBoVX2rYbnL0g
 ### Task-Type: bugfix
 ### Priority: Low
 ### Identified in: Task 23 retrospective (j-retrospective.md), deviation D1
@@ -249,6 +242,7 @@ The repair/dcfhfind path validator validateHeaderChecksum (via ValidateIndexHead
 
 ## Task: Retire stale skipped pkg/shutdown_test.go
 
+### UID: 2yW5pt2fFNdH5AptSOwNfw
 ### Task-Type: chore
 ### Priority: Low
 ### Identified in: Task 23 retrospective (j-retrospective.md), Risk-3 deferral
@@ -257,6 +251,7 @@ pkg/shutdown_test.go is skipped pending pipeline migration and is structurally s
 
 ## Task: Fix non-conformant Task 14 (round 2) CHANGELOG heading
 
+### UID: 6qGAvc2CfOQg2ksXIkflEg
 ### Task-Type: bugfix
 ### Priority: Low
 ### Identified in: Task 23 retrospective (j-retrospective.md), backlog-manager validate --all
@@ -265,6 +260,7 @@ The CHANGELOG entry "## Task 14 (round 2): Upgrade CWF subtree to v1.1.185" viol
 
 ## Task: Audit recover()-and-swallow sites for latently-dead logic
 
+### UID: 9R6bdvRXSFaSPTYOTf48tw
 ### Task-Type: discovery
 ### Priority: Low
 ### Status: Follow-up from Task 24
@@ -274,6 +270,7 @@ Task 24 found that ValidateEntry wrapped its body in a deferred recover() that d
 
 ## Task: Reject "## Task N (...):" CHANGELOG headings at write time
 
+### UID: y4aEqiSKzngHdDdI9kJegw
 ### Task-Type: chore
 ### Priority: Low
 ### Identified in: Task 25 retrospective (j-retrospective.md)
@@ -282,6 +279,7 @@ The CHANGELOG entry regex (CWF/Backlog.pm) requires the colon immediately after 
 
 ## Task: Walk-phase lstat-ENOENT race test for the scan walker
 
+### UID: aA-LKJKGHc1CKXQECtn4yQ
 ### Task-Type: chore
 ### Priority: Low
 ### Identified in: Task 27 retrospective (j-retrospective.md)
@@ -290,6 +288,7 @@ Task 27 covered the discovery→hash boundary races (grow/shrink/file→dir) via
 
 ## Task: dcfhfix: implement Manual (interactive) fix mode
 
+### UID: xLGgG7J8kmZwYUbZlFEjcA
 ### Task-Type: feature
 ### Priority: Low
 ### Identified in: Task 28.2 retrospective (j-retrospective.md)
@@ -298,6 +297,7 @@ RunFix currently returns ErrManualModeUnimplemented for FixMode == Manual (defer
 
 ## Task: dcfhfix: widen backup filename timestamp to sub-second granularity
 
+### UID: TVTZXyxCmPazvVJ_pr8mEg
 ### Task-Type: bugfix
 ### Priority: Low
 ### Identified in: Task 28.2 retrospective (j-retrospective.md)
@@ -306,22 +306,16 @@ Backup stack filenames are second-granularity (<unix>-<YYYYMMDDTHHMMSS>.idx), so
 
 ## Task: dcfhfix: suppress misleading "original is NOT preserved" warning on the recovery-rebuild path
 
+### UID: 6HYNngoxx7Flau8XAHPjRA
 ### Task-Type: bugfix
 ### Priority: Low
 ### Identified in: Task 28.3 retrospective (j-retrospective.md)
 
 PromoteRepairedIndex prints a hardcoded "original is NOT preserved" warning to stderr even when the recovery-rebuild op took a pre-recovery snapshot that did preserve the original (the write uses EditInPlace+Force). Harmless but misleading on the recovery path. Refine the message to reflect the snapshot, or suppress it when a snapshot exists. Library-only; no behaviour change beyond the message. See pkg/fix_recovery.go runRecoveryRebuild + PromoteRepairedIndex.
 
-## Task: Refresh stale dcfhfix example syntax in CLAUDE.md
-
-### Task-Type: chore
-### Priority: Low
-### Identified in: Task 28 retrospective (j-retrospective.md)
-
-CLAUDE.md still documents the pre-28.2 dcfhfix surface (scan/header example syntax). The shipped surface is the header|entry|fixes families. Update the examples to match dcfhfix --help. Doc-only; surfaced at the Task 28 parent integration smoke test.
-
 ## Task: Refine PromoteRepairedIndex stderr message for snapshot-backed recovery
 
+### UID: YTPgLjDz79pIMbF_RygNIQ
 ### Task-Type: chore
 ### Priority: Very Low
 ### Identified in: Task 28 retrospective (j-retrospective.md)
@@ -330,6 +324,7 @@ runRecoveryRebuild writes with EditInPlace/Force, so PromoteRepairedIndex prints
 
 ## Task: Implement manual interactive fsck mode (currently ErrManualModeUnimplemented)
 
+### UID: dQ6EVjDal7wQrlBvMJ3z1g
 ### Task-Type: feature
 ### Priority: Low
 ### Identified in: Task 28 retrospective (j-retrospective.md)
@@ -338,6 +333,7 @@ The per-entry interactive fsck mode is deferred by design: RunFix returns the ty
 
 ## Task: Chunked index writes with fsync barriers
 
+### UID: 8rkIN0PZLSAumay4awlPRA
 ### Task-Type: feature
 ### Priority: Medium
 ### Identified in: live incident triage 2026-06-21
@@ -366,6 +362,7 @@ Add a config knob that caps the volume of dirty data written between `fdatasync`
 
 ## Task: Consolidate three duplicate byte-size formatters into one
 
+### UID: -UKYvorI3bhqLc5qZLffoQ
 ### Task-Type: chore
 ### Priority: Low
 ### Identified in: Task 31 (kB fix)
@@ -376,6 +373,7 @@ NOT a no-op: the two private copies use a divide-loop while FormatHumanSize uses
 
 ## Task: Repo handle leaks per-call config overrides
 
+### UID: -yfdJCNiqtenvc02PQ-OtQ
 ### Task-Type: bugfix
 ### Priority: Low
 ### Identified in: Task 32 (unify status onto the generic diff engine)
@@ -384,6 +382,7 @@ DiffRefs applies Options via ms.config.ApplyOverrides, which mutates the handle'
 
 ## Task: Propagate applyConfigOverrides error from DiffRefs
 
+### UID: ZocfzYS0siSDAjq7zDs2sg
 ### Task-Type: bugfix
 ### Priority: Low
 ### Identified in: Task 32 (unify status onto the generic diff engine)
@@ -392,6 +391,7 @@ DiffRefs discards the applyConfigOverrides error (`_ = r.applyConfigOverrides(fl
 
 ## Task: Config defaults from .dcfh/config appear inert in the CLI
 
+### UID: VKVYYltDD7UlYL7fLqE8bA
 ### Task-Type: bugfix
 ### Priority: Medium
 ### Identified in: Task 32 (unify status onto the generic diff engine)
@@ -400,6 +400,7 @@ Observed in task 32: `dcfh config output.format json` then `dcfh status` still p
 
 ## Task: Deprecate DiffRequest in favour of DiffRefsRequest
 
+### UID: dX0h-1j7CD9GSYsnPFPODg
 ### Task-Type: chore
 ### Priority: Very Low
 ### Identified in: Task 32 (unify status onto the generic diff engine)
@@ -408,6 +409,7 @@ Since task 32 repoCore.Diff is a thin alias over DiffRefs with the default (main
 
 ## Task: Bound memo/fd retention for long-lived library consumers
 
+### UID: TmTY0Z0bIn76wa86Fx8aqQ
 ### Task-Type: feature
 ### Priority: Low
 ### Identified in: Task 32 (unify status onto the generic diff engine)
@@ -416,6 +418,7 @@ Task 32 routes arbitrary .idx refs through loadIndexShared. Each retained set is
 
 ## Task: OpenRef closer return is advertised-surface-only
 
+### UID: FPHIBY8dbGUY8mhvFQbQXA
 ### Task-Type: chore
 ### Priority: Very Low
 ### Identified in: Task 32 (unify status onto the generic diff engine)
@@ -424,6 +427,7 @@ Since task 32 every OpenRef arm returns noopCloser (the memo owns every mapping 
 
 ## Task: LoadIndexFileMmap is exported with no in-tree callers
 
+### UID: 3Wm_-bX0S5S21XwxQCaHuA
 ### Task-Type: chore
 ### Priority: Very Low
 ### Identified in: Task 32 (unify status onto the generic diff engine)
@@ -432,6 +436,7 @@ pkg/binary_entry_index_file_mmap.go LoadIndexFileMmap is the only non-memo calle
 
 ## Task: SIGBUS on in-place-truncated .idx leaves the TUI terminal raw
 
+### UID: RPYCg9Q37FQ0a8fyk6URgQ
 ### Task-Type: bugfix
 ### Priority: Low
 ### Identified in: Task 32 (unify status onto the generic diff engine)
@@ -440,6 +445,7 @@ Accepted residual from task 32 (design 7a(b)): a mapped .idx truncated in place 
 
 ## Task: RefTypeScan selector can resolve outside MetaDir
 
+### UID: TRpW4DJuztNbphOPWT1ghg
 ### Task-Type: bugfix
 ### Priority: Low
 ### Identified in: Task 32 (unify status onto the generic diff engine)
@@ -448,6 +454,7 @@ resolveOneSelector builds RefTypeScan via filepath.Join(metaDir, sel); Join clea
 
 ## Task: Path-scoped update rewrites main.idx with only the in-scope entries
 
+### UID: 57_H_ak7LB-6rfHmTrV5Gw
 ### Task-Type: bugfix
 ### Priority: High
 ### Identified in: Task 34.2 (f-implementation-exec baseline probe)
@@ -456,6 +463,7 @@ On the baseline (be0aaecb), `dcfh update sub/` writes a `main.idx` that holds on
 
 ## Task: Status swallows a failed cache.idx rename
 
+### UID: 3KHZdcvSxZqnR5UmCBlojw
 ### Task-Type: bugfix
 ### Priority: Low
 ### Identified in: Task 34.2
@@ -464,6 +472,7 @@ On the baseline (be0aaecb), `dcfh update sub/` writes a `main.idx` that holds on
 
 ## Task: Distinct exit code for "succeeded with warnings"
 
+### UID: 3JobZQqklon2APCpN_zd_g
 ### Task-Type: feature
 ### Priority: Low
 ### Identified in: Task 34.2
@@ -472,6 +481,7 @@ On the baseline (be0aaecb), `dcfh update sub/` writes a `main.idx` that holds on
 
 ## Task: Zero-copy skiplist keys for mmap-backed entries
 
+### UID: iXUJ-R-3Sg4phRvpoq99mw
 ### Task-Type: feature
 ### Priority: Very Low
 ### Identified in: Task 33
@@ -488,6 +498,7 @@ If ever pursued: store keys as an (offset, length) pair with a comparator that r
 
 ## Task: Flaky TestWireRepoDiffAndApplyAgainstInProcessRemote
 
+### UID: VO0wqGeZWBrkU8Kb11Po7g
 ### Task-Type: bugfix
 ### Priority: Medium
 ### Identified in: Task 34.3
@@ -496,6 +507,7 @@ Fails about 3.5 % of runs (7/200 at 51cfeb35, before 34.3; 7/200 at 9c1c0831) wi
 
 ## Task: Test that no .dcfh index writer rewrites in place
 
+### UID: PZu_1aM5nIoAOSOFHFAqJg
 ### Task-Type: chore
 ### Priority: Medium
 ### Identified in: Task 34.3
@@ -504,6 +516,7 @@ Drop-behind (MADV_DONTNEED on MAP_PRIVATE index mappings) is only safe while eve
 
 ## Task: Concurrent runs can collide on one-second temp index names
 
+### UID: A9zXCMz2LFG2ru_1MDDjog
 ### Task-Type: bugfix
 ### Priority: Low
 ### Identified in: Task 34.3
@@ -512,6 +525,7 @@ GenerateTimestampedFileName has one-second resolution and there is no repository
 
 ## Task: Evaluate a lower default GOGC for update and status
 
+### UID: o99s2UMGTO40LtXnSoTyUw
 ### Task-Type: discovery
 ### Priority: Low
 ### Identified in: Task 34.4
@@ -526,6 +540,7 @@ Inconclusive under the Task 34.4 rule because unset wall time varies by more tha
 
 ## Task: Stream cache.idx through the sorted-refs iterator
 
+### UID: r1PoAVNo8h1pl_LC4r42ag
 ### Task-Type: feature
 ### Priority: Medium
 ### Identified in: Task 34.4
@@ -536,6 +551,7 @@ Streaming a sorted cache.idx through the same iterator (falling back to the skip
 
 ## Task: Find and remove the status --json end-of-run memory spike
 
+### UID: i_iDFS0QH7Mxj7QEqsyTAg
 ### Task-Type: feature
 ### Priority: Medium
 ### Identified in: Task 34.4
@@ -543,3 +559,68 @@ Streaming a sorted cache.idx through the same iterator (falling back to the skip
 In Task 34.4 the status-at-10 %-changed peak (≈400–420 MiB, 0.75× `main.idx`) is not reached during compare (≈300 MiB) but in the last ≈100 ms of the run, after the compare goroutines have finished, while the 23.6 MB `--json` result (224k paths) is produced. Live heap profiling cannot sample that moment, so it is unattributed; the likely cause is building and encoding the full result in memory.
 
 Confirm with a heap profile taken just before output (or by comparing `--json` against plain output), then stream the JSON arrays instead of materialising them. Expected saving ≈100 MiB at 10 % changed, growing with the number of changes.
+
+## Task: Refresh stale sections of CLAUDE.md
+
+### UID: L2ishs89WDnnFwn_Nfn-Sw
+### Task-Type: chore
+### Priority: Medium
+### Identified in: Task 28 retrospective; Task 35
+
+Doc-only. (1) The dcfhfix examples still document the pre-28.2 surface (scan/header example syntax); the shipped surface is the header|entry|fixes families, so match dcfhfix --help (Task 28). (2) The Security Review section describes one cwf-security-reviewer-changeset agent. Since CwF v2.0.328 six changeset lenses run after implementation-exec (security, best-practice, improvements, robustness, misalignment, privacy), and six plan lenses run too. .githooks/pre-commit also runs CwF hook parts, and there are new commit-msg and post-checkout hooks. Describe these, and the privacy gate once it is enabled (Task 35).
+
+## Task: Enable the privacy gate
+
+### UID: yVMYeTMSFttC57PpR_kgAg
+### Task-Type: chore
+### Priority: Medium
+### Identified in: Task 35
+
+CwF v2.0.328 ships a commit-time privacy check (privgrep). It scans whole staged files, and Task 35 left it off because the tree has never been scanned. Steps: (1) scan the tree and settle each finding with the owner, generic or private, testing any clean-up with a history-filtering tool on a copy first; (2) enable the gate (privacy.scanner cwf, privacy.required true in cwf-project.json) once the tree is clean; (3) the owner decides what else needs filtering and does it (owner-only step).
+
+## Task: Migrate task docs to v2.2
+
+### UID: 72aIPtikcC5O4RX_W7KlYA
+### Task-Type: chore
+### Priority: Medium
+### Identified in: Task 35
+
+CwF v2.0.328 reports the 34 tasks before Task 35 as the deprecated v2.1 format (Task 35 migrated itself). Follow INSTALL.md, "Format v2.2: migrating phase files", with .cwf/scripts/migrations/migrate-v2.1-to-v2.2. Also consider .cwf/scripts/migrations/record-phase-sets to backfill phase sets (validate reports 35 tasks without one).
+
+## Task: Report CwF v2.0.328 defects found in Task 35
+
+### UID: F6Rp1tIksyKSjmmzt3XYxA
+### Task-Type: chore
+### Priority: Low
+### Identified in: Task 35
+
+For the CwF repository. (1) CHANGELOG 324 implies v2.1 tasks still close, but Seal::task_context refuses them at the f- round-open, at f-/g- closure and at the squash. (2) The settings merge writes ${CLAUDE_PROJECT_DIR} unquoted in hook commands. (3) The settings merge removes the verdict-guard permission but leaves its SubagentStop registration, whose script is no longer shipped; re-running the merge, as validate suggests, does not remove it.
+
+(4) Seal::phase_closed counts a g- phase as closed only if it has its own passing review seal. When testing changes nothing under review, the testing-exec changeset is empty and no seal can be made, so workflow-manager control says "Finished but not yet committed" for good, although cwf-checkpoint-commit closed the phase.
+
+## Task: Pre-commit lint misses staged Go code when the tree is dirty
+
+### UID: 8FPC32hCuYTeRJeZD9NG5Q
+### Task-Type: bugfix
+### Priority: Medium
+### Identified in: Task 35 (TC-5)
+
+.githooks/pre-commit runs golangci-lint run --new. With any unstaged or untracked file present, --new looks only at those changes, so staged Go code is reported as "0 issues" and committed unlinted. Seen with golangci-lint 2.15.0: a staged file with an ignored error passes while another tracked file is modified, and is caught (gosec G104) when it is untracked. Predates Task 35. Likely fix: --new-from-rev=HEAD; check it in a clean tree, a dirty tree and one with untracked files.
+
+## Task: Pre-commit commits unstaged hunks of partly staged Go files
+
+### UID: ge64QpiJf10o4xEYFFQsZg
+### Task-Type: bugfix
+### Priority: Medium
+### Identified in: Task 35 (f- review, best-practice)
+
+In staged mode .githooks/pre-commit runs git add on every staged Go file that gofmt reformats or that differs from the index, so hunks left out with git add -p are committed without a message. Predates Task 35, which only made CwF check the re-staged content. Likely fix: before gofmt, refuse if a staged Go file also has unstaged changes. Best done with "Pre-commit lint misses staged Go code when the tree is dirty", which is in the same hook.
+
+## Task: Move to Go 1.27.5 and x/net v0.64.0 for four vulnerabilities
+
+### UID: oFZ6DCUnhIdIXlCEk6jk0A
+### Task-Type: chore
+### Priority: High
+### Identified in: Task 35 (TC-R1)
+
+govulncheck fails with go1.27.4: GO-2026-7052 (net/http http2, also golang.org/x/net v0.60.0), GO-2026-7039 (mime/multipart), GO-2026-7038 (encoding/json, reached from ServeWire and ParseEntryFromJSON) and GO-2026-7037 (net/http). Fixed in go1.27.5; GO-2026-7052 also needs golang.org/x/net v0.64.0. Until then .githooks/pre-commit refuses every commit that stages Go files. Update the toolchain line in go.mod, the dependency and the versions named in CLAUDE.md.

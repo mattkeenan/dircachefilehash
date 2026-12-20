@@ -27,7 +27,7 @@ they never modify `major_minor`.
     "major_minor": "v1.0",
     "last_released": "v1.0.113"
   },
-  "wf_step_config": {
+  "phase_config": {
     "retrospective": {
       "bump_version": true,
       "tag_version":  false
@@ -36,14 +36,36 @@ they never modify `major_minor`.
 }
 ```
 
+`phase_config` was called `wf_step_config` before Task 306. The old key is still read in
+v2.0 and removed in v2.1 (`v2.0.314` is the last release that reads it), and
+`cwf-manage validate` reports it (not a violation). When both are present they are
+merged setting by setting, with `phase_config` winning.
+
 | Field | Required | Default | Effect |
 |-------|----------|---------|--------|
-| `versioning.major_minor` | yes (if any version action runs) | none — error | Base for `next`/`bump`/`tag` computation |
+| `versioning.major_minor` | yes — `cwf-manage validate` reports it absent; `/cwf-init` seeds it | none — error | Base for `next`/`bump`/`tag` computation |
 | `versioning.last_released` | no | absent | Last version written by `cwf-version-bump` |
-| `wf_step_config.retrospective.bump_version` | no | `true` | Whether `cwf-version-bump` writes `last_released` |
-| `wf_step_config.retrospective.tag_version` | no | `false` | Whether `cwf-version-tag` creates a git tag |
+| `phase_config.retrospective.bump_version` | no | `true` | Whether `cwf-version-bump` writes `last_released` |
+| `phase_config.retrospective.tag_version` | no | `false` | Whether `cwf-version-tag` creates a git tag |
+| `phase_config.review.max_review_rounds` | no | `3` | v2.2 tasks: review rounds a reviewed phase may run before another needs the owner's choice |
+| `phase_config.<stem>.max_review_rounds` | no | the `review` value | The same for one phase: `requirements-plan`, `design-plan`, `implementation-plan`, `implementation-exec`, `testing-exec` or `retrospective` |
 
-`major_minor` must match `/^v\d+\.\d+$/`. `last_released` must match
+`max_review_rounds` is a JSON integer of at least 1 (`"3"`, a string, is invalid). An invalid
+value, under any phase (or under either key), stops every review round until it is fixed, and is a `cwf-manage
+validate` violation through the same rule (Task 302.6). v2.1 tasks keep their fixed stop at two
+`d-`/`g-` rounds. What happens at the limit is the glossary's [round
+limit](../glossary.md#round-limit).
+
+## Format versions
+
+A task's **format version** is the `Template Version` header its phase files carry (`2.1`, or
+`2.2` for tasks created since Task 302.6); its **layout version** is what its file names and
+phase set follow (`2.2` keeps the v2.1 layout). New tasks take the pool's version, and a
+subtask's parent must be at it. v2.1 is deprecated: `.cwf/scripts/migrations/migrate-v2.1-to-v2.2`
+moves a task's phase files to v2.2 (CwF's `INSTALL.md`, "Format v2.2: migrating phase files").
+
+`major_minor` must match `\Av[0-9]+\.[0-9]+\z` (ASCII digits, nothing after them), and
+the version helpers apply the same rule. `last_released` must match
 `/^v\d+\.\d+\.\d+$/`. The schema validator
 (`.cwf/lib/CWF/Validate/Config.pm`) enforces both — `cwf-manage validate`
 catches malformed entries.
@@ -61,6 +83,7 @@ A **subtask** number (decimal, e.g. `3.2`) is a clean no-op — see
 | `cwf-version-next` | Print `{major_minor}.{N}` | none | None — read-only |
 | `cwf-version-bump` | Write `last_released` | `bump_version` | Atomic update of `cwf-project.json` |
 | `cwf-version-tag`  | Create annotated git tag | `tag_version` | `git tag -a` on the main branch only; refuses on existing tag |
+| `cwf-version-seed` | Seed `major_minor` at `/cwf-init`: next minor after the highest `vX.Y.Z` tag, else `v0.1` | none | Writes only with `--fresh` and only when `versioning` is absent; takes no `--task-num` |
 
 Output contracts and exit codes are documented in
 `implementation-guide/114-feature-add-retrospective-version-bump-and-tag-settings-w/c-design-plan.md`
@@ -72,8 +95,13 @@ The `cwf-retrospective` skill invokes the helpers in this order:
 
 1. Write `j-retrospective.md`
 2. **`cwf-version-bump --task-num={current_task_num}`** — mutates `cwf-project.json` (or no-op if disabled / idempotent)
-3. Stage both `j-retrospective.md` and `cwf-project.json`; checkpoint commit
-4. Squash the task's checkpoint commits into the final commit on the checkpoints branch
+3. Privacy round: one privacy reviewer reviews j-'s work, including the
+   `cwf-project.json` change, and its seal closes j
+   ([Privacy round](../skills/retrospective-extras.md#privacy-round-step-9a)); then the
+   checkpoint commit
+4. Squash the task's checkpoint commits into the final commit on the checkpoints
+   branch. The squash refuses until the privacy round, or the owner's waiver, covers
+   j-'s work
 5. **`cwf-version-tag --task-num={current_task_num} --message="Task {N}"`** — tags the squashed commit (or no-op if disabled)
 6. Suggest the merge to the parent (parent task branch for subtasks; trunk for top-level tasks) — human action
 

@@ -1,9 +1,7 @@
 #!/usr/bin/env perl
 #
-# cwf-claude-settings-merge - Register CWF Bash allowlist, hook entries, and
-# required env vars (PERL5OPT) in .claude/settings.json. Allowlist + hooks are
-# derived by walking .cwf/security/script-hashes.json; env.PERL5OPT is a fixed
-# CWF-required value.
+# cwf-claude-settings-merge - Register CWF Bash allowlist and hook entries in
+# .claude/settings.json, derived by walking .cwf/security/script-hashes.json.
 #
 # A hook under .cwf/scripts/hooks/ registers under the Stop event with no
 # matcher by default. A hook may opt into a different event or an agent_type
@@ -11,10 +9,12 @@
 #   # cwf-hook-event: SubagentStop
 #   # cwf-hook-matcher: cwf-security-reviewer-changeset
 # Directive values are validated (event in
-# {Stop,SubagentStop,PreToolUse,UserPromptSubmit}; matcher is a single
-# [A-Za-z0-9_-]+ tool-name token or a `|`-alternation of them, e.g. Edit|Write)
-# before they reach a settings key; anything else falls back to the Stop /
-# no-matcher default.
+# {Stop,SubagentStart,SubagentStop,PreToolUse,PostToolUse,UserPromptSubmit,
+# SessionStart}; matcher
+# is a single [A-Za-z0-9_-]+ tool-name token or a `|`-alternation of them, e.g.
+# Edit|Write) before they reach a settings key; anything else falls back to the
+# Stop / no-matcher default AND emits a warning — see read_hook_directives for why
+# the fallback must not be silent.
 #
 # Beyond the manifest-derived hooks, this helper also registers one fixed CWF
 # hook: the rules-inject UserPromptSubmit hook (cat .cwf/rules-inject.txt ...),
@@ -22,8 +22,8 @@
 # PreToolUse/UserPromptSubmit entry that pre-fix /cwf-init wrote.
 #
 # Idempotent: re-running adds only missing entries; existing user entries are
-# preserved (env.PERL5OPT is added only when absent; a differing value is
-# surfaced via a warning, never overwritten).
+# preserved. CwF no longer sets env.PERL5OPT; a value other than the one it
+# used to set is reported for review and never changed (check_env).
 #
 # Usage:
 #   .cwf/scripts/command-helpers/cwf-claude-settings-merge [--dry-run]
@@ -36,18 +36,29 @@ use utf8;
 use FindBin;
 use lib "$FindBin::Bin/../../lib";
 use JSON::PP;
-use CWF::ArtefactHelpers qw(read_json_file atomic_write_text validate_write_path_allowlist);
+use Scalar::Util ();
+use CWF::ArtefactHelpers qw(validate_write_path_allowlist);
 use CWF::PlanningGuard qw(PLANNING_GUARD_VALUES);
+# Task 241: the plugin-SCOPE matcher derivation is shared with cwf-manage
+# validate, so the generator and the checker cannot disagree about what the
+# matcher should be — which is the whole point of deriving it.
+use CWF::Validate::Hooks ();
+use CWF::TaskLayout ();
+use File::Basename ();
+use CWF::IO qw(display init_script read_bytes write_bytes);
+use CWF::Privacy ();
+init_script();
 
 my $PROG = 'cwf-claude-settings-merge';
 
 sub usage {
     return "Usage: $PROG [--dry-run]\n"
          . "  Walks .cwf/security/script-hashes.json and merges Bash allowlist\n"
-         . "  + hook entries (Stop / SubagentStop / PreToolUse / UserPromptSubmit,\n"
+         . "  + hook entries (Stop / SubagentStart / SubagentStop / PreToolUse /\n"
+         . "  PostToolUse / UserPromptSubmit / SessionStart,\n"
          . "  per hook header directives) into .claude/settings.json, registers the\n"
          . "  fixed rules-inject UserPromptSubmit hook (migrating away the legacy dead\n"
-         . "  PreToolUse entry), and ensures env.PERL5OPT is set. Idempotent.\n";
+         . "  PreToolUse entry). Idempotent.\n";
 }
 
 my $dry_run = 0;
@@ -64,7 +75,69 @@ my $manifest_path = '.cwf/security/script-hashes.json';
 my $settings_dir  = '.claude';
 my $settings_path = "$settings_dir/settings.json";
 
+# Task 292: refuse before reading anything, so a sandboxed run cannot fail at the
+# rename and leave a temp file behind. --dry-run writes nothing, so it still runs.
+unless ($dry_run) {
+    my @bad = CWF::ArtefactHelpers::claude_targets_unwritable('.', $settings_dir, $settings_path);
+    if (@bad) {
+        print STDERR CWF::ArtefactHelpers::claude_targets_message(@bad);
+        exit 1;
+    }
+}
+
 my @ALLOWED_MANIFEST_PATH_PREFIXES = ('.cwf/scripts/');
+
+# HELPERS WHOSE ROUTES ARE NOT EQUALLY AUTHORISED, and the prefix that grants
+# only the authorised one. The default `Bash(<path>:*)` grants every invocation
+# of a helper, which is right where every route is the agent's to take.
+#
+# `cwf-record-code-review-disposition` is not such a helper. The exec SKILLs
+# authorise exactly one of its routes — `--halt`, the fail-safe write that
+# RECORDS a bar. The other three (`--waive`, `--defer`, `--clear`) DISCHARGE one,
+# and security-review.md says they may not be taken by self-assessment. Until
+# this entry existed the permission prompt was the only MECHANICAL gate on a
+# model taking one unprompted; the digest, the `superseded` line and the
+# retrospective's status walk are all detection after the fact. A `:*` grant
+# retires that gate as a side effect of making the halt prompt-free.
+#
+# THE MATCH IS LITERAL TEXT, so flag ORDER is load-bearing: the grant only fires
+# when the invocation is written `<path> --halt …`, which is why every documented
+# form puts the route flag first. Claude Code's own docs call argument-bearing
+# patterns fragile for exactly this reason — a different order, a wrapper or a
+# shell variable defeats them.
+#
+# That fragility is acceptable HERE and would not be everywhere: a rule that
+# fails to match falls through to a PROMPT, never to an unprompted run. The cost
+# of a miss is friction; the cost of the `:*` grant was a silently retired gate.
+# And the friction lands where a human is present by construction — the phase has
+# just halted and stopped for the owner to choose a route.
+my %ROUTE_SCOPED_GRANT = (
+    '.cwf/scripts/command-helpers/cwf-record-code-review-disposition' => [qw(--halt --dialog --question)],
+    # Task 324: `waive` is the owner's, so it gets no grant.
+    '.cwf/scripts/command-helpers/cwf-seal' => [qw(work)],
+);
+
+# The command-helper directory, for the grant writer (partition_manifest) and
+# the dead-grant prune alike, so the two shapes cannot drift (Task 308).
+my $HELPER_DIR = '.cwf/scripts/command-helpers';
+
+# Helpers no agent runs, so none gets a grant. The git hook dispatcher is run
+# by git through a .githooks stub, or by a hook manager's own hook; a grant would
+# let an agent run any hook's parts, project-authored ones included, with any
+# arguments and no prompt.
+#
+# The privacy owner routes (Task 317) are here for the same reason: each writes
+# what only the owner may decide (an acceptance, the ledger, a discarded round,
+# a rewritten history), so each always prompts. cwf-privgrep is run by
+# CWF::Privacy, never by an agent directly: its `baseline` writes the
+# acceptance record.
+my %NO_AGENT_GRANT = map { $_ => 1 } (
+    '.cwf/scripts/command-helpers/cwf-git-hook-dispatch',
+    '.cwf/scripts/command-helpers/cwf-privgrep',
+    '.cwf/scripts/command-helpers/cwf-privacy-accept',
+    '.cwf/scripts/command-helpers/cwf-review-round-discard',
+    '.cwf/scripts/command-helpers/cwf-history-scrub',
+);
 
 # Task 179 — CWF-managed Claude Code sandboxing.
 # cwf-project.json is the single source of truth for the sandbox knobs; the
@@ -79,11 +152,33 @@ my $R3_HOOK_PATH = '.cwf/scripts/hooks/pretooluse-sandbox-logging';
 # sandbox.planning-write-guard is not 'off'. Compile-time literal, same as
 # $R3_HOOK_PATH, so the gate can never be redirected by manifest content.
 my $GUARD_HOOK_PATH = '.cwf/scripts/hooks/pretooluse-planning-write-guard';
+# The Task 241 payload-capture hook, registered ONLY when
+# tool-check.payload-capture is true. Its gate's precondition is deliberately NOT
+# $sandbox_on, unlike every gate above it: tool-check works with the sandbox
+# feature off, so inheriting that coupling would make the knob a no-op for most
+# users. Compile-time literal, same reason as the two above.
+my $CAPTURE_HOOK_PATH = '.cwf/scripts/hooks/pretooluse-payload-capture';
+# The tool-check hook, whose matcher is DERIVED from the shipped plugins' SCOPE
+# rather than taken from its own directive (DD13 — scope is declared once).
+my $TOOLCHECK_HOOK_PATH = '.cwf/scripts/hooks/pretooluse-bash-tool-check';
 # dep → package, compile-time literals (FR4(e)): never sourced from probe output.
 my %SANDBOX_DEPS = ( bwrap => 'bubblewrap', socat => 'socat' );
 
 # --- Manifest reader -------------------------------------------------------
-sub read_manifest { return read_json_file($manifest_path); }
+sub read_manifest { return read_latin1_json($manifest_path); }
+
+# A JSON file parsed as one character per octet, never decoded (A8, Task
+# 303.1): settings.json is the user's file, and what CwF reads into it is
+# written back with ->latin1 below, so every value the user typed, non-ASCII
+# included, goes back out as its own octets. Dies naming the file and why.
+sub read_latin1_json {
+    my ($path) = @_;
+    my ($bytes, $why, undef, $detail) = read_bytes($path);
+    die '[CWF] ERROR: cannot open ' . display($path) . ": $why ($detail)\n" unless defined $bytes;
+    my $obj = eval { JSON::PP->new->decode($bytes) };
+    die '[CWF] ERROR: cannot parse ' . display($path) . ': ' . display($@) . "\n" if $@;
+    return $obj;
+}
 
 # Read a hook's registration directives from its leading comment block. Returns
 # ($event, $matcher): $event defaults to 'Stop', $matcher to undef. Values are
@@ -98,9 +193,10 @@ sub read_hook_directives {
     my $matcher = undef;
 
     return ($event, $matcher) unless -f $path && !-l $path;
-    open(my $fh, '<', $path) or return ($event, $matcher);
+    my ($bytes) = read_bytes($path);
+    return ($event, $matcher) unless defined $bytes;
     my $n = 0;
-    while (my $line = <$fh>) {
+    for my $line (split /^/, $bytes) {
         $n++;
         # Directives live in the LEADING comment block, which ends at the first
         # code line. Stop at the first line past the shebang that is neither a
@@ -110,7 +206,20 @@ sub read_hook_directives {
         last if $n > 1 && $line !~ /^\s*#/ && $line !~ /^\s*$/;
         if ($line =~ /^#\s*cwf-hook-event:\s*(\S+)/) {
             my $v = $1;
-            $event = $v if $v =~ /^(?:Stop|SubagentStop|PreToolUse|UserPromptSubmit)$/;
+            if ($v =~ /\A(?:Stop|SubagentStart|SubagentStop|PreToolUse|PostToolUse|UserPromptSubmit|SessionStart)\z/) {
+                $event = $v;
+            }
+            else {
+                # The fallback must NOT be silent (Task 273). A hook declaring an
+                # event this allowlist does not carry lands on `Stop` with its own
+                # matcher intact: it never fires, and nothing anywhere reports
+                # that. The failure is invisible at registration, at validate, and
+                # at run time — the only symptom is the hook's effect quietly
+                # missing. Widening this list is easy to forget; a warning is what
+                # makes forgetting it survivable.
+                warn "[CWF] WARNING: $PROG: $path declares unsupported "
+                   . "cwf-hook-event '$v'; falling back to '$event'\n";
+            }
         }
         elsif ($line =~ /^#\s*cwf-hook-matcher:\s*(\S+)/) {
             my $v = $1;
@@ -127,7 +236,6 @@ sub read_hook_directives {
             $matcher = $v if $v =~ /^[A-Za-z0-9_-]+(?:\|[A-Za-z0-9_-]+)*$/;
         }
     }
-    close $fh;
     return ($event, $matcher);
 }
 
@@ -136,9 +244,16 @@ sub read_hook_directives {
 #  - allow_entries: list of strings like 'Bash(<path>:*)' or 'Bash(<path>)'
 #  - hook_entries:  list of { entry => { type, command, timeout }, event,
 #                             matcher } where matcher may be undef.
+#
+# $gates is a { path => bool } map of conditionally-registered hooks: a path
+# present with a false value is skipped. A MAP rather than one positional boolean
+# per gated hook — the positional form made the signature grow with every new
+# gate, and made the call site a row of bare booleans whose order was the only
+# thing binding them to their hooks.
 sub partition_manifest {
-    my ($json, $register_r3, $register_guard) = @_;
+    my ($json, $gates) = @_;
     my (@allow, @hooks);
+    $gates ||= {};
 
     my $scripts = $json->{scripts} || {};
     for my $key (sort keys %$scripts) {
@@ -156,27 +271,43 @@ sub partition_manifest {
         if ($path eq '.cwf/scripts/cwf-manage') {
             push @allow, "Bash($path:*)";
         }
-        elsif ($path =~ m{^\.cwf/scripts/command-helpers/([^/]+)$}) {
-            push @allow, "Bash($path:*)";
+        elsif ($path =~ m{^\Q$HELPER_DIR\E/([^/]+)$}) {
+            next if $NO_AGENT_GRANT{$path};
+            # ROUTE-SCOPED GRANT where a helper's routes are not equally
+            # authorised. See %ROUTE_SCOPED_GRANT.
+            my $scopes = $ROUTE_SCOPED_GRANT{$path};
+            push @allow, $scopes ? (map { "Bash($path $_:*)" } @$scopes)
+                                 : "Bash($path:*)";
         }
         elsif ($path =~ m{^\.cwf/scripts/command-helpers/[^/]+\.d/}) {
             # trampoline — reachable via parent's :* glob
             next;
         }
         elsif ($path =~ m{^\.cwf/scripts/hooks/[^/]+$}) {
-            # R3 logging hook: registered only when opted in (sandbox on +
-            # violation-logging true). Skipped entirely otherwise, so the
-            # sandbox-OFF output is byte-for-byte today's behaviour.
-            next if $path eq $R3_HOOK_PATH && !$register_r3;
-            # R1 planning-write guard: registered only when opted in (sandbox on
-            # + planning-write-guard ne 'off'). Independent of the R3 gate.
-            next if $path eq $GUARD_HOOK_PATH && !$register_guard;
+            # Conditionally-registered hooks. A path absent from %$gates is
+            # unconditional; a path present and false is skipped entirely, so the
+            # opted-out output is byte-for-byte today's behaviour.
+            next if exists $gates->{$path} && !$gates->{$path};
             push @allow, "Bash($path)";
             my ($event, $matcher) = read_hook_directives($path);
+            # DD13: the tool-check hook's matcher is DERIVED from the union of
+            # the shipped plugins' SCOPE, not read from its directive. The
+            # directive is the rendering; the plugin SCOPE constants are the
+            # source. A derivation failure leaves the directive standing rather
+            # than degrading to the empty (all-tools) matcher, which FR7 forbids.
+            if ($path eq $TOOLCHECK_HOOK_PATH) {
+                my ($derived) = CWF::Validate::Hooks::derive_plugin_matcher('.');
+                $matcher = $derived if defined $derived && length $derived;
+            }
             push @hooks, {
                 entry   => {
                     type    => 'command',
-                    command => $path,
+                    # Task 204: prefix with the literal ${CLAUDE_PROJECT_DIR}/ so the
+                    # harness resolves the hook from any cwd (a bare relative command
+                    # fails-open silently off-root). The \$ is escaped so Perl emits
+                    # the literal token, not an empty interpolation; the harness
+                    # expands it at hook-fire time. Allowlist entry stays relative.
+                    command => "\${CLAUDE_PROJECT_DIR}/$path",
                     timeout => 5,
                 },
                 event   => $event,
@@ -190,6 +321,9 @@ sub partition_manifest {
 }
 
 # --- Settings reader -------------------------------------------------------
+# The Task 292 preflight refuses a symlinked or wrong-kind target earlier, but
+# only to give a clean message: these checks, made at the read, are the guard on
+# every path, since a target can change after the preflight.
 sub read_settings {
     if (-l $settings_dir) {
         die "[CWF] ERROR: $settings_dir/ must be a regular directory\n";
@@ -197,23 +331,25 @@ sub read_settings {
     unless (-d $settings_dir) {
         return {};
     }
-    return {} unless -e $settings_path;
-
+    # `-l` BEFORE `-e`. `-e` follows the link, so a DANGLING symlink at
+    # $settings_path — what a dotfile manager leaves when its target has not
+    # been created yet — reads as absent, and the old order returned {} without
+    # ever reaching the refusal below. The write then met the link, and since
+    # the writer refuses to preserve a symlink's mode that surfaced as an
+    # uncaught fatal from inside the helper rather than as this script's own
+    # diagnosis. Refuse once, here, in this script's vocabulary.
     if (-l $settings_path) {
         die "[CWF] ERROR: $settings_path must be a regular file (found symlink)\n";
     }
+
+    return {} unless -e $settings_path;
+
     unless (-f $settings_path) {
         die "[CWF] ERROR: $settings_path must be a regular file\n";
     }
 
-    open(my $fh, '<:raw', $settings_path)
-        or die "[CWF] ERROR: cannot open $settings_path: $!\n";
-    my $blob = do { local $/; <$fh> };
-    close $fh;
-    return {} unless length $blob;
-    my $obj = eval { JSON::PP->new->decode($blob) };
-    die "[CWF] ERROR: cannot parse $settings_path: $@\n" if $@;
-    return $obj;
+    return {} if -z $settings_path;
+    return read_latin1_json($settings_path);
 }
 
 # --- Merge -----------------------------------------------------------------
@@ -260,6 +396,130 @@ sub find_or_make_group {
     return $g;
 }
 
+# A (command, matcher) identity key. "\0" cannot occur in either value, so it is
+# an unambiguous separator, and a matcher-less group is distinct from one whose
+# matcher happens to be the empty string.
+sub pair_key {
+    my ($cmd, $matcher) = @_;
+    return join "\0", $cmd, (defined $matcher ? "m:$matcher" : 'nomatcher');
+}
+
+# Drop matcher-bearing groups that THIS RUN emptied — a group whose only hook
+# was superseded to another matcher, or whose only hook pointed at a removed
+# script. $emptied is a set of group refs (keyed by refaddr) that were non-empty
+# before the operation and are empty after.
+#
+# Scoped to those groups on purpose. A pre-existing empty group is a USER's
+# group and must survive: find_or_make_group's matcher-less contract is
+# positional (it appends into $groups[0] whatever that group is), so deleting an
+# empty index-0 group would silently relocate the next matcher-less hook into a
+# newly created group instead of the user's one.
+sub prune_empty_groups {
+    my ($groups, $emptied) = @_;
+    return unless $emptied && %$emptied;
+    @$groups = grep {
+        !(ref($_) eq 'HASH' && defined $_->{matcher}
+          && ref($_->{hooks}) eq 'ARRAY' && !@{ $_->{hooks} }
+          && $emptied->{ Scalar::Util::refaddr($_) })
+    } @$groups;
+    return;
+}
+
+# Is this a CWF-owned hook command whose script no longer exists?
+#
+# Deliberately narrow: only `${CLAUDE_PROJECT_DIR}/.cwf/scripts/hooks/<name>`.
+# A third-party entry, a differently-shaped CWF path, or a CWF hook that still
+# exists on disk all answer no. Absence of the file is the ONLY trigger, so a
+# hook that is merely not registered this run (an opted-out R3/guard hook) is
+# untouched — it exists, so it is not dead.
+#
+# The pattern only finds the name; CWF::TaskLayout::clamp_name decides whether it
+# may be pruned (Task 308). So every entry a prune reports is printable by
+# construction: a name with a control byte matches the pattern, fails the clamp,
+# and is never pruned or printed.
+my $CWF_SCRIPT_NAME = qr/[^\/\s:()]+/;
+
+# 1 when $path names a CwF script that no longer exists and whose name passes
+# the clamp; 0 otherwise (undef included).
+sub _dead_script {
+    my ($path) = @_;
+    return 0 unless defined $path && defined CWF::TaskLayout::clamp_name(File::Basename::basename($path));
+    return -e $path ? 0 : 1;
+}
+
+sub is_dead_cwf_hook_command {
+    my ($cmd) = @_;
+    return 0 unless defined $cmd && !ref $cmd;
+    my ($path) = $cmd =~ m{\A\$\{CLAUDE_PROJECT_DIR\}/(\.cwf/scripts/hooks/$CWF_SCRIPT_NAME)\z};
+    return _dead_script($path);
+}
+
+# The permissions.allow twins, script gone: `Bash(.cwf/scripts/hooks/<name>)`,
+# and the two shapes partition_manifest writes for a command helper (Task 308,
+# D6), `Bash(<helper>:*)` and the route-scoped `Bash(<helper> <scope>:*)`, the
+# scope only the one %ROUTE_SCOPED_GRANT names for that path. Any other shape —
+# an adopter's own entry naming the same path — is never matched.
+sub is_dead_cwf_allow_entry {
+    my ($e) = @_;
+    return 0 unless defined $e && !ref $e;
+    if (my ($hook) = $e =~ m{\ABash\((\.cwf/scripts/hooks/$CWF_SCRIPT_NAME)\)\z}) {
+        return _dead_script($hook);
+    }
+    my ($path, $scope) = $e =~ m{\ABash\((\Q$HELPER_DIR\E/$CWF_SCRIPT_NAME)(?: ([^ :()]+))?:\*\)\z};
+    return 0 if defined $scope && !grep { $_ eq $scope } @{ $ROUTE_SCOPED_GRANT{$path // ''} || [] };
+    return _dead_script($path);
+}
+
+# Remove registrations of CWF hook scripts that no longer exist (Task 239).
+#
+# Without this, renaming a hook leaves the old registration behind forever:
+# merge_allow only ever ADDS, and merge_hooks only ever adds. The harness then
+# carries a hooks entry pointing at a missing script, and permissions.allow
+# grows an entry for a file that will never run again. Both are invisible until
+# something goes looking.
+#
+# Returns the removed entries — hook commands and allow entries — in order, so
+# the caller can name each one.
+sub prune_dead_cwf_entries {
+    my ($settings) = @_;
+    my @removed;
+
+    my $hooks = $settings->{hooks};
+    if (ref $hooks eq 'HASH') {
+        for my $event (sort keys %$hooks) {
+            my $groups = $hooks->{$event};
+            next unless ref $groups eq 'ARRAY';
+            my %emptied;
+            for my $g (@$groups) {
+                next unless ref($g) eq 'HASH' && ref($g->{hooks}) eq 'ARRAY';
+                next unless @{ $g->{hooks} };
+                my @keep;
+                for my $h (@{ $g->{hooks} }) {
+                    if (ref($h) eq 'HASH' && is_dead_cwf_hook_command($h->{command})) {
+                        push @removed, $h->{command};
+                    } else {
+                        push @keep, $h;
+                    }
+                }
+                @{ $g->{hooks} } = @keep;
+                $emptied{ Scalar::Util::refaddr($g) } = 1 unless @keep;
+            }
+            prune_empty_groups($groups, \%emptied);
+        }
+    }
+
+    my $allow = $settings->{permissions} && $settings->{permissions}{allow};
+    if (ref $allow eq 'ARRAY') {
+        my @keep;
+        for my $e (@$allow) {
+            if (is_dead_cwf_allow_entry($e)) { push @removed, $e } else { push @keep, $e }
+        }
+        @$allow = @keep;
+    }
+
+    return @removed;
+}
+
 sub merge_hooks {
     my ($settings, $entries) = @_;
     $settings->{hooks} ||= {};
@@ -274,23 +534,71 @@ sub merge_hooks {
         $settings->{hooks}{$event} ||= [];
         my $groups = $settings->{hooks}{$event};
 
-        # Existing commands across ALL groups for this event (cross-group
-        # dedupe — a command lives under exactly one group per event).
-        my %seen;
+        # SUPERSESSION (Task 239). The manifest directive is authoritative for
+        # WHICH MATCHER a CWF-owned hook is registered under, not merely for
+        # whether it is registered at all.
+        #
+        # This used to dedupe on the command alone, across all groups. That made
+        # a matcher change a silent no-op: the command was already present under
+        # its old matcher, so the widened entry was skipped and the file kept the
+        # stale matcher forever. Task 239's own fix — widening the SubagentStop
+        # matcher from one reviewer to five — could not have taken effect.
+        #
+        # So: for each entry, first drop that command from every group of this
+        # event whose matcher differs from the intended one. A CWF-owned command
+        # lives under exactly one matcher per event; the survivor is whichever
+        # the directive names.
+        # Scoped DELIBERATELY to entries that name a matcher. A matcher-less
+        # entry's placement contract is POSITIONAL — find_or_make_group puts it
+        # in $groups[0] whatever that group's matcher happens to be — so there is
+        # no "intended matcher" for it to supersede toward, and treating a
+        # mismatch as staleness would evict it from a group it legitimately
+        # shares (the rules-inject UserPromptSubmit hook does exactly this).
+        my %emptied;
+        for my $e (grep { defined $_->{matcher} } @{ $by_event{$event} }) {
+            my $cmd  = $e->{entry}{command};
+            my $want = $e->{matcher};
+            for my $g (@$groups) {
+                next unless ref($g) eq 'HASH' && ref($g->{hooks}) eq 'ARRAY';
+                next if defined $g->{matcher} && $g->{matcher} eq $want;
+                next unless @{ $g->{hooks} };
+                @{ $g->{hooks} } = grep {
+                    !(ref($_) eq 'HASH' && defined $_->{command} && $_->{command} eq $cmd)
+                } @{ $g->{hooks} };
+                $emptied{ Scalar::Util::refaddr($g) } = 1 unless @{ $g->{hooks} };
+            }
+        }
+        prune_empty_groups($groups, \%emptied);
+
+        # Existing commands, and existing (command, matcher) pairs, across ALL
+        # groups for this event. A matcher-bearing entry dedupes on the PAIR, so
+        # a matcher change is a real change rather than a skipped duplicate; a
+        # matcher-less entry keeps the original command-only dedupe, matching its
+        # positional placement contract.
+        my (%seen_cmd, %seen_pair);
         for my $g (@$groups) {
             next unless ref($g) eq 'HASH' && ref($g->{hooks}) eq 'ARRAY';
             for my $h (@{ $g->{hooks} }) {
                 next unless ref($h) eq 'HASH' && defined $h->{command};
-                $seen{ $h->{command} } = 1;
+                $seen_cmd{ $h->{command} } = 1;
+                $seen_pair{ pair_key($h->{command}, $g->{matcher}) } = 1;
             }
         }
 
         for my $e (@{ $by_event{$event} }) {
             my $cmd = $e->{entry}{command};
-            next if $seen{$cmd};
+            if (defined $e->{matcher}) {
+                my $key = pair_key($cmd, $e->{matcher});
+                next if $seen_pair{$key};
+                $seen_pair{$key} = 1;
+            }
+            else {
+                next if $seen_cmd{$cmd};
+            }
             my $group = find_or_make_group($groups, $e->{matcher});
             push @{ $group->{hooks} }, $e->{entry};
-            $seen{$cmd} = 1;
+            $seen_cmd{$cmd} = 1;
+            $seen_pair{ pair_key($cmd, $group->{matcher}) } = 1;
             $added++;
         }
     }
@@ -321,65 +629,140 @@ sub prune_dead_userpromptsubmit_matcher {
     return $before - scalar @$groups;
 }
 
-# Canonical CWF value for env.PERL5OPT. MUST stay a compile-time constant:
-# .claude/settings.json env is applied to every tool-call environment with no
-# trust-gate, so writing a non-constant / externally-sourced value here would
-# put attacker-influenceable data on the tool-call env path (FR4(e)).
-my $CANONICAL_PERL5OPT = '-CDSLA';
+# The pre-Task-204 relative rules-inject form, kept as a FROZEN constant solely so
+# prune_stale_relative_cwf_hooks can recognise and replace a legacy on-disk entry.
+# Never emit this — emit $CANONICAL_RULES_INJECT_CMD (declared below).
+my $LEGACY_RULES_INJECT_CMD = 'cat .cwf/rules-inject.txt 2>/dev/null || true';
+
+# Task 204: prune stale BARE-RELATIVE CWF hook commands so a regen re-links them to
+# the ${CLAUDE_PROJECT_DIR}/-prefixed form instead of duplicating them. merge_hooks
+# dedups by EXACT command string, so an old relative command and the new prefixed
+# command would otherwise both survive and the hook would fire twice (and the
+# relative one keeps failing-open off-root). Must run BEFORE merge_hooks.
+#
+# Ownership-by-shape, exactly like prune_dead_userpromptsubmit_matcher: match ONLY
+# by ANCHORED FULL-STRING equality against the known CWF command set — never a
+# substring on `.cwf/scripts/hooks/` (which could delete a user's deliberately-
+# relative override). The set is GATE-STATE-INDEPENDENT: the bare relative form of
+# EVERY hook in the integrity manifest (incl. the sandbox-gated R3/guard hooks a
+# prior sandbox-on install may have written) plus the frozen legacy rules-inject
+# literal. Tolerates malformed/hand-edited settings without dying (a structure it
+# cannot understand is left untouched). Returns the count pruned, for surfacing.
+sub prune_stale_relative_cwf_hooks {
+    my ($settings, $manifest) = @_;
+    return 0 unless ref $settings->{hooks} eq 'HASH';
+
+    my %stale = ($LEGACY_RULES_INJECT_CMD => 1);
+    my $scripts = (ref $manifest eq 'HASH' && ref $manifest->{scripts} eq 'HASH')
+        ? $manifest->{scripts} : {};
+    for my $key (keys %$scripts) {
+        my $entry = $scripts->{$key};
+        next unless ref $entry eq 'HASH';
+        my $path = $entry->{path};
+        next unless defined $path && !ref $path;
+        $stale{$path} = 1 if $path =~ m{^\.cwf/scripts/hooks/[^/]+$};
+    }
+
+    my $pruned = 0;
+    my $hooks  = $settings->{hooks};
+    for my $event (keys %$hooks) {
+        my $groups = $hooks->{$event};
+        next unless ref $groups eq 'ARRAY';
+        my @keep;
+        for my $g (@$groups) {
+            unless (ref $g eq 'HASH' && ref $g->{hooks} eq 'ARRAY') { push @keep, $g; next; }
+            my $before = scalar @{ $g->{hooks} };
+            @{ $g->{hooks} } = grep {
+                !( ref($_) eq 'HASH'
+                   && defined $_->{command} && !ref $_->{command}
+                   && $stale{ $_->{command} } )
+            } @{ $g->{hooks} };
+            my $after = scalar @{ $g->{hooks} };
+            $pruned += $before - $after;
+            next if $before > 0 && $after == 0;   # drop a group OUR prune emptied
+            push @keep, $g;
+        }
+        @$groups = @keep;
+        delete $hooks->{$event} unless @$groups;
+    }
+    return $pruned;
+}
 
 # Canonical CWF command for the rules-inject UserPromptSubmit hook. MUST stay a
-# compile-time constant for the same reason as $CANONICAL_PERL5OPT: a
+# compile-time constant: a
 # .claude/settings.json hook `command` is executed by Claude Code on every
 # matching event with no trust-gate, so an interpolated / externally-sourced
 # value here would put attacker-influenceable data on the tool-call command path
 # (FR4(e)). The trailing `|| true` keeps the hook a no-op when the file is absent.
-my $CANONICAL_RULES_INJECT_CMD = 'cat .cwf/rules-inject.txt 2>/dev/null || true';
+#
+# Task 204: prefixed with the literal ${CLAUDE_PROJECT_DIR}/ (single-quoted, so it
+# is emitted verbatim and the harness expands it) so the hook resolves the file
+# from any cwd — a bare relative `cat .cwf/...` fails-open silently off-root.
+my $CANONICAL_RULES_INJECT_CMD = 'cat "${CLAUDE_PROJECT_DIR}/.cwf/rules-inject.txt" 2>/dev/null || true';
 
-# Merge env.PERL5OPT into project settings: add-if-absent, warn-on-mismatch.
-# Single key, constant value — a direct check, not a list merge. Returns 1 if
-# the key was added, 0 otherwise. Warnings fire regardless of --dry-run so a
-# dry run previews drift before an update.
-sub merge_env {
+# Task 227: read-only generic-command allowlist, seeded into
+# .claude/settings.json → permissions.allow alongside the manifest-derived
+# .cwf/ helper entries. Every entry is read-only across the ENTIRE argument
+# space its glob admits (the admission criterion): no flag or subcommand
+# anywhere in the command's option space can mutate state, exec an arbitrary
+# child, or do network I/O. This MUST stay a compile-time constant for the same
+# FR4(e) reason as $CANONICAL_RULES_INJECT_CMD above — it
+# is written into settings.json with no trust-gate, so it must never be sourced
+# from probe or manifest content. See .cwf/docs/conventions/shell-hygiene.md
+# for the admission criterion and the excluded-entry rationale.
+#
+#   ls / pwd / git status / git rev-parse — read-only for every arg vector, so
+#     seeded as Bash(<cmd>:*) prefixes.
+#   git branch --show-current — seeded as an EXACT entry, never a prefix: the
+#     Bash(git branch:*) prefix would admit `git branch -D` (mutation).
+my @READ_ONLY_ALLOWLIST = (
+    'Bash(ls:*)',
+    'Bash(pwd:*)',
+    'Bash(git status:*)',
+    'Bash(git rev-parse:*)',
+    'Bash(git branch --show-current)',
+);
+
+# env.PERL5OPT, read only (Task 303.1.3). CwF used to set it to -CDSLA; it no
+# longer sets it, because init_script decodes what that flag did. Silent when
+# absent or exactly the old value. Any other value is reported for review: a
+# -M, -I or -d there loads code into every Perl run in a tool call. Never adds
+# or changes the key, so a file with no env object is left as it was. Warnings
+# fire under --dry-run too, so a dry run previews them.
+sub check_env {
     my ($settings) = @_;
     my $env = $settings->{env};
-
-    if (defined $env && ref($env) ne 'HASH') {
+    return unless defined $env;
+    if (ref($env) ne 'HASH') {
         warn "[CWF] WARN: .claude/settings.json 'env' is present but not an object; leaving it untouched\n";
-        return 0;
+        return;
     }
-    $settings->{env} = $env = {} unless defined $env;
-
     my $cur = $env->{PERL5OPT};
-    if (!defined $cur) {
-        $env->{PERL5OPT} = $CANONICAL_PERL5OPT;
-        return 1;
-    }
-    if (ref($cur) ne '') {
-        warn "[CWF] WARN: .claude/settings.json env.PERL5OPT is present but not a string; leaving it untouched\n";
-        return 0;
-    }
-    if ($cur ne $CANONICAL_PERL5OPT) {
-        warn "[CWF] WARN: .claude/settings.json env.PERL5OPT is \"$cur\"; CWF expects \"$CANONICAL_PERL5OPT\". Leaving the existing value untouched.\n";
-    }
-    return 0;
+    return if !defined $cur || (!ref $cur && $cur eq '-CDSLA');
+    my $shown = ref $cur ? 'not a string' : '"' . display($cur) . '"';
+    warn "[CWF] WARN: .claude/settings.json env.PERL5OPT is $shown. CwF no longer sets "
+       . "PERL5OPT, so review it: a -M, -I or -d value loads code into every Perl run. "
+       . "Leaving it untouched.\n";
+    return;
 }
-
 # --- Atomic write ----------------------------------------------------------
 sub atomic_write {
     my ($blob) = @_;
-    atomic_write_text($settings_path, $blob);
+    # 'preserve': .claude/settings.json is the host's file, not CwF's. A merge
+    # must not change its mode.
+    #
+    # 'preserve' refuses a symlink, and read_settings refuses one first — its
+    # `-l` test runs BEFORE the `-e` test precisely so a dangling link cannot
+    # slip past as "absent" and reach this line. That ordering is what makes
+    # this call's failure modes a subset of ones already diagnosed above, so
+    # there is nothing left here for a wrapper to translate.
+    write_bytes($settings_path, $blob, mode => 'preserve');
     return;
 }
 
 # --- Sandbox config (Task 179) ---------------------------------------------
-# Mirrors CWF::Validate::Config::_is_bool: a JSON boolean, or 0/1 from a
-# round-trip. The helper re-checks types itself — it does not assume
-# cwf-manage validate ran (the merge_env "no trust-gate" stance).
-sub _cfg_is_bool {
-    my ($v) = @_;
-    return ref($v) =~ /^JSON::PP::Boolean$/
-        || (defined $v && !ref($v) && $v =~ /^[01]$/);
-}
+# The helper re-checks types itself — it does not assume cwf-manage validate ran.
+sub _cfg_is_bool { return CWF::IO::is_json_bool($_[0]) }
 
 # Re-validate the sandbox block; die [CWF] ERROR: on any malformed field. A
 # corrupt credential boundary must surface, never silently degrade to OFF
@@ -414,13 +797,13 @@ sub validate_sandbox_block_or_die {
 }
 
 # Read the optional sandbox block. undef ⇒ feature OFF (today's behaviour):
-# config file absent (the -f guard is required — read_json_file DIES on a
+# config file absent (the -f guard is required — read_latin1_json DIES on a
 # missing file, which would regress fresh installs), or no `sandbox` block.
 # A present-but-malformed block dies (above); unparseable JSON dies inside
-# read_json_file. Returns the validated sandbox hashref otherwise.
+# read_latin1_json. Returns the validated sandbox hashref otherwise.
 sub read_sandbox_config {
     return undef unless -f $config_path && !-l $config_path;
-    my $config = read_json_file($config_path);
+    my $config = read_latin1_json($config_path);
     return undef unless ref $config eq 'HASH';
     my $s = $config->{sandbox};
     return undef unless defined $s;
@@ -430,15 +813,70 @@ sub read_sandbox_config {
     return $s;
 }
 
-# A permissions.deny entry is CWF-owned iff it is a Read(...) rule — the only
-# deny shape CWF emits (R2). In the generated settings.json the whole Read(...)
-# deny region is therefore CWF-owned (ownership-by-shape, c-design D2): user
-# Read overrides belong in settings.local.json (higher precedence, untouched).
-# Non-Read denies (e.g. Bash(curl *)) are user-owned and preserved. No sidecar,
-# no persisted provenance — removal touches only what CWF can itself re-derive.
-sub is_cwf_read_deny {
+# --- tool-check config (Task 241) ------------------------------------------
+# A NEW top-level block, with its OWN key allowlist. The existing allowlist in
+# validate_sandbox_block_or_die is sandbox-specific, so reusing it would have
+# accepted `tool-check.violation-logging` and rejected nothing that matters here.
+#
+# An unknown key is an ERROR, not a warning: this block gates a capture that
+# writes every Bash command to disk, and a typo'd key that silently reads as
+# "off" is the benign failure — but a typo'd key that silently reads as "on"
+# would be the other kind, and only an allowlist tells them apart at all.
+sub validate_tool_check_block_or_die {
+    my ($t) = @_;
+    my %allowed = map { $_ => 1 } qw(payload-capture);
+    for my $k (sort keys %$t) {
+        die "[CWF] ERROR: $config_path: unknown key tool-check.$k "
+          . '(allowed: ' . join(', ', sort keys %allowed) . ")\n"
+            unless $allowed{$k};
+        die "[CWF] ERROR: $config_path: tool-check.$k must be a boolean\n"
+            unless _cfg_is_bool($t->{$k});
+    }
+    return;
+}
+
+# Read the optional tool-check block. undef ⇒ every knob off (today's behaviour):
+# config absent, or no `tool-check` block. A present-but-malformed block dies —
+# a corrupt gate on a payload capture must surface, never silently degrade.
+sub read_tool_check_config {
+    return undef unless -f $config_path && !-l $config_path;
+    my $config = read_latin1_json($config_path);
+    return undef unless ref $config eq 'HASH';
+    my $t = $config->{'tool-check'};
+    return undef unless defined $t;
+    die "[CWF] ERROR: $config_path: tool-check must be a JSON object\n"
+        unless ref $t eq 'HASH';
+    validate_tool_check_block_or_die($t);
+    return $t;
+}
+
+# A permissions.deny entry is CWF-owned iff it is a Read(...) rule (R2), or one
+# of the privacy trust-file denies (Task 317, CWF::Privacy::TRUST_FILE_DENIES).
+# In the generated settings.json those regions are therefore CWF-owned
+# (ownership-by-shape, c-design D2): user Read overrides belong in
+# settings.local.json (higher precedence, untouched). Other denies (e.g.
+# Bash(curl *)) are user-owned and preserved. No sidecar, no persisted
+# provenance — removal touches only what CWF can itself re-derive.
+# Task 319 adds the transcript and owner-route script denies to the same set.
+# Task 322 adds the run-record denies (D6).
+my @CWF_FILE_DENIES = (@CWF::Privacy::TRUST_FILE_DENIES, @CWF::Privacy::TRANSCRIPT_DENIES,
+                       @CWF::Privacy::OWNER_SCRIPT_DENIES, CWF::Privacy::run_record_denies());
+my %TRUST_FILE_DENY = map { $_ => 1 } @CWF_FILE_DENIES;
+sub is_cwf_owned_deny {
     my ($e) = @_;
-    return defined $e && !ref $e && $e =~ /^Read\(.+\)$/;
+    return defined $e && !ref $e && ($e =~ /^Read\(.+\)$/ || $TRUST_FILE_DENY{$e});
+}
+
+# The privacy trust-file denies, written whether or not the sandbox is on: the
+# file tools are not sandboxed. reconcile_sandbox has already removed every
+# CwF-owned deny, so this adds the set back.
+sub reconcile_trust_denies {
+    my ($settings) = @_;
+    $settings->{permissions}       ||= {};
+    $settings->{permissions}{deny} ||= [];
+    my %seen = map { $_ => 1 } grep { defined && !ref } @{ $settings->{permissions}{deny} };
+    push @{ $settings->{permissions}{deny} }, grep { !$seen{$_} } @CWF_FILE_DENIES;
+    return;
 }
 
 # Authoritatively reconcile the CWF-owned sandbox region. Every run first
@@ -455,7 +893,7 @@ sub reconcile_sandbox {
     if (ref $settings->{permissions} eq 'HASH'
         && ref $settings->{permissions}{deny} eq 'ARRAY') {
         @{ $settings->{permissions}{deny} }
-            = grep { !is_cwf_read_deny($_) } @{ $settings->{permissions}{deny} };
+            = grep { !is_cwf_owned_deny($_) } @{ $settings->{permissions}{deny} };
         delete $settings->{permissions}{deny}
             unless @{ $settings->{permissions}{deny} };
     }
@@ -527,19 +965,47 @@ sub sandbox_dep_guard {
 # best-effort (absent / symlink / non-regular / unreadable → skip — mirroring
 # read_settings's -f && !-l guard), so this scan can NEVER fail install/update
 # (run_settings_merge aborts the whole run on a non-zero exit). Fires under
-# --dry-run too, like the env.PERL5OPT drift warnings. Never writes a file.
+# --dry-run too, like the env.PERL5OPT review warning. Never writes a file.
 sub warn_on_worktree_allowlist {
     for my $path ($settings_path, "$settings_dir/settings.local.json") {
         next unless -f $path && !-l $path;
-        open(my $fh, '<:raw', $path) or next;
-        my $blob = do { local $/; <$fh> };
-        close $fh;
+        my ($blob) = read_bytes($path);
         next unless defined $blob && index($blob, 'git worktree') >= 0;
         warn "[CWF] WARN: $path contains \"git worktree\"; a permission "
            . "allowlist entry such as Bash(git worktree *) can auto-approve "
            . "unguarded `git worktree remove --force`. Review and remove or "
            . "narrow it. See .cwf/docs/conventions/worktree-process.md.\n";
     }
+    return;
+}
+
+# Task 303.2: without askUserQuestionTimeout an owner question never times out.
+# With it, Claude Code tells the model to carry on, and only the
+# posttooluse-owner-question-stop hook (which this command registers) turns that
+# into a stop, so the warning says the two go together. Warn only: the owner
+# picks the value, in their own file. Claude Code (2.1.302) reads this key from
+# managed, command-line and user settings only (the user settings live in
+# CLAUDE_CONFIG_DIR when set, as cwf-active-hours finds them), or takes
+# CLAUDE_AFK_TIMEOUT_MS. Managed settings are not scanned, and the raw scan
+# does not tell a nested key from a top-level one: both are best-effort, like
+# warn_on_worktree_allowlist, so this can never fail install/update.
+sub warn_on_missing_question_timeout {
+    return if defined $ENV{CLAUDE_AFK_TIMEOUT_MS} && length $ENV{CLAUDE_AFK_TIMEOUT_MS};
+    my $dir = defined $ENV{CLAUDE_CONFIG_DIR} && length $ENV{CLAUDE_CONFIG_DIR}
+            ? $ENV{CLAUDE_CONFIG_DIR}
+            : defined $ENV{HOME} && length $ENV{HOME} ? "$ENV{HOME}/.claude" : undef;
+    return unless defined $dir;
+    # A symlinked settings file (a dotfile manager's) is followed: this only reads it.
+    my $path = "$dir/settings.json";
+    my ($blob) = -f $path ? read_bytes($path, follow => 1) : ();
+    return if defined $blob
+           && $blob =~ /"askUserQuestionTimeout"\s*:\s*"(?:60s|5m|10m)"/;
+    warn "[CWF] WARN: askUserQuestionTimeout is not set to 60s, 5m or 10m in "
+       . "$path, so a question to you never times out. You can set it there (for "
+       . "example \"askUserQuestionTimeout\": \"10m\") or with /config. A timeout "
+       . "is safe only with CwF's question-stop hook registered, which this command "
+       . "does: without it Claude carries on without your answer. While Remote "
+       . "Control is on, a question stays open whatever this setting says.\n";
     return;
 }
 
@@ -558,9 +1024,22 @@ my $planning_write_guard = ($sandbox && defined $sandbox->{'planning-write-guard
                          ? $sandbox->{'planning-write-guard'} : 'off';
 my $register_guard = ($sandbox_on && $planning_write_guard ne 'off') ? 1 : 0;
 
+# Task 241 — the payload-capture knob, in its own top-level `tool-check` block.
+# NOT gated on $sandbox_on: tool-check works with the sandbox feature off, so
+# every gate above's `$sandbox_on && <knob>` shape would make this a no-op for
+# most users. Defaults false — captured payloads routinely contain credentials.
+my $tool_check = read_tool_check_config();
+my $register_capture = ($tool_check && $tool_check->{'payload-capture'}) ? 1 : 0;
+
 my $manifest = read_manifest();
-my ($allow_entries, $hook_entries) =
-    partition_manifest($manifest, $register_r3, $register_guard);
+my ($allow_entries, $hook_entries) = partition_manifest($manifest, {
+    $R3_HOOK_PATH           => $register_r3,
+    $GUARD_HOOK_PATH        => $register_guard,
+    $CAPTURE_HOOK_PATH      => $register_capture,
+});
+# Task 227: append the read-only generic-command corpus to the manifest-derived
+# entries, so the single existing merge_allow call below adds both in one pass.
+push @$allow_entries, @READ_ONLY_ALLOWLIST;
 
 my $settings = read_settings();
 
@@ -570,21 +1049,34 @@ my $settings = read_settings();
 # partition_manifest, so it deliberately bypasses read_hook_directives — it is a
 # trusted constant, not a parsed directive (FR4(e)).
 my $pruned = prune_dead_userpromptsubmit_matcher($settings);
+# Task 204: re-link any pre-existing bare-relative CWF hook commands BEFORE
+# merge_hooks, so the prefixed forms replace (not duplicate) them.
+my $pruned_stale = prune_stale_relative_cwf_hooks($settings, $manifest);
 push @$hook_entries, {
     entry   => { type => 'command', command => $CANONICAL_RULES_INJECT_CMD },
     event   => 'UserPromptSubmit',
     matcher => undef,
 };
 
+# Prune BEFORE merging (Task 239): a renamed hook's old registration must be
+# gone before the new one is placed, or the two coexist and the harness runs a
+# command whose script no longer exists.
+my @dead_pruned = prune_dead_cwf_entries($settings);
+
 my $allow_added = merge_allow($settings, $allow_entries);
 my $hook_added  = merge_hooks($settings, $hook_entries);
-my $env_added   = merge_env($settings);
+check_env($settings);
 my $deny_paths  = reconcile_sandbox($settings, $sandbox_on, $fail_if_unavailable, @deny);
+reconcile_trust_denies($settings);
 
 sandbox_dep_guard() if $sandbox_on;
 warn_on_worktree_allowlist();
+warn_on_missing_question_timeout();
 
-my $encoder = JSON::PP->new->pretty->indent_length(2)->canonical;
+# latin1, the inverse of read_settings' non-utf8 decode: the file's own octets
+# arrive as characters <= 0xFF and go back out as those octets, while a \u
+# escape above U+00FF stays an escape. Either way $blob is bytes.
+my $encoder = JSON::PP->new->latin1->pretty->indent_length(2)->canonical;
 my $blob    = $encoder->encode($settings);
 
 my $sandbox_note = $sandbox_on
@@ -598,14 +1090,26 @@ my $migrate_note = $pruned
       . ($pruned == 1 ? 'y' : 'ies') . ')'
     : '';
 
+# One line per removed entry (Task 308), each printable by construction (the
+# prune removes only a name that passes clamp_name: see _dead_script).
+my $dead_verb  = $dry_run ? 'would remove' : 'removed';
+my $dead_lines = join '', map { "[CWF] settings: $dead_verb stale CwF permission: $_\n" } @dead_pruned;
+
+my $relink_note = $pruned_stale
+    ? " (re-linked $pruned_stale stale relative CWF hook command"
+      . ($pruned_stale == 1 ? '' : 's') . ' to ${CLAUDE_PROJECT_DIR})'
+    : '';
+
 if ($dry_run) {
     print $blob;
-    print "[CWF] settings: would add $allow_added allowlist entries, $hook_added hook entries, $env_added env keys$migrate_note (dry-run)\n";
+    print "[CWF] settings: would add $allow_added allowlist entries, $hook_added hook entries$migrate_note$relink_note (dry-run)\n";
+    print $dead_lines;
     print "$sandbox_note (dry-run)\n" if $sandbox_on;
     exit 0;
 }
 
 atomic_write($blob);
-print "[CWF] settings: added $allow_added allowlist entries, $hook_added hook entries, $env_added env keys$migrate_note\n";
+print "[CWF] settings: added $allow_added allowlist entries, $hook_added hook entries$migrate_note$relink_note\n";
+print $dead_lines;
 print "$sandbox_note\n" if $sandbox_on;
 exit 0;

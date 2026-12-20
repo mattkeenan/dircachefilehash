@@ -1,0 +1,624 @@
+#!/usr/bin/env perl
+#
+# plan-mechanical-check - Deterministic plan-review gate. Scans one plan file and
+# surfaces two defect classes the LLM plan-reviewers structurally miss:
+#
+#   1. Path check  - referenced helper/script paths that do not resolve against
+#      the main repo root. HIGH-SIGNAL when a file with the same basename exists
+#      elsewhere (a likely wrong path, the Task-150 class); ADVISORY otherwise
+#      (a new file the task will create, or a typo).
+#   2. Symbol check - symbols the plan declares for deletion (a `- **Deletes**:`
+#      line) that still have live references elsewhere in the repo (the Task-174
+#      class: a deleted constant still asserted on by two test files).
+#
+# Both scans are mechanical and language-neutral: symbol names are opaque strings
+# grepped repo-wide; path existence is a filesystem test. The helper SURFACES
+# findings for reviewer adjudication and never blocks: a clean scan, an absent
+# plan file, or an internal scan error all degrade to "0 findings, exit 0". Only
+# a resolution failure (bad args, unresolvable task/root, unwritable scratch)
+# exits 1.
+#
+# It also owns the PLAN-FAMILY RUN BOUNDARY (Task 243) - it is the one helper
+# that runs exactly once per plan-review MAP, so it opens the run: it compacts
+# the launch ledger and writes the `plan-review-run` marker the SubagentStop
+# capture hook reads. That half is NOT advisory: a missing marker silently
+# disables capture for the whole MAP, so it exits 1.
+#
+# It removes NOTHING (Task 277) — why, in
+# CWF::ArtefactHelpers::begin_review_run.
+#
+# Usage:
+#   plan-mechanical-check --task-num=NUM --plan-type=TYPE
+#   TYPE is one of requirements, design, implementation (-> b-/c-/d- plan file).
+#
+# Output:
+#   File:   <scratch>/task-<num>/plan-mechanical-check-<plan-type>.out (mode 0600)
+#           A human-readable findings report, one section per check.
+#   File:   <scratch-parent>/plan-review-run (mode 0600) - task + plan type.
+#   stdout: exactly one confirmation line -
+#           `plan-mechanical-check: wrote <N> findings to <abs-path>`.
+#   stderr: diagnostics (plan file absent, scan degradation) - never fatal.
+#
+# Exit:
+#   0 ok (including 0 findings; absent plan file; fail-open scan errors)
+#   1 resolution failure (bad args, unresolvable task/root, scratch/write
+#     failure), or a run-boundary failure (ledger compaction or marker write)
+#   3 round-limit-reached (implementation only, Task 302.4): nothing is
+#     written; no reviewer runs; the owner waives the range.
+#   4 the third-round count failed. Nothing is written; never "proceed".
+#
+use strict;
+use warnings;
+use utf8;
+use FindBin;
+use lib "$FindBin::Bin/../../lib";
+use CWF::Common qw(capture_git find_git_root scratch_dir scratch_fail_hint scratch_parent
+                   standing_requirements_path md_section path_contained $REV_RE);
+use CWF::IO qw(display init_script print_bytes read_bytes read_text write_text);
+use CWF::TaskPath qw(resolve_arg);
+use CWF::TaskState qw(review_record_masked_hash round_letter third_round_refusal);
+use CWF::ArtefactHelpers qw(begin_review_run);
+use CWF::MarkdownParser qw(extract_path_tokens cited_path);
+use List::Util qw(any);
+init_script();
+
+
+my $PROG = 'plan-mechanical-check';
+
+# A file extension, as the bare pass understands one: letter-led, so version
+# strings (`v1.1:3`) have none. Shared by $BARE_RE and the tracked-extension set.
+my $EXT_RE = qr{[A-Za-z][A-Za-z0-9]*};
+
+# A bare `name.ext:N` citation (no `/`). The caller also requires some tracked
+# file to share the extension, which excludes `host.tld:port`.
+my $BARE_RE = qr{\A[A-Za-z0-9_][A-Za-z0-9_.+~-]*\.(?<ext>$EXT_RE):[0-9]+(?:-[0-9]+)?\z};
+
+# --plan-type allowlist -> the plan file it scans. Validated before any use.
+my %PLAN_FILE = (
+    requirements   => 'b-requirements-plan.md',
+    design         => 'c-design-plan.md',
+    implementation => 'd-implementation-plan.md',
+);
+
+# ---------------------------------------------------------------------------
+# CLI parsing
+# ---------------------------------------------------------------------------
+my %opt = (task_num => undef, task_path => undef, plan_type => undef);
+for my $arg (@ARGV) {
+    if    ($arg =~ /\A--task-num=(.*)\z/s)   { $opt{task_num}  = $1 }
+    elsif ($arg =~ /\A--task-path=(.*)\z/s)  { $opt{task_path} = $1 }
+    elsif ($arg =~ /\A--plan-type=(.+)\z/)   { $opt{plan_type} = $1 }
+    elsif ($arg eq '--help' || $arg eq '-h') { print_usage(); exit 0 }
+    else { warn "$PROG: unknown argument: $arg\n"; exit 1 }
+}
+
+unless (defined $opt{plan_type} && $PLAN_FILE{$opt{plan_type}}) {
+    my $got = defined $opt{plan_type} ? "'$opt{plan_type}'" : '(missing)';
+    warn "$PROG: invalid --plan-type $got (expected one of: "
+       . join(', ', sort keys %PLAN_FILE) . ")\n";
+    exit 1;
+}
+
+# ---------------------------------------------------------------------------
+# Resolve the main repo root (worktree-safe) and the task directory.
+# Task dir unresolvable -> exit 1 (resolution failure).
+# Task dir resolves but the specific plan file is absent (phase not reached
+# yet) -> exit 0 with 0 findings (fail-open).
+# ---------------------------------------------------------------------------
+my $ROOT = find_git_root();
+unless (defined $ROOT && length $ROOT) {
+    warn "$PROG: cannot resolve git repository root\n";
+    exit 1;
+}
+$ROOT =~ s{/+$}{};
+
+# Resolve the identifier (any accepted form) to the canonical task. The reason
+# is input-free; a resolved task supplies both the canonical num (scratch/filename
+# component, path-injection guard) and the directory to scan.
+my ($task, $rerr) = resolve_arg($opt{task_num}, $opt{task_path}, undef);
+unless ($task && $task->{full_path}) {
+    warn "$PROG: cannot resolve task identifier: $rerr\n";
+    exit 1;
+}
+my $resolved_num = $task->{num};
+
+# Repo-relative task dir (for the symbol-check self-exclusion pathspec).
+(my $task_rel = $task->{full_path}) =~ s{^\Q$ROOT\E/}{};
+$task_rel =~ s{/+$}{};
+
+my $plan_file = "$task->{full_path}/$PLAN_FILE{$opt{plan_type}}";
+
+# The task's format version (Task 302.6), read before anything is written: a
+# version that cannot be read refuses with its class, never "keeps no rounds".
+my ($format_version, $round_letter);
+unless (eval { $format_version = CWF::TaskPath::detect_format($task->{full_path});
+               $round_letter = round_letter('plan', $opt{plan_type}, $task->{full_path}); 1 }) {
+    warn "$PROG: " . CWF::TaskPath::trap_format_version($@) . "\n";
+    exit 1;
+}
+# In v2.2 the producer owns every round (D2): this helper keeps the scan, and
+# its run boundary, rev, masked and round stop are the v2.1 path only.
+my $scan_only = CWF::TaskState::shared_rounds($format_version);
+
+# ---------------------------------------------------------------------------
+# The third-round stop (Task 302.4, parent c- D-J), implementation plans only:
+# before any write, so a stopped run opens no round and leaves no marker.
+# Exit 3: the round limit is reached.
+# Exit 4: the rounds could not be counted. Neither is exit 1, whose meaning in
+# plan-review.md step 0a is "proceed with the MAP".
+# ---------------------------------------------------------------------------
+if (defined $round_letter && !$scan_only) {
+    my ($class, $detail) = third_round_refusal($task->{full_path}, 'plan', $round_letter, $plan_file);
+    if (defined $class && $class eq 'count-failed') {
+        warn "$PROG: round count failed ($detail->{cause}); no review round is opened."
+           . " Put this to the owner.\n";
+        exit 4;
+    }
+    if (defined $class) {
+        warn "$PROG: $class: " . CWF::TaskState::round_limit_text($class, $detail);
+        exit($class eq 'round-limit-invalid' ? 4 : 3);
+    }
+}
+
+my @findings;
+if (-f $plan_file) {
+    my $text = read_file($plan_file);
+    if (defined $text) {
+        push @findings, path_check($text);
+        push @findings, symbol_check($text, $task_rel);
+    }
+    push @findings, standing_requirements_check($plan_file)
+        if $opt{plan_type} eq 'requirements';
+} else {
+    warn "$PROG: plan file $plan_file not present; nothing to check\n";
+}
+
+# ---------------------------------------------------------------------------
+# Write the findings report to the per-task scratch dir.
+# ---------------------------------------------------------------------------
+my ($scratch, $kind) = scratch_dir($resolved_num);
+unless (defined $scratch) {
+    my $hint = scratch_fail_hint($kind);
+    warn "$PROG: cannot resolve scratch dir (${\($kind // 'unknown')})"
+       . ($hint ? ": $hint" : '') . "\n";
+    exit 1;
+}
+my $out = "$scratch/plan-mechanical-check-$opt{plan_type}.out";
+# write_text encodes once: findings carry repo-derived text (paths, symbols,
+# and since Task 260 the requirements-check message), any of which can be
+# non-ASCII.
+eval { write_text($out, render(\@findings), mode => 0600); 1 } or do {
+    warn "$PROG: cannot write $out: $@";
+    exit 1;
+};
+
+# --- Plan-family run boundary (Task 243) ------------------------------------
+# This helper is the one thing that runs exactly once per plan-review MAP, so it
+# owns the run boundary for the plan family — the same role
+# security-review-changeset plays for the changeset family. Two jobs:
+#
+#   1. Sweep the previous run's reports for THIS plan type. Without it, a
+#      reviewer that fails to produce a report leaves the prior run's file in
+#      place and the reconciliation reads a stale success as a fresh one.
+#   2. Write the plan run marker naming this task and plan type, so the
+#      SubagentStop capture hook can derive its write target. The hook sees only
+#      the stop payload — no task number, no phase — so something must record
+#      them.
+#
+# A SEPARATE marker file from the changeset family's, not a shared one: the two
+# name different phases, and one file would let whichever MAP ran last retarget
+# the other's reports.
+#
+# The failure posture differs from the scan above, and deliberately. The scan is
+# advisory and degrades to "0 findings"; the run boundary is not, because a
+# missing marker silently disables capture for the whole MAP. It therefore
+# exits 1, as the changeset owner does.
+#
+# Both jobs — plus compacting the shared launch ledger, and minting the run id
+# that gives the marker an identity and a lifetime — now live in
+# CWF::ArtefactHelpers::begin_review_run (Task 273), which
+# security-review-changeset also calls. The two copies of this block were
+# near-identical. Since Task 277 it removes no reports at all, and this family
+# names nothing in `extra_sweep`, so for this caller the boundary is marker and
+# ledger only.
+unless ($scan_only) {
+    # The identity of the bytes the plan reviewers are about to read. The plan
+    # file is routinely UNCOMMITTED at this point — the round reviews a working
+    # copy — so the identity has to be `hash-object` over the file itself, not a
+    # commit sha. Recorded here so review-report-preserve names the round's
+    # directory after what was actually reviewed rather than re-deriving it from
+    # a file that may have been edited in between.
+    my $rev;
+    if (-f $plan_file) {
+        # List context (A9): a spawn failure leaves no identity, as it did
+        # when the scalar form returned '', rather than dying the helper.
+        my ($out) = capture_git({ stderr => 'discard' }, 'hash-object', '--', $plan_file);
+        chomp $out if defined $out;
+        # $REV_RE imported, not respelled — one definition of what a
+        # reviewed-bytes identity is, in the file that also composes the run key
+        # from it.
+        $rev = $out if defined $out && $out =~ $REV_RE;
+    }
+    # The masked plan identity (Task 302.2): the plan file with its review
+    # record removed, which the plan round record transcribes and the `d-` gate
+    # later compares against. Only for a plan type that carries a round record,
+    # by round_letter — the table review-report-preserve reads too. Bytes as they
+    # are on disk, through the same mask function that gate calls. An unreadable
+    # file records none, and the round writer then refuses `masked-absent` rather
+    # than inventing one; the cause is warned here, the one place that knows it.
+    my $masked;
+    if (defined(my $letter = $round_letter)) {
+        my ($octets, $why, undef, $detail) = read_bytes($plan_file);
+        if (defined $octets) {
+            $masked = review_record_masked_hash($octets, $letter, $resolved_num);
+        }
+        elsif ($why ne 'absent') {          # an absent file was warned above
+            warn "$PROG: cannot compute the masked plan identity (" . ($detail // $why)
+               . "); the round record will refuse masked-absent\n";
+        }
+    }
+    my ($run, $err) = begin_review_run(
+        family  => 'plan',
+        task    => $resolved_num,
+        phase   => $opt{plan_type},
+        scratch => $scratch,
+        (defined $rev ? (rev => $rev) : ()),
+        (defined $masked ? (masked => $masked) : ()),
+    );
+    if (defined $err) {
+        warn "$PROG: run boundary failed: $err\n";
+        exit 1;
+    }
+    warn "$PROG: --plan-type '$opt{plan_type}' launches no plan-review MAP; "
+       . "no run marker written\n"
+        unless defined $run;
+}
+
+print_bytes("$PROG: wrote " . scalar(@findings) . " findings to $out\n");
+exit 0;
+
+# ===========================================================================
+# Subroutines
+# ===========================================================================
+
+sub print_usage {
+    print <<"USAGE";
+Usage: $PROG --task-num=NUM --plan-type=TYPE
+
+Scans one plan file and surfaces broken referenced paths and declared symbol
+deletions that still have live references. Designed to be run by the plan-review
+skill - invoke exactly as shown, with no surrounding boilerplate.
+
+Options:
+  --task-num=ID     REQUIRED (or --task-path=ID). Any task-id (glossary):
+                    task-num (1, 1.2), slug, branch, or task-path.
+  --task-path=ID    Synonym for --task-num (takes any task-id); if both are
+                    given they must resolve to the same task.
+  --plan-type=TYPE  REQUIRED. One of: requirements, design, implementation
+                    (selects the b-/c-/d- plan file to scan).
+  --help            Show this message.
+
+Output:
+  Writes findings to
+    <scratch>/task-<num>/plan-mechanical-check-<plan-type>.out
+  and prints one confirmation line to stdout:
+    $PROG: wrote <N> findings to <abs-path>
+
+Exit codes:
+  0  Scanned (N may be 0). Absent plan file / scan errors are fail-open.
+  1  Resolution failure (bad args, unresolvable task/root, scratch/write failure).
+  3  implementation: a third review round needs the owner's choice (waive or
+     re-review). Nothing is written; no reviewer runs.
+  4  implementation: the review rounds could not be counted. Nothing is
+     written; never read as proceed.
+USAGE
+}
+
+# Slurp a UTF-8 text file; undef (with a diagnostic) on failure (fail-open).
+sub read_file {
+    my ($path) = @_;
+    my ($text, $why, undef, $detail) = read_text($path);
+    warn "$PROG: cannot read " . display($path) . ": $why ($detail)\n" unless defined $text;
+    return $text;
+}
+
+# ---------------------------------------------------------------------------
+# Path check
+# ---------------------------------------------------------------------------
+# Extract backtick-quoted path citations and classify each one whose cited path
+# (anchor and `:line` suffix removed — CWF::MarkdownParser::cited_path) does not
+# resolve against the repo root. A second pass checks bare `name.ext:N`
+# shorthand, which the shared extractor deliberately refuses (it has no `/`).
+# One dedup set, keyed on the cited path, covers both passes.
+sub path_check {
+    my ($text) = @_;
+    my @out;
+    my %reported;
+
+    my $index = basename_index();   # basename => [paths]; undef if unavailable
+
+    for my $tok (extract_path_tokens($text)) {
+        my $c = cited_path($tok);
+        next unless length $c;
+        if (out_of_tree($c) || out_of_tree($tok)
+            || escapes_via_symlink($c) || escapes_via_symlink($tok)) {
+            next if $reported{$c}++;
+            push @out, {
+                kind => 'path-advisory',
+                text => "referenced path `$tok` is not a path inside the repository "
+                      . "- not checked.",
+            };
+            next;
+        }
+        # Literal first: a filename can genuinely end in `:<digits>`.
+        next if -e "$ROOT/$tok" || -e "$ROOT/$c";
+        next if $reported{$c}++;
+
+        my ($base) = ($c =~ s{/+\z}{}r) =~ m{([^/]+)\z};
+        my $hits = $index && defined $base ? $index->{$base} : undef;
+        # Only an unambiguous basename names a target; with several, any one
+        # named would be arbitrary.
+        if ($hits && @$hits == 1) {
+            push @out, {
+                kind => 'path-high',
+                text => "referenced path `$tok` does not exist, but a file with "
+                      . "the same name exists at `$hits->[0]` - likely a "
+                      . "wrong path.",
+            };
+        } else {
+            push @out, advisory_missing($tok);
+        }
+    }
+
+    # Bare pass. Skipped without an index: an empty one would report every
+    # shorthand citation as missing.
+    if ($index) {
+        # `.+` before the last dot: a dotfile (`.gitignore`) or `Makefile` has no
+        # extension.
+        my %ext = map { /\A.+\.($EXT_RE)\z/s ? ($1 => 1) : () } keys %$index;
+        # Same span walk as CWF::MarkdownParser::extract_path_tokens; only the
+        # admission predicate differs.
+        while ($text =~ /`([^`]+)`/g) {
+            my $t = $1;
+            next if $t =~ m{/};
+            next unless $t =~ $BARE_RE && $ext{ $+{ext} };
+            my $c = cited_path($t);
+            next if $index->{$c} || $reported{$c}++;
+            push @out, advisory_missing($t);
+        }
+    }
+    return @out;
+}
+
+sub advisory_missing {
+    my ($tok) = @_;
+    return {
+        kind => 'path-advisory',
+        text => "referenced path `$tok` does not exist - confirm it is a "
+              . "new file this task creates, not a typo.",
+    };
+}
+
+# A citation that could leave the tree is reported, never probed: following `..`
+# would reveal whether a file outside the repository exists. Deliberately
+# narrower than plan-round-resolve's source_path_refusal, which is a gate: a `.`
+# segment and a trailing `/` cannot leave the tree and are ordinary citations
+# (`./t/x.sh`, `implementation-guide/`). Lexical; escapes_via_symlink covers the
+# rest (Task 298, NFR4).
+sub out_of_tree {
+    my ($p) = @_;
+    my $dotdot   = any { $_ eq '..' } split m{/}, $p;
+    my $interior = $p =~ m{[^/]//};
+    return $dotdot || $interior;
+}
+
+# True when a prefix of $p is a symlink resolving outside the repository — any
+# working-tree symlink, tracked or not. Walked component by component with
+# lstat, so nothing past an escaping link is ever touched, and a dangling link
+# counts as escaping (path_contained cannot resolve it), so an existing and a
+# missing outside target get the same finding. Stops at the first missing
+# component: nothing beyond it exists to follow.
+sub escapes_via_symlink {
+    my ($p) = @_;
+    my $prefix = '';
+    for my $seg (grep { length } split m{/}, $p) {
+        $prefix = length $prefix ? "$prefix/$seg" : $seg;
+        my $abs = "$ROOT/$prefix";
+        lstat $abs or return 0;
+        next unless -l _;
+        return 1 unless path_contained($abs, $ROOT);
+    }
+    return 0;
+}
+
+# extract_path_tokens now lives in CWF::MarkdownParser (Task 270), which gained a
+# second caller in plan-round-resolve. Imported above; the behaviour is
+# unchanged, and t/plan-mechanical-check.t is what says so.
+
+# basename => [repo-relative tracked paths], from `git ls-files -z`. A bare
+# return when the listing is unavailable, so callers can tell "no such basename"
+# from "no index".
+sub basename_index {
+    my ($blob, $exit, $detail) = capture_git({ stderr => 'inherit' }, 'ls-files', '-z');
+    warn "$PROG: cannot run git ls-files" . (defined $detail ? ": $detail" : '') . "\n" if $exit == -1;
+    return unless $exit == 0 && defined $blob;
+    my %index;
+    for my $path (split /\0/, $blob) {
+        next unless length $path;
+        my ($base) = $path =~ m{([^/]+)\z};
+        push @{ $index{$base} }, $path if defined $base && length $base;
+    }
+    return \%index;
+}
+
+# ---------------------------------------------------------------------------
+# Symbol check
+# ---------------------------------------------------------------------------
+# Read the declared `- **Deletes**:` line and report each symbol that still has
+# references outside the task's own directory.
+sub symbol_check {
+    my ($text, $task_rel) = @_;
+    my @out;
+
+    my @symbols = read_deletes($text);
+    return @out unless @symbols;
+
+    for my $sym (@symbols) {
+        my @pathspec = ('--');
+        push @pathspec, ":!$task_rel" if length $task_rel;
+
+        # -e pins the pattern and -- terminates options, so a symbol starting
+        # with '-' is a search term, never a git option. -c -z -> `path\0count`
+        # records (NUL-safe even for a newline in a path).
+        my ($blob, $exit, $detail) = capture_git({ stderr => 'inherit' },
+            'grep', '-c', '-z', '-w', '-F', '-e', $sym, @pathspec);
+
+        warn "$PROG: cannot run git grep" . (defined $detail ? ": $detail" : '') . "\n"
+            if $exit == -1;
+        next if $exit == 1;           # zero matches -> safe to delete
+        next if $exit != 0;           # >=2: real git error -> fail-open
+        next unless defined $blob;
+
+        my @refs;
+        while ($blob =~ /\G(.*?)\0(\d+)\n/sg) {
+            push @refs, "$1 ($2)";
+        }
+        next unless @refs;
+
+        push @out, {
+            kind => 'symbol',
+            text => "symbol `$sym` is declared for deletion but is still "
+                  . "referenced in: " . join(', ', @refs) . ".",
+        };
+    }
+    return @out;
+}
+
+# Parse the `- **Deletes**: a, b, c` line (mirrors best-practice-resolve's Tags).
+sub read_deletes {
+    my ($text) = @_;
+    for my $line (split /\n/, $text) {
+        next unless $line =~ /^- \*\*Deletes\*\*:\s*(.+?)\s*$/;
+        return grep { length } map { s/^\s+|\s+$//gr } split /,/, $1;
+    }
+    return ();
+}
+
+# ---------------------------------------------------------------------------
+# The standing requirements a task's b-file carries must be the project's, not
+# a task-local rewrite of them (CWF Task 260). Compares the b-file's
+# `## Standing Requirements` section against the resolved convention's.
+#
+# Both sides come from CWF::Common::md_section, so the splice that WROTE the
+# block and this check that READS it cannot disagree about what the section is.
+#
+# This is a finding, never a gate: it goes through the same @findings/render
+# path as the others, and the helper's contract is unchanged — findings are a
+# net, not a proof, and it never blocks.
+# ---------------------------------------------------------------------------
+sub standing_requirements_check {
+    my ($plan_file) = @_;
+
+    my $title      = 'Standing Requirements';
+    my $convention = standing_requirements_path("$ROOT/.cwf");
+
+    my ($berr, $btext) = md_section($plan_file, $title);
+
+    # The bound is the HEADING'S OWN PRESENCE, not a template-version stamp.
+    # Scoping to plan_type == requirements is not sufficient: a b-file written
+    # before this change is itself a requirements target with no block. Treating
+    # its absence as a finding would misfire on every in-flight task, and on
+    # every task straddling a CwF upgrade in an installed project.
+    #
+    # The cost, named rather than hidden: this cannot distinguish a pre-change
+    # file from one whose section was deleted outright. A reworded or gutted
+    # section IS caught; whole-section deletion is not. The changeset diff is the
+    # remaining control, where the deletion shows as removed lines.
+    return () if defined $berr && $berr eq 'nomatch';
+
+    # Silence is never the answer to a failure. The naive reading of
+    # "heading absent => not a finding" would report a READ FAILURE as clean.
+    if (defined $berr && $berr eq 'readfail') {
+        return { kind => 'requirements-high',
+                 text => "standing requirements: cannot read '$title' from the "
+                       . "requirements plan (reader failed); the comparison did "
+                       . "not run" };
+    }
+    if (defined $berr && $berr eq 'multiple') {
+        return { kind => 'requirements-high',
+                 text => "standing requirements: the requirements plan has more "
+                       . "than one '## $title' section, so the comparison has no "
+                       . "well-defined left side" };
+    }
+    if (defined $berr && $berr eq 'empty') {
+        return { kind => 'requirements-high',
+                 text => "standing requirements: the requirements plan's "
+                       . "'## $title' section is present but its body is empty" };
+    }
+    return { kind => 'requirements-high',
+             text => "standing requirements: cannot extract '$title' from the "
+                   . "requirements plan ($berr)" }
+        if defined $berr;
+
+    my ($cerr, $ctext) = md_section($convention, $title);
+    if (defined $cerr) {
+        # A missing, unreadable, empty or doubled convention is never normal:
+        # it is the definition of the four going absent, not a task-side edit.
+        return { kind => 'requirements-high',
+                 text => "standing requirements: cannot obtain the project "
+                       . "definition from $convention ($cerr); the comparison "
+                       . "did not run" };
+    }
+
+    return () if $btext eq $ctext;
+
+    # The finding reports the FACT of deviation and never quotes the deviating
+    # text at all. The left side is an author-editable file and the subversion
+    # this guards against is instruction-shaped prose; a finding quoting it
+    # verbatim would hand that text to every reviewer adjudicating the finding,
+    # under a TOOLING byline — making the check the delivery mechanism for the
+    # payload it detects. State the shape of the difference, and stop.
+    #
+    # No echo, and therefore no normaliser. plan-mechanical-check's existing
+    # echoes are safe only because their tokens are path-shaped by construction
+    # (extract_path_tokens); free prose is not, which is why the answer here is
+    # to emit none rather than to sanitise it.
+    my $bn = () = $btext =~ /\n/g;
+    my $cn = () = $ctext =~ /\n/g;
+    return { kind => 'requirements-high',
+             text => "standing requirements: the requirements plan's '## $title' "
+                   . "section differs from the project definition in "
+                   . "$convention ($bn lines vs $cn). The block belongs to the "
+                   . "project: to change it everywhere, edit that file. Note "
+                   . "that a CwF upgrade revising the shipped text also fires "
+                   . "this on b-files written before the upgrade — check that "
+                   . "file's last change before treating it as a task-side edit." };
+}
+
+# ---------------------------------------------------------------------------
+# Render the findings report.
+# ---------------------------------------------------------------------------
+sub render {
+    my ($findings) = @_;
+    my $body = "# plan-mechanical-check findings for task $resolved_num"
+             . " ($opt{plan_type} plan)\n\n";
+
+    unless (@$findings) {
+        $body .= "(no mechanical findings)\n";
+        return $body;
+    }
+
+    $body .= "These are mechanical, deterministic findings for reviewer "
+           . "adjudication - a net, not a proof. A 'high-signal' path finding "
+           . "is a likely typo; an 'advisory' one may simply be a new file. A "
+           . "symbol finding lists live references to a symbol slated for "
+           . "deletion. A 'requirements-high' finding is a difference between "
+           . "the task's standing-requirements block and the project "
+           . "definition, or a failure to compare the two at all — it names "
+           . "the deviation and deliberately quotes none of the text.\n\n";
+
+    for my $f (@$findings) {
+        $body .= "- [$f->{kind}] $f->{text}\n";
+    }
+    return $body;
+}

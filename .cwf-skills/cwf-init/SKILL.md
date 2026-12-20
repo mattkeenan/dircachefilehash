@@ -49,7 +49,11 @@ chmod "$PERMS" .cwf/scripts/cwf-manage
 ### 2. Generate Project Configuration
 - Create `implementation-guide/cwf-project.json` from template
 - Set `project-name` from the git remote or directory name
-- Fill the `task-tracking` block (GitHub issues by default) and the `source-management.branch-naming-convention`
+- Fill the `task-tracking` block (GitHub issues by default)
+- Seed `versioning.major_minor`: if this step created the config in this run, run
+  `.cwf/scripts/command-helpers/cwf-version-seed --fresh`; if the config already existed,
+  run it with no flag (it keeps or reports, and writes nothing). Relay its stdout line.
+  If it exits non-zero, **abort `/cwf-init`** and relay its output verbatim, as step 1a does.
 
 ### 3. Create Navigation
 - Generate `implementation-guide/README.md` with navigation index
@@ -60,15 +64,16 @@ chmod "$PERMS" .cwf/scripts/cwf-manage
   ```markdown
   <!-- CWF-PREAMBLE-START -->
   > **CWF (Coding with Files) is installed in this project.**
-  > - Invoke CWF workflow steps using the `Skill` tool (e.g. `Skill("cwf-task-plan")`). Do not manually read or follow SKILL.md instructions directly.
-  > - All workflow steps are mandatory. If a step is genuinely inapplicable, mark it `Skipped` via the workflow process — do not silently omit it.
+  > - Invoke CwF phases using the `Skill` tool (e.g. `Skill("cwf-task-plan")`). Do not manually read or follow SKILL.md instructions directly.
+  > - All phases are mandatory. If a phase is genuinely inapplicable, mark it `Skipped` via the workflow process — do not silently omit it.
   <!-- CWF-PREAMBLE-END -->
   ```
 - Content **between** the sentinels is owned by CWF and will be overwritten on update. User notes belong outside the markers.
 - This step is now a no-op at the LLM level — the apply helper handles it. Continue to step 5.
 
-### 5. Configure .gitignore
-- The `.gitignore` entries (`.cwf/task-stack`, `.cwf/.update.lock`) are owned by the `gitignore-entries` artefact and applied by step 6b-apply below. No manual action needed at this step.
+### 5. Configure .gitignore and .gitattributes
+- The `.gitignore` entries (`.cwf/task-stack`, its lock `.cwf/task-stack.lock`, `.cwf/.update.lock`) are owned by the `gitignore-entries` artefact and applied by step 6b-apply below. No manual action needed at this step. The task stack's rule is stated in `.cwf/docs/context/state-tracking.md` § "The Task Stack".
+- The `.gitattributes` entry (`<base-path>/** text=auto eol=lf`) is owned by the `gitattributes-entries` artefact and applied by the same step. `<base-path>` is derived at apply time from `directory-structure.base-path`, and read from the project root: a valid value is used; a rejected value writes **no entry at all**, with a warning; an absent or empty value, or a `cwf-project.json` that is missing or unusable, writes `implementation-guide/** text=auto eol=lf` (unusable also warns). No repo-root `*` rule is inserted, and an existing one is never modified. No manual action needed at this step.
 
 ### 6. Register Skill Permissions
 - List available CWF skills: `ls .claude/skills/cwf-*/`
@@ -77,7 +82,7 @@ chmod "$PERMS" .cwf/scripts/cwf-manage
 - Read existing `.claude/settings.json` if present; use `{"permissions":{"allow":[]}}` if absent
 - Add each missing `Skill(cwf-<name>)` entry to `permissions.allow` — skip any already present
 - Write back valid JSON to `.claude/settings.json`
-- **Note**: This is the project-level `.claude/settings.json` (at git root). CWF-required env vars (`PERL5OPT`) are merged into the same file by step 6d.
+- **Note**: This is the project-level `.claude/settings.json` (at git root). Step 6d merges the Bash allowlist and hooks into the same file.
 
 ### 6b-apply. Apply CWF Artefacts (Bootstrap)
 
@@ -91,10 +96,12 @@ GIT_ROOT="$(cd "$(dirname "$(git rev-parse --path-format=absolute --git-common-d
 ```
 
 This installs (or refreshes) every non-script artefact CWF ships:
-- `.gitignore` entries (`.cwf/task-stack`, `.cwf/.update.lock`)
+- `.gitignore` entries (`.cwf/task-stack`, `.cwf/task-stack.lock`, `.cwf/.update.lock`)
 - `.cwf-rules/cwf-*.md` (rule bundle)
 - CLAUDE.md preamble (wrapped in sentinels per step 4)
 - `.claude/rules/cwf-*.md` symlinks → `.cwf-rules/`
+- git hooks: `core.hooksPath=.githooks` and the dispatcher stubs, with existing hooks
+  moved to slot 50 (see INSTALL.md, "4. Git hooks"; a skip is a warning, not a failure)
 
 **Hard ordering**: this step MUST run before step 6d. Step 6d registers the
 rules-inject `UserPromptSubmit` hook whose command
@@ -126,18 +133,38 @@ Run, using the Bash tool:
 - If exit code is 0, continue. Relay the helper's stdout summary verbatim. `[CWF] WARN:` lines on stderr (e.g. a manifest entry references a file that is not on disk) are logged and tolerated — partial coverage is acceptable.
 - If exit code is non-zero **or** stderr contains any `[CWF] ERROR:` line, **abort `/cwf-init`**: relay stdout/stderr to the user verbatim and append: `[CWF] /cwf-init aborted: cwf-claude-settings-merge failed; resolve the error above and re-run /cwf-init.` Do not proceed.
 
-### 7. PERL5OPT (no user action)
-- `env.PERL5OPT=-CDSLA` is merged into the project-level `.claude/settings.json`
-  automatically by step 6d (`cwf-claude-settings-merge`) and committed by step 8.
-  No manual edit of your global user settings is needed — keeping the setting
-  project-scoped avoids clashes between multiple CWF installs on one machine.
-- This enables Unicode handling (including `@ARGV` decoding) in Perl helper
-  scripts. Restart Claude Code after init so the session picks up the new env var.
+### 7. Unicode (no user action)
+- CwF's Perl helpers decode their own standard streams and `@ARGV`
+  (`CWF::IO::init_script`), so no environment setting is needed.
+- If step 6d warned about `env.PERL5OPT`, relay the warning: the user should
+  review that value, since a `-M`, `-I` or `-d` in it loads code into every Perl run.
+
+### 7b. Offer the Bash tool-check (opt-in, default decline)
+
+The Bash tool-check hook is registered (step 6d) but ships **inert** — no rules,
+a strict no-op. Offer to seed a small regex-only starter set that nudges the
+agent away from commands which trip Claude Code's own permission prompts (e.g.
+`sed -n 'X,Yp'`, `cat file | grep`, `find … -exec`).
+
+- Show the user this one-line summary and **ask them to confirm**. The default,
+  on any non-affirmative or unclear answer, is **decline** (leave it inert).
+- **On decline**: do nothing — continue to step 8. Nothing is written.
+- **On accept**, run, using the Bash tool:
+  ```bash
+  .cwf/scripts/command-helpers/tool-check-seed seed
+  ```
+  Relay its stdout verbatim (it writes `{root}/.cwf/tool-check/bash/settings.json`
+  and echoes the effective state). This checked-in file is a normal tracked
+  file; it is staged by the step-8 `git add` below. Turning it off later is
+  `/cwf-config tool-check off` (project-local, gitignored).
+- Non-fatal: a helper failure here must NOT abort `/cwf-init`. Relay the error
+  and continue to step 8 with tool-check left inert.
 
 ### 8. Commit Init Output
-- Stage all files created or modified by init:
+- Stage all files created or modified by init (include the tool-check settings
+  file if step 7b seeded it — it lives under `.cwf/tool-check/bash/`):
   ```bash
-  git add implementation-guide/ .gitignore CLAUDE.md .claude/settings.json .claude/rules/
+  git add implementation-guide/ .gitignore CLAUDE.md .claude/settings.json .claude/rules/ .cwf/tool-check/
   ```
 - Create the init commit now:
   ```bash
@@ -158,5 +185,4 @@ Run, using the Bash tool:
 - [ ] CWF artefacts applied via `cwf-apply-artefacts --bootstrap-init` (gitignore entries, .cwf-rules/, CLAUDE.md preamble, .claude/rules/ symlinks)
 - [ ] Rule re-injection hook configured in `.claude/settings.json`
 - [ ] Bash allowlist + Stop hooks registered via `cwf-claude-settings-merge`
-- [ ] PERL5OPT merged into project `.claude/settings.json` via `cwf-claude-settings-merge` (step 6d)
 - [ ] Init commit created (mandatory — do not begin task work without it)

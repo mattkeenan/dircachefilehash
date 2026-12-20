@@ -2,14 +2,26 @@
 **Task**: {{taskNum}} ({{taskType}})
 
 ## Task Reference
-- **Task ID**: {{taskId}}
+- **Tracker ID**: {{trackerId}}
 - **Task URL**: {{taskUrl}}
 - **Parent Task**: {{parentTask}}
 - **Branch**: {{branchName}}
-- **Template Version**: 2.1
+- **Template Version**: 2.2
 
 ## Goal
 Define functional and non-functional specifications for {{description}}.
+
+## Standing Requirements
+<!-- ANCHOR. This entire section — heading included — is replaced at task creation by
+     template-copier-v2.1 with the ## Standing Requirements section of
+     .cwf/docs/conventions/standing-requirements.md.
+     Do not delete this section: task creation FAILS if the anchor is absent, rather
+     than emitting a requirements file with no standing requirements.
+     To change the standing requirements, edit the convention file, not this. -->
+
+## Trade-offs
+<!-- See `requirements.md`, "Trade-off statement". -->
+<which standing requirements this task's requirements trade against which, roughly by how much; any task-specific weighting factors, with their reason>
 
 ## Functional Requirements
 ### Core Features
@@ -70,7 +82,7 @@ Review these signals to determine if this task should be broken into subtasks:
 **Next Action**: {{nextAction}}
 **Blockers**: None identified
 
-**See `.cwf/docs/workflow/workflow-steps.md#status-values` for valid status values**
+**See `.cwf/docs/workflow/phases.md#status-values` for valid status values**
 
 ## Actual Results
 *To be filled upon completion*

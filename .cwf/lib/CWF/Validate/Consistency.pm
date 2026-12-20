@@ -10,6 +10,11 @@ package CWF::Validate::Consistency;
 #   - a task in a terminal status has no descendant still active (the
 #     parent/child completeness asymmetry)
 #
+# A directory it cannot read, the task root included, is SKIPPED and yields no
+# violation from this module (Task 289.4). CWF::Validate::Workflow is the one
+# reporter of an unreadable directory, so a caller must run both: alone, this
+# module reads an unreadable tree as a clean one. cwf-manage validate does.
+#
 # Usage:
 #   use CWF::Validate::Consistency qw(validate);
 #   my @violations = validate($git_root);
@@ -19,9 +24,13 @@ use strict;
 use warnings;
 use utf8;
 use Exporter 'import';
+use CWF::Common qw(capture_git);
 use CWF::MarkdownParser qw(extract_field);
 use CWF::TaskState qw(status_get);
-use CWF::TaskPath qw(get_parent get_depth parse_dirname version_compare);
+use CWF::TaskPath qw(get_parent get_depth version_compare
+                     resolve_task_root walk_task_tree);
+use CWF::TaskLayout ();
+use CWF::WorkflowFiles ();
 
 our @EXPORT_OK = qw(validate);
 
@@ -41,58 +50,34 @@ sub _is_ancestor {
     return 0;
 }
 
-# Build a node record for one task directory. Scans its direct .md files for the
-# recorded branch (first **Branch**), activity (any recognised non-terminal
+# Build a node record for one walker node. Scans its direct .md files (the
+# walker's `files`: regular files only, so a symlinked one is never read) for
+# the recorded branch (first **Branch**), activity (any recognised non-terminal
 # status), completeness (a status was seen and none was non-terminal), and the
 # inline **Task**-vs-directory violations.
 sub _build_node {
-    my ($path, $dir_num, $dir_name) = @_;
-    opendir my $tdh, $path or return undef;
-    my @md = sort grep { /\.md$/ && -f "$path/$_" } readdir $tdh;
-    closedir $tdh;
+    my ($wnode) = @_;
+    my ($path, $rel, $dir_num) = @$wnode{qw(full_path rel num)};
 
     my ($branch, $active, $saw_status) = (undef, 0, 0);
     my @task_violations;
-    for my $md (@md) {
-        my $file = "$path/$md";
-        my ($fnum, $fbranch, $fstatus) = _extract_fields($file);
+    for my $name (grep { /\.md\z/ } @{ $wnode->{files} }) {
+        my ($fnum, $fbranch, $fstatus) = _extract_fields("$path/$name");
         if (defined $fnum && $fnum ne $dir_num) {
+            my $label = CWF::TaskLayout::report_label($rel, $name);
+            my $shown = CWF::TaskLayout::clamp_name($fnum) // '(withheld)';
             push @task_violations, _violation(
-                $file, '**Task**', $fnum, $dir_num,
-                "Update **Task**: $fnum to **Task**: $dir_num in $file to match directory name $dir_name");
+                $label, '**Task**', $shown, $dir_num,
+                "Update **Task**: $shown to **Task**: $dir_num in $label to match its directory (task $dir_num)");
         }
         $branch //= $fbranch if defined $fbranch;
         if (defined $fstatus) { $saw_status = 1; $active = 1 unless $TERMINAL_STATUSES{$fstatus}; }
     }
     return {
-        num   => $dir_num, path => $path, branch => $branch,
+        num   => $dir_num, label => CWF::TaskLayout::report_label($rel), branch => $branch,
         active => $active, complete => ($saw_status && !$active) ? 1 : 0,
         task_violations => \@task_violations,
     };
-}
-
-# Recursively collect task nodes under $dir. Directory entries are sorted per
-# level (matching the prior flat `sort @task_dirs`, so a flat repo's **Task**
-# violation order is unchanged). A symlinked entry is skipped BEFORE the -d test
-# (which stat-follows), keeping traversal inside implementation-guide/.
-sub _collect_nodes {
-    my ($dir, $nodes, $violations) = @_;
-    opendir my $dh, $dir or return;
-    my @entries = sort readdir $dh;
-    closedir $dh;
-    for my $e (@entries) {
-        next if $e eq '.' || $e eq '..';
-        my $full = "$dir/$e";
-        next if -l $full;          # symlink skip BEFORE -d (which stat-follows)
-        next unless -d $full;
-        my ($num) = parse_dirname($e);
-        next unless defined $num;  # node-gate: only real task dirs
-        my $node = _build_node($full, $num, $e);
-        next unless $node;
-        push @$nodes, $node;
-        push @$violations, @{ $node->{task_violations} };
-        _collect_nodes($full, $nodes, $violations);   # nested subtasks
-    }
 }
 
 # validate($git_root)
@@ -100,10 +85,25 @@ sub _collect_nodes {
 sub validate {
     my ($git_root) = @_;
     my $ig_dir = "$git_root/implementation-guide";
-    return () unless -d $ig_dir;
+
+    # One walk from the resolved root. An absent root yields no nodes; an
+    # unreadable one, or one that is not a directory, yields none either, and an
+    # unreadable directory below it is skipped with its subtree: Workflow reports
+    # each (see the header). Anything else — a broken tree, a bug — propagates.
+    my @wnodes = eval {
+        my $root = resolve_task_root($ig_dir);
+        defined $root ? walk_task_tree($root,
+            include       => $CWF::TaskPath::TASK_DIRNAME_RE,
+            on_unreadable => sub { }) : ();
+    };
+    CWF::TaskPath::trap_unreadable($@) if $@;
 
     my (@nodes, @violations);
-    _collect_nodes($ig_dir, \@nodes, \@violations);
+    for my $w (@wnodes) {
+        my $node = _build_node($w);
+        push @nodes, $node;
+        push @violations, @{ $node->{task_violations} };
+    }
 
     my $current = _current_branch($git_root);
 
@@ -117,10 +117,13 @@ sub validate {
         next unless $n->{active} && defined $n->{branch} && defined $current;
         next if $n->{branch} eq $current;                       # on its own branch
         next if $leaf && _is_ancestor($n->{num}, $leaf->{num}); # ancestor of leaf
+        # A branch is slash-separated, so it is clamped as a task-path is.
+        my ($recorded, $now) = map { CWF::TaskLayout::clamp_task_path($_) // '(withheld)' }
+                               $n->{branch}, $current;
         push @violations, _violation(
-            "$n->{path}/", '**Branch**', $n->{branch}, $current,
-            "Task $n->{num} has active files but **Branch**: $n->{branch} does not match "
-          . "current branch $current. Either checkout the task branch or update the Branch field.");
+            "$n->{label}/", '**Branch**', $recorded, $now,
+            "Task $n->{num} has active files but **Branch**: $recorded does not match "
+          . "current branch $now. Either checkout the task branch or update the Branch field.");
     }
 
     # Completeness pass: a complete node must have no active descendant.
@@ -131,7 +134,7 @@ sub validate {
         my ($near) = sort { get_depth($a->{num}) <=> get_depth($b->{num})
                             || version_compare($a->{num}, $b->{num}) } @active_desc;
         push @violations, _violation(
-            "$c->{path}/", '**Status**', "complete (task $c->{num})",
+            "$c->{label}/", '**Status**', "complete (task $c->{num})",
             "active descendant $near->{num}",
             "Task $c->{num} is complete but descendant $near->{num} is still active — "
           . "reopen $c->{num} or finish $near->{num}.");
@@ -140,7 +143,7 @@ sub validate {
     return @violations;
 }
 
-my $TASK_REF_SECTION_RE = qr/^## Task Reference/;
+my $TASK_REF_SECTION_RE = $CWF::WorkflowFiles::TASK_REFERENCE_RE;
 
 sub _extract_fields {
     my ($file) = @_;
@@ -156,10 +159,15 @@ sub _extract_fields {
     );
 }
 
+# List-form, no shell: $git_root is a checkout path, and the backtick form this
+# replaced protected it with double quotes, which stop word splitting but not
+# `$` or command substitution.
 sub _current_branch {
     my ($git_root) = @_;
-    my $branch = `git -C "$git_root" rev-parse --abbrev-ref HEAD 2>/dev/null`;
-    chomp $branch;
+    my ($out, $code) = capture_git({ stderr => 'discard' },
+                                   '-C', $git_root, 'rev-parse', '--abbrev-ref', 'HEAD');
+    return undef unless $code == 0;
+    my ($branch) = $out =~ /\A([^\n]*)/;
     return $branch || undef;
 }
 

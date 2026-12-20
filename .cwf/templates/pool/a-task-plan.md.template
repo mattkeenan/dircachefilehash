@@ -2,23 +2,42 @@
 **Task**: {{taskNum}} ({{taskType}})
 
 ## Task Reference
-- **Task ID**: {{taskId}}
+- **Tracker ID**: {{trackerId}}
 - **Task URL**: {{taskUrl}}
 - **Parent Task**: {{parentTask}}
 - **Branch**: {{branchName}}
 - **Baseline Commit**: {{baselineCommit}}
-- **Template Version**: 2.1
+- **Template Version**: 2.2
+- **Phase Set**: {{phaseSet}}
 
 ## Goal
-{{description}} - single sentence objective
+{{description}}
+
+**Why (intent):** <why this matters>
+**Explicit request:** <deliverables the user named, verbatim; "none stated" if none>
+<!-- Useful? and Existing code touched: see `planning.md`, "Objectives prompt".
+     Leave the Explicit request line as written; answer each item below it. -->
+**Useful?** <the task: what having it costs, or the alternative>
+- "<Explicit request item, quoted>": <cost or alternative>
+**Existing code touched:** <paths or areas, or "none" and why>
+
+<!-- The goal is owner-owned. Do not unilaterally narrow or widen it. Surface any
+     scope change (either direction) or goal/why tension to the owner as a decision. -->
 
 ## Success Criteria
+<!-- Criteria must be outcome-shaped (observable results), never named after a
+     not-yet-chosen mechanism. See `planning.md`, "Open-decisions gate & outcome-shaped
+     criteria", for the definition and worked examples. -->
 - [ ] Criterion 1 - measurable outcome
 - [ ] Criterion 2 - measurable outcome
 - [ ] Criterion 3 - measurable outcome
 
 ## Original Estimate
-**Effort**: X days
+**Effort** (active hours — see `.cwf/docs/glossary.md#active-hours`; n/a for phases this
+task type lacks):
+- a Planning: X h · b Requirements: X h · c Design: X h · d Implementation plan: X h
+- e Testing plan: X h · f Implementation: X h · g Testing: X h · h Rollout: X h
+- i Maintenance: X h · j Retrospective: X h · **Total**: X h
 **Complexity**: Low|Medium|High
 **Dependencies**: List key dependencies
 
@@ -44,6 +63,14 @@
 - Technical limitations and boundaries
 - Resource and timeline constraints
 
+## Open Decisions
+List every surface/mechanism/constraint choice not yet made (transport, storage, layout,
+licensing-class, …), each as a question to resolve in requirements/design. Naming ≠ choosing.
+- <open decision as a question>
+
+<!-- If genuinely none, write exactly: "None open — <one-line justification>". A bare
+     "None" is not conformant. -->
+
 ## Decomposition Check
 Review these signals to determine if this task should be broken into subtasks:
 - [ ] **Time**: Will this take >1 week? If yes, consider decomposition
@@ -57,7 +84,7 @@ Review these signals to determine if this task should be broken into subtasks:
 **Next Action**: {{nextAction}}
 **Blockers**: None identified
 
-**See `.cwf/docs/workflow/workflow-steps.md#status-values` for valid status values**
+**See `.cwf/docs/workflow/phases.md#status-values` for valid status values**
 
 ## Actual Results
 *To be filled upon completion*

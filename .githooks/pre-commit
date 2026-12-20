@@ -8,6 +8,9 @@
 # changes rather than re-staging them.
 
 set -e
+# CwF's hook parts: keep this above the no-Go-files exits below, or they
+# stop running on commits without Go files.
+.cwf/scripts/command-helpers/cwf-git-hook-dispatch pre-commit "$@"
 
 MODE_ALL="${DCFH_HOOK_ALL:-0}"
 for arg in "$@"; do
@@ -58,6 +61,8 @@ if [ "$MODE_ALL" != "1" ]; then
             git add "$f"
         fi
     done
+    # The re-staging above can add content CwF's parts have not checked.
+    .cwf/scripts/command-helpers/cwf-git-hook-dispatch pre-commit "$@"
 fi
 
 # Run gopls diagnostics on staged files (error severity only).

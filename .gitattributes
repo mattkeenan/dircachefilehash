@@ -5,3 +5,5 @@
 # reproduces them byte-for-byte regardless of platform or a contributor's
 # `* text=auto` global config.
 *.idx binary
+# Added by CwF: task docs keep LF endings whatever the contributor's git config.
+implementation-guide/** text=auto eol=lf

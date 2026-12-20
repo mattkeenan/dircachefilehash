@@ -5,12 +5,18 @@
 # Refuses non-most-recent, already-merged, non-leaf, or tasks whose branch
 # carries non-checkpoint work (unless --force).
 #
-# Usage: delete <task-path> [--force]
+# Usage: delete <task-id> [--force]
+#
+# The task may be named by any task-id (task-num, slug, branch, or task-path; see
+# .cwf/docs/glossary.md), positionally or as --task-num= / --task-path=, which are
+# synonyms.
 #
 # Exit codes:
 #   0 — deleted successfully
 #   1 — refusal (specific reason on STDERR)
-#   2 — partial-state cleanup; re-run to complete
+#   2 — partial-state cleanup; re-run to complete, or, when the task directory
+#       could not be removed, remove what remains by hand, then rerun
+#   65 — the task tree is broken (CWF::TaskPath::broken_tree)
 #
 
 use strict;
@@ -20,14 +26,33 @@ use FindBin;
 use lib "$FindBin::Bin/../../../lib";
 use Cwd qw(abs_path);
 use File::Basename qw(basename);
-use File::Path qw(remove_tree);
-use CWF::Common  qw(check_perl5opt);
+use CWF::Common  qw(capture_git git_failed path_contained printable
+                    status_records);
+use CWF::IO qw(display init_script read_text run_quiet);
+use CWF::TaskLayout ();
 use CWF::TaskPath qw(
-    validate resolve_num find_base_dir find_siblings find_children
-    format_dirname format_branch branch_exists version_compare
+    resolve_arg resolve_num find_base_dir find_siblings find_children
+    format_dirname parse_dirname format_branch branch_exists version_compare
+    diag_path
 );
+use CWF::TaskStack ();
+use CWF::Versioning ();
+init_script();
 
-check_perl5opt();
+
+# GIT_DIR, GIT_WORK_TREE and GIT_COMMON_DIR move where git looks for the
+# repository and its worktree, and a git that is wrong about that is wrong
+# consistently: Check 8's one permissive answer ("no commits") is what git says
+# of a path it never recorded (Task 284 review reproduced a merged task deleted
+# that way). Refused before any git call, and so before anything is changed.
+{
+    my @redirect = grep { exists $ENV{$_} } qw(GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR);
+    if (@redirect) {
+        warn "[CWF] ERROR: cannot delete with @redirect set: it redirects where git looks "
+           . "for the repository; unset it — refusing to delete\n";
+        exit 1;
+    }
+}
 
 my $PROG = 'task-workflow delete';
 
@@ -35,77 +60,70 @@ sub die_err     { warn "[CWF] ERROR: $_[0]\n";   exit 1 }
 sub die_partial { warn "[CWF] WARNING: $_[0]\n"; exit 2 }
 
 sub usage {
-    warn "Usage: task-workflow delete <task-path> [--force]\n";
+    warn "Usage: task-workflow delete <task-id> [--force]\n";
     warn "  --force overrides the unmerged-work check only (not FR3/4/5/7/8).\n";
     exit 1;
 }
 
-# Run a command, suppressing its stdout/stderr. Returns the child's exit code.
-sub run_quiet {
-    my @cmd = @_;
-    my $pid = fork();
-    return -1 unless defined $pid;
-    if ($pid == 0) {
-        open(STDIN,  '<', '/dev/null');
-        open(STDOUT, '>', '/dev/null');
-        open(STDERR, '>', '/dev/null');
-        exec(@cmd) or exit 127;
-    }
-    waitpid($pid, 0);
-    return $? >> 8;
-}
+# run_quiet (list-form fork/exec runner) is imported from CWF::Common.
 
 # ---------------------------------------------------------------------------
 # Argument parsing
 # ---------------------------------------------------------------------------
-my $num;
+my ($positional, $num_cand, $path_cand);
 my $force = 0;
 for my $arg (@ARGV) {
-    if    ($arg eq '--force') { $force = 1 }
-    elsif ($arg =~ /^--/)     { die_err("unknown option: $arg") }
-    elsif (!defined $num)     { $num = $arg }
-    else                      { die_err("unexpected positional argument: $arg") }
+    if    ($arg eq '--force')                { $force = 1 }
+    elsif ($arg =~ /\A--task-num=(.*)\z/s)   { $num_cand  = $1 }
+    elsif ($arg =~ /\A--task-path=(.*)\z/s)  { $path_cand = $1 }
+    elsif ($arg =~ /^--/)                    { die_err("unknown option: $arg") }
+    elsif (!defined $positional)             { $positional = $arg }
+    else                                     { die_err("unexpected positional argument: $arg") }
 }
-usage() unless defined $num;
+usage() unless defined $positional || defined $num_cand || defined $path_cand;
 
 # ---------------------------------------------------------------------------
-# Check 1: argument format
-# ---------------------------------------------------------------------------
-unless (validate($num)) {
-    die_err("invalid task path: $num");
-}
-
-# ---------------------------------------------------------------------------
-# Check 2: resolution
+# Check 1 + 2: resolve the identifier (any accepted form) to the canonical task.
+# The reason is input-free; the resolved num flows into every downstream path,
+# branch name, and the FR6 checkpoint-subject match — never the raw argument.
 # ---------------------------------------------------------------------------
 my $base_dir = find_base_dir()
     or die_err("cannot locate implementation-guide/ from current directory");
 
-my $task = resolve_num($num, $base_dir);
-die_err("task not found: $num") unless $task;
+# Resolving reads the task directory (its format), so an unreadable one croaks
+# here: that is a refusal like any other, not an errno-coded crash.
+my ($task, $rerr);
+eval { ($task, $rerr) = resolve_arg($num_cand, $path_cand, $positional, $base_dir); 1 }
+    or die_err(CWF::TaskPath::trap_unreadable($@) . " — refusing to delete");
+finish_removed_task() unless $task;
+die_err($rerr) unless $task;
+
+# A rerun after step E removed the directory: the task no longer resolves, but it
+# is still on top of the task stack, because the pop is the last step. Only the
+# pop is left to do (steps C and D ran before E). The stack line is matched, and
+# its number checked absent, before anything is done with it.
+sub finish_removed_task {
+    my ($ident) = grep { defined && length } $positional, $path_cand, $num_cand;
+    # An unreadable stack names no removed task: the resolve error stands.
+    my $frame = eval { CWF::TaskStack::read_stack() } or return;
+    pop @$frame if @$frame && $frame->[-1] eq CWF::TaskStack::DETACHED;
+    return unless @$frame && defined $ident;
+    my $top = $frame->[-1];
+    my ($n) = parse_dirname($top);
+    return unless defined $n && ($top eq basename($ident) || $n eq $ident)
+               && !resolve_num($n, $base_dir);
+    my $changed = eval { CWF::TaskStack::delete_pop($top) };
+    die_partial(($@ =~ s/\n\z//r) . '; rerun to complete cleanup') unless defined $changed;
+    print "[CWF] deleted task $n (stack entry)\n";
+    exit 0;
+}
+
+my $num = $task->{num};   # canonical num for all downstream use
 
 my $full_path          = $task->{full_path};
 my $dirname            = format_dirname($task->{num}, $task->{type}, $task->{slug});
 my $task_branch        = format_branch ($task->{num}, $task->{type}, $task->{slug});
 my $checkpoints_branch = "$task_branch-checkpoints";
-
-# ---------------------------------------------------------------------------
-# Check 3: realpath containment (symlink-escape guard)
-# ---------------------------------------------------------------------------
-sub check_realpath_contained {
-    my ($path, $base) = @_;
-    my $rp = abs_path($path);
-    my $rb = abs_path($base);
-    return (0, "task directory resolves outside implementation-guide: " . ($rp // '<undef>'))
-        unless defined $rp && defined $rb;
-    return (0, "task directory resolves outside implementation-guide: $rp")
-        unless $rp eq $rb || index($rp, "$rb/") == 0;
-    return (1, undef);
-}
-{
-    my ($ok, $err) = check_realpath_contained($full_path, $base_dir);
-    die_err($err) unless $ok;
-}
 
 # ---------------------------------------------------------------------------
 # Check 4: most-recent (FR3)
@@ -128,7 +146,9 @@ sub check_realpath_contained {
 # Check 5: leaf (FR4)
 # ---------------------------------------------------------------------------
 {
-    my @kids = find_children($num, $base_dir);
+    # An unreadable target is not this check's to report: the content check names it.
+    my @kids;
+    eval { @kids = find_children($num, $base_dir); 1 } or CWF::TaskPath::trap_unreadable($@);
     if (@kids) {
         my $list = join(', ', map { $_->{num} } @kids);
         die_err("task $num has surviving subtasks: $list");
@@ -146,63 +166,142 @@ for my $b ($task_branch, $checkpoints_branch) {
     }
 }
 
+# The top of this worktree, realpath'd, for Check 7.
+my $top_rp;
+{
+    my ($top, $code, $detail) = capture_git({}, 'rev-parse', '--show-toplevel');
+    die_err("cannot locate the repository top (" . git_failed('rev-parse', $code, $detail)
+          . ") — refusing to delete") if $code != 0;
+    chomp $top;
+    $top_rp = abs_path($top)
+        // die_err("cannot resolve the repository top $top — refusing to delete");
+}
+
 # ---------------------------------------------------------------------------
 # Check 7: worktree (other worktrees only; our own is handled by cleanup A)
 # ---------------------------------------------------------------------------
 {
-    my $self_wt = `git rev-parse --show-toplevel 2>/dev/null`;
-    chomp $self_wt;
-    my $self_rp = abs_path($self_wt);
-
-    open(my $fh, '-|', 'git', 'worktree', 'list', '--porcelain')
-        or die_err("git worktree list failed: $!");
+    # -z: a worktree path is bytes and may hold a newline (git-path-output).
+    my ($list, $lcode, $ldetail) = capture_git({}, 'worktree', 'list', '--porcelain', '-z');
+    die_err('git worktree list failed (' . git_failed('worktree', $lcode, $ldetail) . ')') if $lcode != 0;
     my $current_wt;
     my %on_branch;
-    while (my $line = <$fh>) {
-        chomp $line;
-        if    ($line =~ /^worktree (.+)$/)             { $current_wt = $1 }
-        elsif ($line =~ /^branch refs\/heads\/(.+)$/)  { $on_branch{$1} = $current_wt if defined $current_wt }
+    for my $field (split /\0/, $list) {
+        if    ($field =~ /\Aworktree (.+)\z/s)            { $current_wt = $1 }
+        elsif ($field =~ /\Abranch refs\/heads\/(.+)\z/s) { $on_branch{$1} = $current_wt if defined $current_wt }
     }
-    close $fh;
     for my $b ($task_branch, $checkpoints_branch) {
         my $wt = $on_branch{$b} or next;
         my $wt_rp = abs_path($wt);
-        next if defined $self_rp && defined $wt_rp && $wt_rp eq $self_rp;
-        die_err("task branch '$b' is checked out in worktree $wt; remove the worktree before deleting");
+        next if defined $wt_rp && $wt_rp eq $top_rp;
+        die_err("task branch '$b' is checked out in worktree " . display($wt) . "; remove the worktree before deleting");
     }
 }
 
 # ---------------------------------------------------------------------------
 # Check 8: already-merged (FR5)
+#
+# Merged means a commit on the trunk touches the task directory. Not branch
+# ancestry: a branch with no commits sits on the trunk's tip and is trivially its
+# ancestor (Task 284). History, not the recorded baseline, so editing
+# a-task-plan.md cannot unlock a merged task; and it needs no branch, so it runs
+# without one.
+#
+# The only permissive answer is "no commits", and git gives it for any pathspec
+# it never recorded, so before it is believed git must show that it can see the
+# task tree on the trunk at the computed path (the positive control). A path
+# mis-mapped by any cause — core.worktree, a submodule, a symlinked tree, a layout
+# not foreseen here — then fails that check and refuses, instead of reading as
+# "not merged". /cwf-init commits the task tree, so an initialised project always
+# passes it. The query names its repository and worktree explicitly and ignores
+# replace refs; the trunk is spelled refs/heads/<name>, because a tag of the same
+# name is resolved before the branch.
 # ---------------------------------------------------------------------------
-if (branch_exists($task_branch)) {
-    my $rc = run_quiet('git', 'merge-base', '--is-ancestor', $task_branch, 'main');
-    if ($rc == 0) {
-        my $sha = `git rev-parse $task_branch 2>/dev/null`;
-        chomp $sha;
-        die_err("task already merged to main (squash commit $sha); archaeological main is immutable — see .cwf/docs/glossary.md#archaeological-main");
+my ($rel, $main_rp, @git);   # also used by the content check
+{
+    my $trunk  = 'the trunk';
+    my $cannot = sub { die_err("cannot determine whether task $num is merged to $trunk ($_[0]) — refusing to delete") };
+
+    # The repository, and the tree the task tree lives in: the parent of a
+    # `.git` common dir (the main tree, also from a linked worktree), otherwise
+    # git's own top (a submodule or separate git dir).
+    my ($common, $cc, $cd) = capture_git({}, 'rev-parse', '--path-format=absolute', '--git-common-dir');
+    $cannot->(git_failed('rev-parse', $cc, $cd)) if $cc != 0;
+    chomp $common;
+    my $common_rp = abs_path($common) // $cannot->('cannot resolve ' . printable($common));
+    $main_rp = $common_rp =~ m{\A(.+)/\.git\z} ? $1 : $top_rp;
+    @git = ("--git-dir=$common_rp", "--work-tree=$main_rp", '--no-replace-objects',
+               '--literal-pathspecs');
+
+    # Where the task tree is. Below it nothing may be a symlink: git records a
+    # link at its own path, so asking about its resolved target answers "nothing"
+    # for a merged task (Task 284 review reproduced that deletion).
+    my $inside = path_contained($full_path, $main_rp) && path_contained($base_dir, $main_rp);
+    $cannot->('task directory is not inside the repository') if !$inside;
+    my ($rdir, $rbase) = (abs_path($full_path), abs_path($base_dir));   # both resolve: contained
+    my $under = index($full_path, "$base_dir/") == 0 ? substr($full_path, length($base_dir) + 1) : undef;
+    my $no_link_below = defined $under && $rdir eq "$rbase/$under";
+    $cannot->('the task directory, or a directory above it in the task tree, is a symlink')
+        if !$no_link_below;
+    $rel         = substr($rdir, length($main_rp) + 1);
+    my $tree_rel = $rbase eq $main_rp ? '' : substr($rbase, length($main_rp) + 1);
+
+    # The trunk, from the config of the task tree actually in use (not a guessed
+    # location, which could be absent and so default the trunk). $trunk is the
+    # escaped name, for messages only.
+    my $trunk_ref;
+    ($trunk_ref, $trunk) = eval {
+        CWF::Versioning::trunk_ref("$rbase/cwf-project.json", chdir => $main_rp, git => \@git)
+    };
+    die_err(($@ =~ s/\n\z//r) . ' — refusing to delete') unless defined $trunk_ref;
+
+    # 0: the name resolves; 1 (--quiet): it does not (absent, or unreadable);
+    # anything else: git failed.
+    my $object_at = sub {
+        my (undef, $c, $d) = capture_git({ chdir => $main_rp }, @git, 'rev-parse', '--verify',
+                                         '--quiet', $_[0]);
+        $cannot->(git_failed('rev-parse', $c, $d)) if $c != 0 && $c != 1;
+        return $c == 0;
+    };
+
+    my $tree_seen = $object_at->("$trunk_ref:$tree_rel");
+    $cannot->("git does not see the task tree '" . printable($tree_rel) . "' on $trunk; commit it there, "
+            . "or the repository layout is one CwF cannot map") if !$tree_seen;
+
+    my ($out, $code, $detail) = capture_git({ chdir => $main_rp }, @git,
+        'rev-list', '--reverse', $trunk_ref, '--', $rel);
+    $cannot->(git_failed('rev-list', $code, $detail)) if $code != 0;
+    # A second, independent reading of "no commits": the trunk's tip tree, which
+    # does not go through the path-limited walk or its commit-graph filters.
+    $cannot->("the history walk and $trunk\'s tree disagree about the task directory")
+        if !length $out && $object_at->("$trunk_ref:$rel");
+    if (length $out) {
+        my ($first) = $out =~ /\A([0-9a-f]{64}|[0-9a-f]{40})\n/
+            or $cannot->('git rev-list printed no object name');
+        die_err("task already merged to $trunk (commit $first); archaeological main is immutable — see .cwf/docs/glossary.md#archaeological-main");
     }
 }
+
+# branch_exists answers undef when git could not be read at all. Check 9 refuses
+# rather than proceed on that: "cannot tell" must not be spent as "the branch is
+# not there", which is how unmerged work gets deleted.
+my $task_branch_present = branch_exists($task_branch);
+die_err("cannot determine whether branch '$task_branch' exists (git could not be read) — refusing to delete")
+    unless defined $task_branch_present;
 
 # ---------------------------------------------------------------------------
 # Check 9: unmerged work (FR6)
 # Baseline SHA also used by cleanup step A.
 # ---------------------------------------------------------------------------
 my $baseline_sha;
-if (branch_exists($task_branch)) {
+if ($task_branch_present) {
     my $plan = "$full_path/a-task-plan.md";
     unless (-f $plan) {
         die_err("baseline commit not recorded or malformed in a-task-plan.md; cannot determine FR6 anchor — refusing to delete");
     }
-    open(my $fh, '<:encoding(UTF-8)', $plan)
-        or die_err("cannot read $plan: $!");
-    while (my $line = <$fh>) {
-        if ($line =~ /^- \*\*Baseline Commit\*\*:\s+([0-9a-f]{40})\s*$/) {
-            $baseline_sha = $1;
-            last;
-        }
-    }
-    close $fh;
+    my ($text, $why, undef, $rdetail) = read_text($plan);
+    die_err("cannot read " . display($plan) . ": $why ($rdetail)") unless defined $text;
+    ($baseline_sha) = $text =~ /^- \*\*Baseline Commit\*\*:[ \t]+([0-9a-f]{40})[ \t]*$/m;
     unless (defined $baseline_sha) {
         die_err("baseline commit not recorded or malformed in a-task-plan.md; cannot determine FR6 anchor — refusing to delete");
     }
@@ -211,26 +310,25 @@ if (branch_exists($task_branch)) {
         die_err("baseline commit $baseline_sha not reachable in this repo — refusing to delete");
     }
 
-    open(my $lfh, '-|', 'git', 'log', '-z', '--format=%H%x00%s', "$baseline_sha..$task_branch")
-        or die_err("git log failed: $!");
-    local $/ = undef;
-    my $blob = <$lfh>;
-    close $lfh;
-    $blob = '' unless defined $blob;
-
+    # refs/heads/: a tag named after the branch would otherwise empty the range.
+    my ($blob, $code, $detail) = capture_git({}, 'log', '-z', '--format=%H%x00%s',
+                                             "$baseline_sha..refs/heads/$task_branch");
+    die_err("cannot list the task branch's commits since its baseline ("
+          . git_failed('log', $code, $detail) . ") — refusing to delete") if $code != 0;
+    # Bytes: the subjects are only shown, in the refusal, through display (D9).
     my @parts = split /\0/, $blob, -1;
     pop @parts while @parts && $parts[-1] eq '';
 
     my @non_checkpoint;
     while (@parts >= 2) {
         my (undef, $subject) = (shift @parts, shift @parts);
-        next if $subject =~ /^Task \Q$num\E: Complete .+ phase$/;
+        next if defined CWF::TaskLayout::checkpoint_stem($num, $subject);
         push @non_checkpoint, $subject;
     }
 
     if (@non_checkpoint) {
         my $n    = scalar @non_checkpoint;
-        my $list = join('', map { "\n  - $_" } @non_checkpoint);
+        my $list = join('', map { "\n  - " . display($_) } @non_checkpoint);
         if ($force) {
             warn "[CWF] WARNING: --force: $n non-checkpoint commit(s) will be lost:$list\n";
         } else {
@@ -240,62 +338,81 @@ if (branch_exists($task_branch)) {
 }
 
 # ---------------------------------------------------------------------------
-# Check 10: topmost-stack (FR8)
+# The content check: the task directory holds only what delete removes. Every git
+# status record must be an untracked phase file directly inside it; anything else
+# (a change, an ignored or other untracked file, or git's warning about a
+# directory it cannot read, merged in from stderr) refuses before anything is
+# changed. When HEAD is not the task branch, step A's checkout removes nothing,
+# so nothing in the directory may be tracked.
 # ---------------------------------------------------------------------------
-my $pop_stack  = 0;
-my $stack_file = '.cwf/task-stack';
-if (-f $stack_file) {
-    open(my $fh, '<', $stack_file)
-        or die_err("cannot read $stack_file: $!");
-    my @lines;
-    while (my $l = <$fh>) { chomp $l; push @lines, $l }
-    close $fh;
-    if (@lines) {
-        my @matches = grep { $lines[$_] eq $dirname } 0..$#lines;
-        if (@matches) {
-            my $last_idx = $#lines;
-            unless (@matches == 1 && $matches[0] == $last_idx) {
-                die_err("task $num is on $stack_file but not topmost; topmost is $lines[$last_idx]");
-            }
-            $pop_stack = 1;
-        }
+# symbolic-ref, not rev-parse --abbrev-ref: a tag named like the branch makes the
+# latter answer heads/<branch>. Exit 1 is a detached HEAD.
+my ($head, $hc, $hd) = capture_git({}, 'symbolic-ref', '-q', 'HEAD');
+die_err("cannot read HEAD (" . git_failed('symbolic-ref', $hc, $hd) . ") — refusing to delete")
+    if $hc != 0 && $hc != 1;
+chomp $head;
+my $on_task_branch = $head eq "refs/heads/$task_branch";
+my @phase_files;
+{
+    my $layout = CWF::TaskLayout::resolve($full_path);
+    my %phase  = map { $_ => 1 } $layout->{determined} ? @{ $layout->{files} } : ();
+    my ($records, $why, $first) = status_records({ chdir => $main_rp,
+                                                    env => { GIT_OPTIONAL_LOCKS => 0 } }, \@git, $rel);
+    die_err("cannot read the task directory's state ($why: " . diag_path($first)
+          . ") — refusing to delete") unless $records;
+    my @bad;
+    for my $r (@$records) {
+        my ($name) = $r =~ m{\A\?\? \Q$rel\E/([^/]+)\z}s;
+        if (defined $name && $phase{$name}) { push @phase_files, $name } else { push @bad, $r }
     }
+    if (!$on_task_branch) {
+        my ($tracked, $lc, $ld) = capture_git({ chdir => $main_rp }, @git, 'ls-files', '-z', '--', $rel);
+        die_err("cannot list the task directory's tracked files (" . git_failed('ls-files', $lc, $ld)
+              . ") — refusing to delete") if $lc;
+        push @bad, map { "tracked at HEAD: $_" } split /\0/, $tracked;
+    }
+    die_err("cannot delete task $num: its directory holds what delete will not remove:"
+          . join('', map { "\n  - " . diag_path($_) } @bad)
+          . ($layout->{determined} ? '' : "\n(its phase set is undeterminable, so no untracked file is allowed)")
+          . "\nNothing was changed. Remove an untracked (??) or ignored (!!) entry by hand; "
+          . "restore or commit a changed one; for a tracked one, check out the task branch. Then rerun.")
+        if @bad;
 }
 
 # ---------------------------------------------------------------------------
-# All checks passed. Cleanup sequence A-E.
+# Check 10: the task is the top of the task stack (FR5 of Task 283)
+# ---------------------------------------------------------------------------
+eval { CWF::TaskStack::delete_check($dirname, $num); 1 }
+    or die_err($@ =~ s/\n\z//r);
+
+# ---------------------------------------------------------------------------
+# All checks passed. Cleanup sequence A-F.
 # Each step is idempotent: re-running after partial state completes cleanup.
 # ---------------------------------------------------------------------------
 
 my @removed;
 
-# A: switch off task branch (detached HEAD on baseline)
-{
-    my $head = `git rev-parse --abbrev-ref HEAD 2>/dev/null`;
-    chomp $head;
-    if ($head eq $task_branch) {
-        unless (defined $baseline_sha) {
-            die_partial("cannot detach HEAD: baseline SHA not available");
-        }
-        my $rc = run_quiet('git', 'checkout', '--detach', $baseline_sha);
-        if ($rc != 0) {
-            die_partial("failed to detach HEAD from $task_branch; rerun to complete cleanup");
-        }
+# A: switch off task branch (detached HEAD on baseline). CWF_STACK_OP keeps the
+# post-checkout part from moving the stack: the pop is delete's, at step F.
+if ($on_task_branch) {
+    unless (defined $baseline_sha) {
+        die_partial("cannot detach HEAD: baseline SHA not available");
     }
-}
-
-# B: pop stack
-if ($pop_stack) {
-    my $helper = "$FindBin::Bin/../task-stack";
-    my $rc = run_quiet($helper, 'pop');
+    local $ENV{CWF_STACK_OP} = 1;
+    my $rc = run_quiet('git', 'checkout', '--detach', $baseline_sha);
     if ($rc != 0) {
-        die_partial("task-stack pop failed; rerun to complete cleanup");
+        die_partial("failed to detach HEAD from $task_branch; rerun to complete cleanup");
     }
-    push @removed, "stack entry";
 }
 
 # C: delete checkpoints branch
-if (branch_exists($checkpoints_branch)) {
+# Cleanup runs after removals have already happened, so an unreadable git leaves
+# the deletion half done — die_partial, which tells the caller to rerun, rather
+# than skipping the branch silently as an absent one.
+my $checkpoints_present = branch_exists($checkpoints_branch);
+die_partial("cannot determine whether branch '$checkpoints_branch' exists; rerun to complete cleanup")
+    unless defined $checkpoints_present;
+if ($checkpoints_present) {
     my $rc = run_quiet('git', 'branch', '-D', $checkpoints_branch);
     if ($rc != 0) {
         die_partial("git branch -D $checkpoints_branch failed; rerun to complete cleanup");
@@ -304,7 +421,10 @@ if (branch_exists($checkpoints_branch)) {
 }
 
 # D: delete task branch
-if (branch_exists($task_branch)) {
+my $task_branch_still_present = branch_exists($task_branch);
+die_partial("cannot determine whether branch '$task_branch' exists; rerun to complete cleanup")
+    unless defined $task_branch_still_present;
+if ($task_branch_still_present) {
     my $rc = run_quiet('git', 'branch', '-D', $task_branch);
     if ($rc != 0) {
         die_partial("git branch -D $task_branch failed; rerun to complete cleanup");
@@ -312,23 +432,25 @@ if (branch_exists($task_branch)) {
     push @removed, "task branch";
 }
 
-# E: remove task directory (re-verify realpath, safe => 1)
-if (-d $full_path) {
-    my ($ok, $err) = check_realpath_contained($full_path, $base_dir);
-    die_partial($err) unless $ok;
+# E: remove the task directory. Step A's checkout removed what the task branch
+# tracks, so what is left is the phase files the content check allowed. ENOENT
+# is success, so a rerun completes a partial removal.
+sub removed_or_partial {
+    my ($path, $ok) = @_;
+    return if $ok || $!{ENOENT};
+    die_partial("task $num: cannot remove " . diag_path($path) . " ($!); remove what "
+              . "remains of the task directory by hand, then rerun");
+}
+removed_or_partial($_, unlink $_) for map { "$full_path/$_" } @phase_files;
+removed_or_partial($full_path, rmdir $full_path);
+push @removed, "directory";
 
-    my $remove_err;
-    remove_tree($full_path, { safe => 1, error => \$remove_err });
-    if ($remove_err && @$remove_err) {
-        my @msgs;
-        for my $e (@$remove_err) {
-            for my $f (keys %$e) {
-                push @msgs, "$f: $e->{$f}";
-            }
-        }
-        die_partial("failed to remove task directory: " . join('; ', @msgs) . "; rerun to complete cleanup");
-    }
-    push @removed, "directory";
+# F: pop the stack, last, so an interrupted delete still names its task on top;
+# DETACHED goes on when step A left HEAD detached.
+{
+    my $changed = eval { CWF::TaskStack::delete_pop($dirname) };
+    die_partial(($@ =~ s/\n\z//r) . '; rerun to complete cleanup') unless defined $changed;
+    push @removed, "stack entry" if $changed;
 }
 
 my $summary = @removed ? join(', ', @removed) : 'nothing (already clean)';

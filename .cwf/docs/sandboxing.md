@@ -29,8 +29,15 @@ not an enforced boundary CWF stands behind.
 `.claude/settings.local.json` (higher precedence, never touched by CWF) or in
 the knobs above.
 
-- **`enabled`** — master toggle. Off (or absent) ⇒ CWF writes **zero** sandbox /
-  `permissions.deny` keys. Toggling off later removes everything CWF wrote.
+- **`enabled`** — master toggle. Off (or absent) ⇒ CWF writes **zero** sandbox
+  keys and none of the sandbox's `permissions.deny` entries. Toggling off later
+  removes everything the sandbox wrote. One exception: the `Edit`/`Write` denies
+  on the privacy trust files (`~/.cwf/privacy/**`, `~/.cwf/settings.json`,
+  `**/.privgrep-allow`) are written whatever `enabled` says, because the file
+  tools are not sandboxed. There is deliberately no `Read` deny on the ledger:
+  Claude Code makes it a sandbox read deny, and a commit made from a session
+  could then not vouch for a line the owner accepted. With the sandbox off, the commit check does not trust
+  the acceptance ledger, and refuses every new `.privgrep-allow` line.
 - **`fail-if-unavailable`** — written to `sandbox.failIfUnavailable`
   authoritatively (the knob value always wins). `true` (default) means Claude
   Code refuses to start when the sandbox cannot initialise — fail-closed.
@@ -65,6 +72,22 @@ re-adds it.
   subprocesses regardless of any path deny-list. To strip those, use Claude
   Code's `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` — it is orthogonal to this deny-list
   and CWF does not manage it.
+- **A fail-closed PreToolUse check is not a boundary.** A tool-check plugin may
+  declare that its own failure denies the call, and that holds for *its* failure
+  only. It does not deny when the hook is killed for running long, is not
+  registered, or the harness declines to run it — the hook boundary is fail-open,
+  and closing this would require the harness to fail closed. Additionally,
+  plugin activation state is **not integrity-checked**, so a silent downgrade
+  from `enforce` to `off` leaves no `cwf-manage validate` signal; the tool-check
+  `--check` diagnostic reports each plugin's activation *with its resolving
+  layer*, which surfaces the state but does not protect it. See
+  `.cwf/docs/tool-check-rules.md`.
+- **Install and update cannot run inside the sandbox.** Claude Code's Bash-tool
+  sandbox mounts `.claude/settings.json`, `.claude/skills` and `.claude/agents`
+  read-only, whatever
+  CwF configures. `install.bash`, `cwf-manage update` and
+  `cwf-claude-settings-merge` check this before changing anything and refuse,
+  naming the paths. Run them from your own terminal, outside Claude Code.
 - **Platform.** The Linux backend needs `bubblewrap` (`bwrap`) and `socat`; CWF
   warns (never blocks) if they are missing while sandboxing is on. macOS uses
   Seatbelt and needs neither. Native Windows / WSL1 have no sandbox — with
@@ -90,7 +113,7 @@ Claude Code config that drives them) — from being rewritten during a planning
 phase. Writes to a task's own files, `BACKLOG.md`, scratch files, and anything
 outside `.cwf/`/`.claude/` are never touched.
 
-The guard reuses `task-context-inference` to decide the current workflow step. A
+The guard reuses `task-context-inference` to decide the current phase. A
 crown-jewel `Edit`/`Write` is permitted **only** when inference positively
 resolves (correlated) to a recognised **exec** phase (`implementation-exec`);
 during planning phases — or whenever inference is ambiguous — it is blocked.
@@ -113,3 +136,39 @@ recognised exec phase (ad-hoc maintenance, or during planning) is blocked while
 sandboxed by the OS — this is a Claude Code permission/hook gate, not an
 enforced boundary. The `dangerouslyDisableSandbox` escape hatch and the
 agent-reachability caveats above apply here too.
+
+## The code-review waiver: what authenticates it
+
+A waiver is a [seal](glossary.md#seal) the owner writes with `cwf-seal waive` from
+their own terminal ([Putting an owner choice](skills/security-review.md#putting-an-owner-choice)):
+it records that a range will not be reviewed, and moves the chain's tip past it.
+This section records what that waiver is, and is not, because it is a
+security-posture statement and belongs where the rest of this feature's honest
+limits are.
+
+**At the default signing level it is a convention, not a control.** The
+`TrustFiles` rule denies `cwf-seal waive` to the agent's Bash tool by name, but
+the agent could write the same commit with plain git. Nothing authenticates who
+wrote it.
+
+**At any level the owner's waive runs in-repo code the agent can edit, outside
+the sandbox**; at the `required` level it also signs with the owner's key. The
+residuals are those of [Seal signing](skills/security-review.md#seal-signing):
+trust holds only while `cwf-seal` and `.cwf/lib/` are unchanged since the tip,
+committed and in the working tree, and the owner checks both in plain git before
+waiving.
+
+**What it does buy is a record**: a commit naming its range, in history under
+version control, listed by `git log --grep='^CwF-Seal:'`. That is the difference
+between an accepted risk and an unnoticed one, and it is the only claim made for
+it at the default level.
+
+**Detection, not prevention** — the same posture as everything else on this
+page. The structural asymmetry is what the design leans on rather than the
+guard: reviewing costs nothing extra, waiving costs a distinct command the
+owner runs, which leaves a commit naming its range in history.
+
+**Owner acceptance (2026-09-09).** The trade-off above is accepted knowingly for
+CwF's single-developer scope: a second party to authenticate against does not
+exist, so a mechanism that pretended to authenticate would be worse than one
+that states plainly that it does not.

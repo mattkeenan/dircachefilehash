@@ -2,7 +2,7 @@
 #
 # template-copier-v2.1 - Copy and populate template files for CIG tasks (v2.1 format)
 #
-# Usage: template-copier-v2.1 --task-type=TYPE --task-num=NUM --description=DESC [--destination=PATH] [--baseline-commit=SHA] [--format=json]
+# Usage: template-copier-v2.1 --task-type=TYPE --task-num=NUM (--description=DESC | --description-file=PATH) [--destination=PATH] [--baseline-commit=SHA] [--format=json]
 #
 # v2.1 changes:
 #   - Uses 10-phase workflow (a-j) with explicit execution phases
@@ -10,24 +10,43 @@
 #
 # Parameters:
 #   --task-type=TYPE     Task type (feature, bugfix, hotfix, chore, discovery)
-#   --destination=PATH   Full path to task directory (optional, auto-constructed if omitted)
-#   --task-num=NUM       Task number (e.g., "17", "1.2.3")
-#   --description=DESC   Task description/slug
+#   --destination=PATH   Full path to task directory (optional, auto-constructed if omitted).
+#                        Its last element must be <task-num>-<task-type>-<slug>, the slug
+#                        being the one --description makes; anything else is refused.
+#   --task-num=NUM       Task-num (e.g., "17", "1.2.3")
+#   --description=DESC   Task description (slugified)
+#   --description-file=PATH  The description, from a one-line file under the CwF
+#                        scratch directory (CWF::Common::read_free_text_file);
+#                        removed on success. Exactly one of the two forms.
 #   --baseline-commit=SHA Optional; defaults to HEAD (resolved internally). 40-char git SHA
 #                        recorded in a-task-plan.md as the anchor for security-review
 #                        changeset construction. Explicit values pass through verbatim.
 #   --format=FORMAT      Output format: markdown (default) or json
 #   --help               Show this help message
 #
+# Prints the task's branch name first (`Branch:`; `branch` in JSON), which is the
+# one the caller should check out.
+#
 # Examples:
-#   template-copier-v2.1 --task-type=feature --destination=/tmp/test --task-num=17 --description="test task"
-#   template-copier-v2.1 --task-type=bugfix --destination=/tmp/test --task-num=1.2 --description="test" --format=json
+#   template-copier-v2.1 --task-type=feature --task-num=17 --description="test task"
+#   template-copier-v2.1 --task-type=bugfix --destination=/tmp/x/1.2-bugfix-test --task-num=1.2 --description="test" --format=json
 #
 # Exit codes:
 #   0 - Success (files copied and substituted)
 #   1 - Invalid arguments (bad task-type, missing param, invalid format)
-#   2 - Not found (template directory missing, pool file missing)
+#   2 - Not found (template directory missing, pool file missing, or every
+#       entry in the type directory refused — see Warnings), OR the type
+#       directory is not a usable phase set: two entries claiming the same
+#       workflow phase letter. No task directory is created in any case.
 #   3 - Permission error (can't read templates or write to destination)
+#   4 - Refused by the task stack rule (CWF::TaskStack::create_allowed): a
+#       top-level task needs an empty stack, a subtask its parent on top. No
+#       task directory is created.
+#
+# Warnings:
+#   [CWF] WARNING: an entry in .cwf/templates/<type>/ that is not a valid phase
+#   template symlink is REFUSED — named on stderr and left out of the task,
+#   never silently skipped. Run 'cwf-manage validate' for the detail and fix.
 
 use strict;
 use warnings;
@@ -38,13 +57,33 @@ use File::Basename qw(basename dirname);
 use File::Spec;
 use File::Path qw(make_path);
 use Cwd qw(abs_path);
-use CWF::TaskPath qw(validate get_parent resolve_num);
-use CWF::WorkflowFiles qw(load_config);
-use CWF::Common qw(generate_slug resolve_head_sha find_git_root);
+use JSON::PP ();
+use CWF::TaskPath qw(validate get_parent resolve_any format_branch format_dirname
+                     enumerate_tasks trap_unreadable diag_path);
+use CWF::WorkflowFiles qw(load_config phase_entry_name phase_stem_of duplicate_phase_letters);
+use CWF::Common qw(generate_slug resolve_head_sha find_git_root standing_requirements_path md_section md_normalise_section
+                   read_free_text_file printable $LINE_BREAKING);
+# classify_entry ONLY: CWF::TaskPath above already imports a `validate`, and
+# CWF::Validate::Templates exports one of its own.
+use CWF::Validate::Templates qw(classify_entry);
+use CWF::TaskStack ();
+use CWF::IO qw(display init_script read_text write_text);
+init_script();
+
+# The anchor section replaced at creation. The heading text is the convention's
+# own, so it is never duplicated: the whole section, heading included, is
+# replaced by the convention's whole section.
+our $STANDING_TITLE = 'Standing Requirements';
 
 sub die_msg {
     print STDERR "[CWF] ERROR: @_\n";
     exit 1;
+}
+
+# STDERR like die_msg, because stdout must stay parseable for --format=json.
+sub warn_msg {
+    print STDERR "[CWF] WARNING: @_\n";
+    return;
 }
 
 use constant SLUG_MAX_LEN => 50;
@@ -54,24 +93,29 @@ sub parse_parameters {
     my @args = @_;
     my %params = (format => 'markdown');  # Default format
 
+    # \A…\z with /s: a value carrying a newline is taken whole, so the checks
+    # downstream see it, rather than failing to match and landing below.
     for my $arg (@args) {
         if ($arg eq '--help') {
             print_usage();
             exit 0;
-        } elsif ($arg =~ /^--task-type=(.+)$/) {
+        } elsif ($arg =~ /\A--task-type=(.+)\z/s) {
             $params{task_type} = $1;
-        } elsif ($arg =~ /^--destination=(.+)$/) {
+        } elsif ($arg =~ /\A--destination=(.+)\z/s) {
             $params{destination} = $1;
-        } elsif ($arg =~ /^--task-num=(.+)$/) {
+        } elsif ($arg =~ /\A--task-num=(.+)\z/s) {
             $params{task_num} = $1;
-        } elsif ($arg =~ /^--description=(.+)$/) {
+        } elsif ($arg =~ /\A--description=(.+)\z/s) {
             $params{description} = $1;
-        } elsif ($arg =~ /^--baseline-commit=(.+)$/) {
+        } elsif ($arg =~ /\A--description-file=(.+)\z/s) {
+            $params{description_file} = $1;
+        } elsif ($arg =~ /\A--baseline-commit=(.+)\z/s) {
             $params{baseline_commit} = $1;
-        } elsif ($arg =~ /^--format=(.+)$/) {
+        } elsif ($arg =~ /\A--format=(.+)\z/s) {
             $params{format} = $1;
         } else {
-            print STDERR "Error: Unknown argument: $arg\n";
+            # Not echoed: the argument is caller text and may carry a newline.
+            print STDERR "Error: Unknown argument\n";
             print STDERR "Use --help for usage information\n";
             exit 1;
         }
@@ -85,6 +129,19 @@ sub parse_parameters {
         description => 'description'
     );
 
+    die_msg("give exactly one of --description and --description-file")
+        if exists $params{description} && exists $params{description_file};
+    if (exists $params{description_file}) {
+        $params{description} = eval {
+            read_free_text_file($params{description_file},
+                                flag => '--description-file', single_line => 1);
+        };
+        unless (defined $params{description}) {
+            (my $err = $@) =~ s/\n\z//;
+            die_msg($err);
+        }
+    }
+
     for my $required (qw(task_type task_num description)) {
         unless (exists $params{$required}) {
             my $param_name = $param_names{$required};
@@ -93,6 +150,22 @@ sub parse_parameters {
             exit 1;
         }
     }
+
+    # The task-num reaches a path (construct_destination) and every generated
+    # file, so it must be a task-num and nothing else — `../x` would otherwise
+    # escape the task tree. The value is not echoed: it failed validation.
+    die_msg("--task-num must be a task-num (digits and dots, e.g. 7 or 7.1)")
+        unless validate($params{task_num});
+
+    # The description reaches every generated file raw ({{description}}), and
+    # the baseline reaches a.md's Baseline Commit field: a line break in either
+    # would add lines — fields — to the wf files. Neither is echoed here; the
+    # description is echoed below only once this check has passed.
+    die_msg("--description must not contain control characters")
+        if $params{description} =~ $LINE_BREAKING;
+    die_msg("--baseline-commit must be a full hex commit id")
+        if exists $params{baseline_commit}
+        && $params{baseline_commit} !~ /\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/;
 
     # Validate slug length before any filesystem work, so rejection is atomic.
     my $slug = generate_slug($params{description});
@@ -106,15 +179,13 @@ sub parse_parameters {
               . "Use a briefer task description (try fewer or shorter words).");
     }
 
-    # Construct destination if not provided. Reuse the slug we just computed
-    # rather than slugifying the description a second time.
-    unless (exists $params{destination}) {
-        $params{destination} = construct_destination(\%params, $slug);
-    }
+    # Kept for settle_destination and the Branch field, so the description is
+    # slugified once.
+    $params{slug} = $slug;
 
     # Validate format parameter
     unless ($params{format} eq 'markdown' || $params{format} eq 'json') {
-        print STDERR "Error: Invalid format '$params{format}'\n";
+        print STDERR "Error: Invalid format\n";
         print STDERR "Supported formats: markdown, json\n";
         exit 1;
     }
@@ -127,13 +198,16 @@ sub print_usage {
     print <<'USAGE';
 template-copier-v2.1 - Copy and populate template files for CIG tasks (v2.1 format)
 
-Usage: template-copier-v2.1 --task-type=TYPE --destination=PATH --task-num=NUM --description=DESC [--baseline-commit=SHA] [--format=json]
+Usage: template-copier-v2.1 --task-type=TYPE --task-num=NUM (--description=DESC | --description-file=PATH) [--destination=PATH] [--baseline-commit=SHA] [--format=json]
 
 Parameters:
   --task-type=TYPE     Task type (feature, bugfix, hotfix, chore, discovery)
-  --destination=PATH   Full path to task directory
-  --task-num=NUM       Task number (e.g., "17", "1.2.3")
-  --description=DESC   Task description/slug
+  --destination=PATH   Full path to task directory (optional; built if omitted).
+                       Its last element must be <task-num>-<task-type>-<slug>.
+  --task-num=NUM       Task-num (e.g., "17", "1.2.3")
+  --description=DESC   Task description (slugified)
+  --description-file=PATH  The description, read verbatim from a one-line UTF-8
+                       file under the CwF scratch directory; removed on success
   --baseline-commit=SHA Optional; defaults to HEAD (resolved internally). 40-char git SHA
                        recorded in a-task-plan.md as the anchor for security-review
                        changeset construction. Explicit values pass through verbatim.
@@ -141,8 +215,8 @@ Parameters:
   --help               Show this help message
 
 Examples:
-  template-copier-v2.1 --task-type=feature --destination=/tmp/test --task-num=17 --description="test task"
-  template-copier-v2.1 --task-type=bugfix --destination=/tmp/test --task-num=1.2 --description="test" --format=json
+  template-copier-v2.1 --task-type=feature --task-num=17 --description="test task"
+  template-copier-v2.1 --task-type=bugfix --destination=/tmp/x/1.2-bugfix-test --task-num=1.2 --description="test" --format=json
 
 Exit codes:
   0 - Success
@@ -180,10 +254,47 @@ sub find_templates_directory {
 # generate_slug() lifted to CWF::Common for shared use with backlog-manager;
 # imported via `use CWF::Common qw(generate_slug)` above.
 
-# Construct destination path from config pattern if not provided
-# Subtasks (dotted numbers) are nested inside their parent directory
+# Settle the destination: build it when it was not given, and refuse a given one
+# whose last element is not the task-path element this task's own num, type and
+# slug make — the one thing the Branch field, the directory and {{description}}
+# all derive from. A mismatch is refused rather than reconciled: there is no
+# right answer to which of the two was meant.
+#
+# Runs after validate_task_type and before anything is written, so the refusal
+# is atomic and the expected element — built only from the validated task-num,
+# the validated type and generate_slug output — is safe to name. The received
+# basename is never echoed.
+sub settle_destination {
+    my ($params) = @_;
+    my $want = format_dirname($params->{task_num}, $params->{task_type}, $params->{slug});
+    unless (exists $params->{destination}) {
+        $params->{destination} = construct_destination($params, $want);
+        return;
+    }
+    # The path reaches stdout; no real task path needs a line break.
+    die_msg("--destination must not contain control characters")
+        if $params->{destination} =~ $LINE_BREAKING;
+    die_msg("--destination must end in the task-path element '$want' (built from "
+          . "--task-num, --task-type and --description); omit --destination to have it built")
+        unless basename($params->{destination}) eq $want;
+    return;
+}
+
+# Construct the destination path for task-path element $task_dir.
+#
+# Anchored at find_git_root, never the working directory: a relative base nests
+# the task wherever the caller happens to be. find_git_root is the MAIN tree even
+# from a linked worktree, which is where every task reader (find_base_dir) looks;
+# a task written anywhere else is one no later helper finds. Whether task files
+# belong in the linked worktree instead is an open BACKLOG question ("Task-tree
+# root differs across helpers in a linked worktree"), to be answered for all
+# helpers at once. Outside git the relative base is the only option left.
+#
+# Subtasks (dotted numbers) are nested inside their parent directory, and a
+# subtask whose parent does not resolve is refused — falling through to the
+# top level would create it in the wrong place with no signal.
 sub construct_destination {
-    my ($params, $slug) = @_;
+    my ($params, $task_dir) = @_;
 
     my $config = load_config();
     unless ($config) {
@@ -191,22 +302,103 @@ sub construct_destination {
         exit 2;
     }
 
-    my $base_path = $config->{directory_structure}{base_path} || 'implementation-guide';
-    $slug //= generate_slug($params->{description});
-    my $task_dir = "$params->{task_num}-$params->{task_type}-$slug";
+    # The task tree is fixed at implementation-guide/: every task reader
+    # hardcodes it, so a task created anywhere else is one no helper finds
+    # (Task 292). Refuse any other setting, under either spelling, by key name
+    # only: the value is unvalidated, so it is not echoed.
+    for my $pair (['directory-structure', 'base-path'], ['directory_structure', 'base_path']) {
+        my ($section, $key) = @$pair;
+        next unless exists $config->{$section};
+        refuse_create("$section in cwf-project.json must be an object")
+            if ref $config->{$section} ne 'HASH';
+        my $v = $config->{$section}{$key};
+        next if !defined $v || (!ref $v && ($v eq '' || $v eq 'implementation-guide'));
+        refuse_create("$section.$key is not supported: the task tree is fixed at "
+                    . "implementation-guide (remove the key)");
+    }
 
-    # If subtask (has dots), nest inside parent directory
+    my $base_path = task_root();
+
     if ($params->{task_num} =~ /\./) {
         my $parent_num = get_parent($params->{task_num});
-        if ($parent_num) {
-            my $parent = resolve_num($parent_num);
-            if ($parent) {
-                return "$parent->{full_path}/$task_dir";
-            }
-        }
+        # resolve_any, not resolve_num: two TOP-LEVEL directories sharing the
+        # parent's task-num are refused as ambiguous rather than settled by name
+        # order. Duplicates at any level stop the enumeration (Task 289.2), and a
+        # new task reusing an identifier is refused by refuse_identifier_collision.
+        # An unreadable task root dies inside resolve_any; it gets the same
+        # refusal as the collision check's, not an uncaught die.
+        my ($parent, $perr);
+        eval { ($parent, $perr) = resolve_any($parent_num, $base_path); 1 }
+            or refuse_unreadable(trap_unreadable($@));
+        die_msg("cannot place task $params->{task_num}: its parent task $parent_num "
+              . "does not resolve to one directory ($perr)") unless $parent;
+        # A subtask is created at the pool's format version, so its parent must
+        # be at it too (Task 302.6, D9): one task tree, one set of review rules.
+        my $pool = eval { CWF::WorkflowFiles::pool_version() };
+        refuse_create('parent-version-not-current: ' . ($@ =~ s/\s+\z//r))
+            unless defined $pool;
+        refuse_create("parent-version-not-current: parent task $parent_num is "
+                    . (defined $parent->{format} ? "v$parent->{format}"
+                       : 'unreadable (' . ($parent->{format_error} // 'unreadable') . ')')
+                    . ", and new tasks are v$pool; a subtask cannot be added under it"
+                    . ($parent->{format} ? '. Migrate the parent first (INSTALL.md, Update)' : ''))
+            unless defined $parent->{format}
+                && CWF::Common::version_cmp($parent->{format}, $pool) == 0;
+        return "$parent->{full_path}/$task_dir";
     }
 
     return "$base_path/$task_dir";
+}
+
+# The task tree's root: anchored at find_git_root, the MAIN tree even from a
+# linked worktree (see construct_destination), relative only outside git.
+sub task_root {
+    my $root = find_git_root();
+    return defined $root ? "$root/implementation-guide" : 'implementation-guide';
+}
+
+# A refused creation: nothing has been written. Exit 2, where die_msg's exit 1
+# is for a bad argument.
+sub refuse_create {
+    print STDERR "[CWF] ERROR: $_[0]; task not created\n";
+    exit 2;
+}
+
+# An unreadable task tree means no answer about identifiers is safe, so creation
+# stops. $detail is trap_unreadable's, already rendered through diag_path.
+sub refuse_unreadable {
+    refuse_create("cannot check the task tree for identifier collisions: $_[0]");
+}
+
+# Refuse a task whose task-num or slug another task already uses (Task 295).
+# One walk of the whole tree: a task-num is a position, so equality anywhere is
+# equality at its level, and a slug is a lookup key everywhere (resolve_any
+# refuses a shared one as ambiguous). A record with the requested task-num AND
+# dirname is this task itself — a re-run — and only that record is skipped.
+# Identity, not path, so it holds from a relative path or a linked worktree.
+# Runs after settle_destination, whose basename is the checked dirname, and
+# before anything is written.
+sub refuse_identifier_collision {
+    my ($params) = @_;
+    my $want = basename($params->{destination});
+
+    # No stat gate first: enumerate_tasks returns empty only on ENOENT (the first
+    # task) and dies on any other failure, which refuses. The `; 1` form: a die
+    # whose value is false must still refuse, never read as an empty tree.
+    my (@gaps, @tasks);
+    eval { @tasks = enumerate_tasks(task_root(), on_unreadable => sub { push @gaps, $_[0] }); 1 }
+        or refuse_unreadable(trap_unreadable($@));
+    refuse_create(diag_path($gaps[0]) . ' could not be read, so task identifiers cannot be checked')
+        if @gaps;
+
+    for my $t (@tasks) {
+        my $same_num = $t->{num} eq $params->{task_num};
+        next if $same_num && basename($t->{full_path}) eq $want;
+        next unless $same_num || $t->{slug} eq $params->{slug};
+        my $used = $same_num ? "task-num $params->{task_num}" : "slug '$params->{slug}'";
+        refuse_create("$used is already used by " . diag_path($t->{full_path}));
+    }
+    return;
 }
 
 # Validate task type against config
@@ -220,8 +412,26 @@ sub validate_task_type {
     }
 
     my @supported_types = @{$config->{'supported-task-types'} // [qw(feature bugfix hotfix chore discovery)]};
+
+    # SHAPE, not just membership. supported-task-types is an arbitrary JSON
+    # array, and $type from it becomes a path component AND is interpolated raw
+    # into several stderr messages — including the collision report below, an
+    # agent-read sink where a control byte could forge a report line. Bounding
+    # it here closes every one of those sites at once, which is smaller than
+    # escaping each. Hyphen-tolerant: it must not foreclose a future
+    # hyphenated type token.
+    #
+    # Rejected here rather than filtered out: a configured type that is
+    # unusable should say so, not silently become "not supported".
+    my @malformed = grep { !/\A[a-z][a-z0-9-]{0,31}\z/ } @supported_types;
+    if (@malformed) {
+        print STDERR "Error: cwf-project.json lists a malformed task type\n";
+        print STDERR "Task types must match /\\A[a-z][a-z0-9-]{0,31}\\z/\n";
+        exit 1;
+    }
     unless (grep { $_ eq $type } @supported_types) {
-        print STDERR "Error: Invalid task type '$type'\n";
+        # Not echoed: the value failed validation and may carry a line break.
+        print STDERR "Error: Invalid task type\n";
         print STDERR "Supported types: " . join(", ", @supported_types) . "\n";
         exit 1;
     }
@@ -245,23 +455,131 @@ sub discover_templates {
         exit 3;
     };
 
+    # Read the directory into a list first, exactly as
+    # CWF::Validate::Templates::validate does, then check the set, then
+    # classify each entry. Two passes, not one, because the classification
+    # loop has two hard exits of its own (the classify_entry throw and the
+    # broken-pool-file path below): a set-level check placed after it is
+    # unreachable in precisely the mixed case it exists for — a colliding
+    # letter where one of the two entries is also individually invalid.
+    my @names = sort grep { $_ ne '.' && $_ ne '..' } readdir($dh);
+    closedir($dh);
+
+    # PASS ONE — the set-level check.
+    my @dups = duplicate_phase_letters(@names);
+    for my $dup (@dups) {
+        my ($letter, $colliding) = @$dup;
+        # Built ONLY from the predicate's return value, never from @names.
+        # Every name in it has matched phase_entry_name, so none can carry a
+        # newline, quote or control byte into this agent-read stderr sink —
+        # where a newline would forge an extra '[CWF] ERROR:' line. Pass one
+        # now holds every directory entry, dotfiles and subdirectories
+        # included, so widening this input re-opens the sink. Of $type_dir's
+        # two components only $type is bounded (in validate_task_type); $base
+        # is the checkout path and is bounded by nothing, an exposure shared
+        # with every other message in this file.
+        print STDERR "[CWF] ERROR: Phase letter '$letter' is claimed by more than one "
+                   . "template in $type_dir: " . join(', ', @$colliding) . "\n";
+    }
+    if (@dups) {
+        # The remedy is carried here rather than delegated to 'cwf-manage
+        # validate'. That validator iterates the HARDCODED supported_types(),
+        # while this copier accepts any type in cwf-project.json — so for a
+        # project-defined type it reports OK and never reads this directory.
+        # The floor message below (:790) states the same rule: naming a tool
+        # that cannot see the problem sends half the callers nowhere.
+        print STDERR "[CWF] ERROR: Each workflow phase must have exactly one template. "
+                   . "Remove or rename all but one of the entries named above.\n";
+        exit 2;
+    }
+
+    # PASS TWO — per-entry classification.
+    #
+    # NO PREFILTER. Every entry goes to classify_entry, which refuses what is
+    # not a phase template by name. Narrowing here — even to phase_entry_name —
+    # would drop a mis-named entry before it could be refused, which is the
+    # silent skip Task 262 removed, reintroduced one layer up. The refusal IS
+    # the gate; this pass only has to hand it everything.
     my @templates;
-    while (my $file = readdir($dh)) {
-        next unless $file =~ /\.template$/;
-
+    for my $file (@names) {
         my $symlink_path = "$type_dir/$file";
-        unless (-l $symlink_path) {
-            next;  # Skip non-symlinks
-        }
 
-        my $target = readlink($symlink_path);
-        unless ($target) {
-            print STDERR "Error: Cannot read symlink: $symlink_path\n";
+        # Validity is the validator's rule, applied here rather than restated:
+        # a bare -l test passed a wrong-target or escaping symlink, and dropped
+        # a regular file or a directory without a word.
+        #
+        # Success-flag form, NOT `my $v = eval {...}; if ($@)`. eval BLOCK
+        # returns undef on a throw, and classify_entry returns a bare `return;`
+        # — also undef — for a CLEAN entry. $@ alone would be the only thing
+        # separating "this entry is fine" from "readlink failed".
+        my $v;
+        my $ok = eval { $v = classify_entry($type_dir, $type, $file); 1 };
+        unless ($ok) {
+            # `||`, not `//`: $@ is the empty STRING when unset, never undef, so
+            # a `//` fallback here could never fire and this path would report an
+            # empty reason.
+            my $err = $@ || 'unknown error';
+            $err =~ s/\s+\z//;
+            # Bare 'Error:' matches every other message in this sub, including
+            # the broken-symlink text below that AC9 freezes. The canonical
+            # '[CWF] ERROR:' is used for the floor in main(); migrating this
+            # sub's whole block is the tracked die_msg-lifting backlog item.
+            print STDERR "Error: Cannot classify template entry: $type_dir/$file\n";
+            print STDERR "Reason: $err\n";
             exit 2;
         }
 
-        # Resolve target relative to type directory
-        my $pool_file = File::Spec->rel2abs($target, $type_dir);
+        if ($v) {
+            # One line, and the fix string is deliberately NOT rendered: the
+            # repair route is named instead, which keeps an untrusted entry name
+            # out of anything that reads as a command. 'file' and 'actual'
+            # arrive escaped from the validator. 'expected' is NOT module-authored
+            # text for every category — two of them interpolate the RAW entry
+            # name ("symlink to ../pool/$name"). It is safe here for the same
+            # POSITIONAL reason the fix string is: the entry-name gate returns
+            # first, so a name reaching this line already matches
+            # [a-j]-[a-z-]+\.md\.template. See the invariant note in
+            # CWF::Validate::Templates::classify_entry — move that gate and this
+            # sink re-opens too.
+            warn_msg("Refusing template entry $v->{file}: found $v->{actual}, "
+                   . "expected $v->{expected}. Run 'cwf-manage validate' for details.");
+            warn_msg('Standing requirements will not be injected into this task: '
+                   . 'the b-requirements-plan template was refused.')
+                if $file eq 'b-requirements-plan.md.template';
+            next;
+        }
+
+        # rel2abs RETAINED: $pool_file is not only tested, it is PRINTED below
+        # and by copy_templates, and a concatenated string would name the same
+        # file differently. Built from the literal "../pool/$file" rather than
+        # from the readlink value — classify_entry has just established the link
+        # is exactly that, so this is byte-identical to the previous derivation
+        # without re-reading a target that could have been swapped since.
+        my $pool_file = File::Spec->rel2abs("../pool/$file", $type_dir);
+        # DELIBERATELY still fatal, and deliberately inconsistent with the
+        # refusal above: a correctly-named link to an absent pool file aborts
+        # the run (AC9, pinned by t/template-copier-symlink-refusal.t TC-3),
+        # while a wrong-target link is merely refused (AC3 — one bad entry must
+        # not abort creation). Do not "fix" the asymmetry: the refusal path can
+        # report and continue because the entry is identifiably not ours; a
+        # missing pool file means the pool itself is damaged.
+        #
+        # The collision check above is a THIRD position, and it aborts for a
+        # reason of its own. NOT "the task could never be judged complete" —
+        # a single refused entry costs the task a phase file permanently too
+        # (template_phase_entries counts it either way; see
+        # .cwf/docs/abstractions/central-template-pool.md, "A refusal is
+        # transient; what it costs the task is permanent", and the open backlog
+        # item on reconciling that reader). That consequence is shared, so it
+        # cannot be the discriminator.
+        #
+        # What differs is which phase is affected and whether the operator can
+        # tell. A refusal names one entry and one lost phase: bounded and
+        # legible. A collision leaves TWO entries claiming one phase with no
+        # answer to which the task should get, so every downstream reader
+        # resolves it differently — an ambiguity the operator cannot see from
+        # the created task. Abort where the damage is unbounded; report and
+        # continue where it is not.
         unless (-f $pool_file) {
             print STDERR "Error: Broken symlink detected\n";
             print STDERR "Symlink: $symlink_path\n";
@@ -269,130 +587,58 @@ sub discover_templates {
             exit 2;
         }
 
+        # To a SCALAR first, never inline into the anonymous hash below:
+        # phase_entry_name returns a bare `return` — the empty list — on
+        # failure, which inside a hash constructor shifts every following pair
+        # by one rather than setting the key to undef. It cannot fail here (the
+        # entry-name gate in classify_entry returned above), which is exactly
+        # why the mistake would go unnoticed.
+        my $wf_file = phase_entry_name($file);
+
+        # ONE name, not two. The hashref carries the .md workflow filename and
+        # not the raw entry name, because two names for one thing is the defect
+        # class this task closes one layer up — and nothing prints the raw name
+        # anyway: both error paths above use the $file / $symlink_path
+        # lexicals. wf_file, not phase_name: cwf-checkpoint-commit:66 already
+        # uses $phase_name for the human phrase ("implementation plan").
         push @templates, {
-            name => $file,
+            wf_file => $wf_file,
             pool_file => $pool_file
         };
     }
 
-    closedir($dh);
-
-    # Sort templates alphabetically for consistent ordering
-    @templates = sort { $a->{name} cmp $b->{name} } @templates;
-
+    # No terminal sort: @names is already sorted and @templates is pushed in
+    # that order, and every wf_file is its name minus the same '.template'
+    # suffix, so the two orders agree. The sort moved UP to :295, where it also
+    # makes the per-entry refusal order deterministic — which a terminal sort
+    # could not do, because the refusals are printed during the loop.
     return @templates;
-}
-
-# Get phase sequence from symlinks for a task type
-sub get_phase_sequence {
-    my ($templates_dir, $task_type) = @_;
-
-    my $type_dir = "$templates_dir/$task_type";
-    return () unless -d $type_dir;
-
-    opendir(my $dh, $type_dir) or return ();
-
-    my @phases;
-    while (my $file = readdir($dh)) {
-        # Extract phase letter from filename (e.g., "a-task-plan.md.template" -> "a")
-        if ($file =~ /^([a-j])-.*\.template$/) {
-            push @phases, $1;
-        }
-    }
-
-    closedir($dh);
-
-    # Sort alphabetically to get sequence
-    my @sorted = sort @phases;
-    return @sorted;
-}
-
-# Compute next action based on current phase and task type
-sub compute_next_action {
-    my ($templates_dir, $task_type, $template_file) = @_;
-
-    # Extract phase letter from template filename
-    my ($phase) = $template_file =~ /^([a-j])-/;
-    return "Begin next phase" unless $phase;
-
-    # Get sequence for this task type
-    my @sequence = get_phase_sequence($templates_dir, $task_type);
-    return "Unknown task type" unless @sequence;
-
-    # Find current phase index
-    my $current_idx;
-    for my $i (0..$#sequence) {
-        if ($sequence[$i] eq $phase) {
-            $current_idx = $i;
-            last;
-        }
-    }
-
-    return "Unknown phase" unless defined $current_idx;
-
-    # If last phase, return completion message
-    if ($current_idx >= $#sequence) {
-        return "Task complete";
-    }
-
-    # Get next phase letter
-    my $next_phase = $sequence[$current_idx + 1];
-
-    # Discover template filename for next phase
-    my @templates = discover_templates($templates_dir, $task_type);
-    my $next_file;
-    for my $t (@templates) {
-        if ($t->{name} =~ /^$next_phase-/) {
-            $next_file = $t->{name};
-            last;
-        }
-    }
-    return "Next phase template not found" unless $next_file;
-
-    # Transform filename to command
-    my $command_name = $next_file;
-    $command_name =~ s/^[a-j]-//;              # Remove phase prefix
-    $command_name =~ s/\.md\.template$//;      # Remove extension
-    my $command = "/cwf-" . $command_name;     # Prepend /cwf-
-
-    return $command;
 }
 
 # Compute template variables
 sub compute_variables {
-    my ($params) = @_;
+    my ($params, $templates) = @_;
 
     my %vars;
 
+    # The task's recorded phase set (Task 285): exactly the templates this run
+    # copies, after refusals, in phase order. Written once here and read back by
+    # CWF::TaskLayout::resolve, so a later change to the type's templates does
+    # not change what this task is expected to hold.
+    $vars{phaseSet} = join ', ', map { $_->{wf_file} } @$templates;
+
     # Simple variables
     $vars{description} = $params->{description};
-    $vars{taskId} = "internal-" . $params->{task_num};
+    $vars{trackerId} = "internal-" . $params->{task_num};
     $vars{taskUrl} = "N/A (internal task)";
 
     # Parent task computation
     my $parent = get_parent($params->{task_num});
     $vars{parentTask} = $parent ? $parent : "N/A";
 
-    # Branch name from config pattern
-    my $config = load_config();
-    my $pattern = $config->{'source-management'}{'branch-naming-convention'} // '';
-
-    # Extract slug from destination basename
-    my $basename = basename($params->{destination});
-    my $slug;
-    if ($basename =~ /^\d+-[^-]+-(.+)$/) {
-        $slug = $1;
-    } else {
-        # Fallback to description if basename doesn't match pattern
-        $slug = $params->{description};
-    }
-
-    # Substitute variables in branch pattern (config uses single-brace placeholders)
-    my $branch = $pattern;
-    $branch =~ s/\{task-type\}/$params->{task_type}/g;
-    $branch =~ s/\{task-id\}/$params->{task_num}/g;
-    $branch =~ s/\{description-slug\}/$slug/g;
-    $vars{branchName} = $branch;
+    # The one branch producer: the same shape task-workflow delete and
+    # parent_branch_ancestry read back, from the slug parse_parameters checked.
+    $vars{branchName} = format_branch($params->{task_num}, $params->{task_type}, $params->{slug});
 
     # Add new template variables
     $vars{taskNum} = $params->{task_num};
@@ -427,15 +673,140 @@ sub substitute_variables {
 sub name_to_action {
     my $template = shift;
     return unless defined $template;
-    my $name = $template->{name};
-    $name =~ s/^[a-z]-//;
-    $name =~ s/\.md\.template$//;
+    # wf_file is 'd-implementation-plan.md' — phase_entry_name returns "$1.md"
+    # — so the '.md' must come off or every generated **Next Action** field
+    # names '/cwf-implementation-plan.md', which is not a skill.
+    #
+    # The one inverse of phase_entry_name (Task 265), not a local restatement of
+    # the pattern. phase_entry_name is what produced wf_file, so the forward and
+    # inverse derivations now sit in the same file and cannot drift apart.
+    my $name = phase_stem_of($template->{wf_file});
+    return unless defined $name;
     return "/cwf-" . $name;
+}
+
+# Resolve, extract and locate the standing-requirements block BEFORE any write.
+#
+# Ordering is load-bearing. copy_templates make_paths the destination and then
+# writes one file per iteration over an alphabetically sorted list, and
+# b-requirements-plan.md.template sorts AFTER a-task-plan.md.template — so an
+# error raised mid-loop would leave a created task directory holding a written
+# a-task-plan.md: a partial v2.1 directory that the phase set and SubtaskGate
+# then judge against the full expected set. Failing before any write is what
+# makes "creates no task" true rather than aspirational.
+#
+# Args: $templates (arrayref from discover_templates), $templates_dir
+# Returns: undef when the selected set has no b-template (the check is a no-op),
+#          else a hashref { text, anchor_text, first, last } for that template.
+sub standing_requirements_preflight {
+    my ($templates, $templates_dir) = @_;
+
+    # A no-op unless the selected set actually contains the b-template. The set
+    # comes from the per-type symlink directory, so an installed project that
+    # removed a symlink, or a user-defined type, must not have ALL task creation
+    # aborted by a check about a file it does not use.
+    my ($b_template) =
+        grep { $_->{wf_file} eq 'b-requirements-plan.md' } @$templates;
+    return undef unless $b_template;
+
+    # The .cwf root is derived from the ALREADY-RESOLVED templates dir
+    # (`<root>/.cwf/templates`), not from find_git_root().
+    #
+    # find_git_root() returns undef outside a repo, and concatenating that yields
+    # `/.cwf/docs/conventions/...` — an uninitialised warning and an abort of ALL
+    # task creation naming a filesystem-root path the user cannot act on. That
+    # matters here specifically because this script is written to tolerate a
+    # non-git tree: find_templates_directory carries three relative fallbacks for
+    # exactly that case, so a git-root dependency in this half would hard-abort
+    # the half the other half deliberately supports. plan-mechanical-check, the
+    # other consumer of the same resolution point, guards find_git_root and exits
+    # with a message; deriving from $templates_dir fails safe instead, and keeps
+    # both halves of this script reading from one tree.
+    my $convention = standing_requirements_path(dirname($templates_dir));
+
+    # Resolution is presence-based: it asks whether the file exists and nothing
+    # about what is inside it. Every defect in the CONTENT therefore surfaces
+    # here, as one of these aborts, and each names the resolved file — a project
+    # whose convention blocks task creation must be told which file to fix.
+    my ($cerr, $ctext) = md_section($convention, $STANDING_TITLE);
+    die_msg("cannot read '$STANDING_TITLE' from $convention (reader failed)")
+        if defined $cerr && $cerr eq 'readfail';
+    die_msg("$convention has no '## $STANDING_TITLE' section")
+        if defined $cerr && $cerr eq 'nomatch';
+    die_msg("$convention has an empty '## $STANDING_TITLE' section")
+        if defined $cerr && $cerr eq 'empty';
+    die_msg("$convention has more than one '## $STANDING_TITLE' section; "
+            . "the standing requirements have no well-defined value")
+        if defined $cerr && $cerr eq 'multiple';
+    die_msg("cannot extract '$STANDING_TITLE' from $convention ($cerr)")
+        if defined $cerr;
+
+    my $tpl = $b_template->{pool_file};
+    my ($terr, $ttext, $tfirst, $tlast) = md_section($tpl, $STANDING_TITLE);
+    die_msg("cannot read '$STANDING_TITLE' from $tpl (reader failed)")
+        if defined $terr && $terr eq 'readfail';
+    die_msg("$tpl has no '## $STANDING_TITLE' anchor section; refusing to create "
+            . "a requirements file with no standing requirements")
+        if defined $terr && $terr eq 'nomatch';
+    die_msg("$tpl has more than one '## $STANDING_TITLE' section")
+        if defined $terr && $terr eq 'multiple';
+    # 'empty' on the TEMPLATE is not an abort in its own right: the anchor's body
+    # is placeholder prose that is about to be discarded, and md_section still
+    # returns the located range for it.
+    die_msg("cannot extract '$STANDING_TITLE' from $tpl ($terr)")
+        if defined $terr && $terr ne 'empty';
+
+    # Belt and braces on the invariant this whole sub exists to uphold: a range
+    # that is not fully resolved must abort HERE, before copy_templates creates
+    # the destination directory — never reach splice_standing_requirements, which
+    # runs mid-loop with a-task-plan.md already written.
+    die_msg("cannot locate the '$STANDING_TITLE' anchor range in $tpl")
+        unless defined $tfirst && defined $tlast && defined $ttext;
+
+    return {
+        text        => $ctext,
+        anchor_text => $ttext,
+        first       => $tfirst,
+        last        => $tlast,
+    };
+}
+
+# Replace the anchor section in already-substituted b-file content.
+#
+# Runs AFTER substitute_variables, and the spliced text is never itself
+# variable-substituted: substitute_variables is a global s/\{\{key\}\}/value/g
+# over the whole file, so splicing first would rewrite any {{-shaped text in the
+# convention in the b-file but not in the convention — and plan-mechanical-check,
+# a comparison of exactly those two, would report a finding on every task,
+# forever.
+sub splice_standing_requirements {
+    my ($content, $pre, $path) = @_;
+
+    my @lines = split /^/, $content;
+    my ($i, $j) = ($pre->{first} - 1, $pre->{last} - 1);
+    die_msg("$path: standing-requirements anchor range $pre->{first}-$pre->{last} "
+            . "is outside the substituted file")
+        if $j > $#lines || $i < 0;
+
+    # The anchor heading and its placeholder body contain no {{}}, so the
+    # section is invariant under substitution — but that is an argument, not a
+    # guarantee. Assert it, so a line shift is a loud failure rather than a
+    # silent wrong splice.
+    # Through the shared normaliser, not a second copy of its three lines: this
+    # comparison and md_section's own must agree byte for byte or the assertion
+    # below fires on a file nobody touched.
+    my $found = md_normalise_section([ @lines[$i .. $j] ]);
+    die_msg("$path: the standing-requirements anchor moved or changed under "
+            . "variable substitution; refusing to splice")
+        if $found ne $pre->{anchor_text};
+
+    splice @lines, $i, $j - $i + 1, $pre->{text};
+    return join '', @lines;
 }
 
 # Copy templates to destination with variable substitution
 sub copy_templates {
-    my ($templates, $dest, $vars, $templates_dir, $task_type) = @_;
+    my ($templates, $dest, $vars, $standing) = @_;
 
     my @created;
     my @overwritten;
@@ -452,21 +823,22 @@ sub copy_templates {
     while (@$templates) {
         my $template = shift @$templates;
         my $pool_file = $template->{pool_file};
-        my $filename = $template->{name};
-
-        # Remove .template extension for destination
-        $filename =~ s/\.template$//;
+        # Already the destination filename — phase_entry_name produced it in
+        # discover_templates, so there is no suffix to strip here.
+        my $filename = $template->{wf_file};
         my $dest_file = "$dest/$filename";
 
-        # Read pool template
-        open(my $fh, '<', $pool_file) or do {
-            print STDERR "Error: Cannot read template file: $pool_file\n";
-            print STDERR "Reason: $!\n";
+        # Read pool template, as characters: md_section's spliced convention
+        # text is characters too (it is non-ASCII: an em-dash), and the write encodes
+        # once. Mixing bytes with it would latin-1-upgrade any non-ASCII in
+        # {{description}} into mojibake, and plan-mechanical-check would then
+        # report a standing-requirements deviation on that task forever.
+        my ($content, $why, undef, $detail) = read_text($pool_file);
+        unless (defined $content) {
+            print STDERR "Error: Cannot read template file: " . display($pool_file) . "\n";
+            print STDERR "Reason: $why ($detail)\n";
             exit 3;
-        };
-
-        my $content = do { local $/; <$fh> };
-        close($fh);
+        }
 
         # Compute nextAction by peeking at next template in queue
         my %template_vars = %$vars;  # Copy vars
@@ -475,30 +847,20 @@ sub copy_templates {
         # Substitute variables
         $content = substitute_variables($content, \%template_vars);
 
+        # Then, and only then, splice the standing requirements in.
+        $content = splice_standing_requirements($content, $standing, $dest_file)
+            if $standing && $filename eq 'b-requirements-plan.md';
+
         # Check if file exists (for idempotency tracking)
         my $exists = -f $dest_file;
 
-        # Write atomically using temp file + rename
-        my $temp_file = "$dest_file.tmp.$$";
-        open(my $out, '>', $temp_file) or do {
-            print STDERR "Error: Cannot write to destination: $temp_file\n";
-            print STDERR "Reason: $!\n";
+        # Same-directory temp file and rename, 0600.
+        unless (eval { write_text($dest_file, $content, mode => 0600); 1 }) {
+            (my $e = $@) =~ s/\s+\z//;
+            print STDERR "Error: Cannot write to destination: " . display($dest_file) . "\n";
+            print STDERR "Reason: $e\n";
             exit 3;
-        };
-
-        print $out $content;
-        close($out);
-
-        # Set permissions before rename
-        chmod 0600, $temp_file;
-
-        # Atomic rename
-        rename $temp_file, $dest_file or do {
-            unlink $temp_file;
-            print STDERR "Error: Cannot rename temp file: $temp_file -> $dest_file\n";
-            print STDERR "Reason: $!\n";
-            exit 3;
-        };
+        }
 
         # Track created vs overwritten
         if ($exists) {
@@ -514,33 +876,29 @@ sub copy_templates {
 
 # Output results in requested format
 sub output_results {
-    my ($params, $created, $overwritten) = @_;
+    my ($params, $created, $overwritten, $branch) = @_;
 
     my $total = @$created + @$overwritten;
 
     if ($params->{format} eq 'json') {
-        # JSON output
-        print "{\n";
-        print qq(  "destination": "$params->{destination}",\n);
-        print qq(  "task_type": "$params->{task_type}",\n);
-        print qq(  "task_num": "$params->{task_num}",\n);
-        print qq(  "files_created": [);
-        print join(", ", map { qq("$_") } @$created);
-        print "],\n";
-        print qq(  "files_overwritten": [);
-        print join(", ", map { qq("$_") } @$overwritten);
-        print "],\n";
-        print qq(  "warnings": );
-        if (@$overwritten) {
-            print "[\"Overwritten " . scalar(@$overwritten) . " existing file(s)\"]";
-        } else {
-            print "[]";
-        }
-        print ",\n";
-        print qq(  "total_files": $total\n);
-        print "}\n";
+        # Encoded, not interpolated: destination is an on-disk path, so
+        # json_text decodes it (A7); STDOUT's layer encodes the text once.
+        print JSON::PP->new->pretty->indent_length(2)->canonical->encode(CWF::Common::json_text({
+            destination       => $params->{destination},
+            task_type         => $params->{task_type},
+            task_num          => $params->{task_num},
+            branch            => $branch,
+            files_created     => [@$created],
+            files_overwritten => [@$overwritten],
+            warnings          => @$overwritten
+                ? ["Overwritten " . scalar(@$overwritten) . " existing file(s)"] : [],
+            total_files       => $total + 0,
+        }));
     } else {
         # Markdown output
+        # Branch first: callers act on it, and it is built only from validated
+        # parts, so no line printed before it can impersonate it.
+        print "Branch: $branch\n";
         print "Template files copied to: $params->{destination}\n";
 
         if (@$created) {
@@ -567,10 +925,43 @@ sub main {
     my %params = parse_parameters(@ARGV);
     my $templates_dir = find_templates_directory();
     my $config = validate_task_type($params{task_type});
+    settle_destination(\%params);
+    # No phase file is created in a v2.0 task (Task 308): exit 66, before anything.
+    CWF::TaskPath::refuse_if_unsupported($params{destination}) if -d $params{destination};
+    refuse_identifier_collision(\%params);
     my @templates = discover_templates($templates_dir, $params{task_type});
-    my %variables = compute_variables(\%params);
-    my ($created, $overwritten) = copy_templates(\@templates, $params{destination}, \%variables, $templates_dir, $params{task_type});
-    output_results(\%params, $created, $overwritten);
+    # The floor. Before this, a type directory whose entries were every one of
+    # them refused produced a silent success and an empty task directory.
+    # Placed before standing_requirements_preflight, so it lands before
+    # copy_templates' make_path: no task is left behind.
+    #
+    # The message must not assert a cause it has not established: an empty set
+    # means EITHER the directory holds no candidates at all OR every candidate
+    # was refused, and only the second is preceded by a warning. Naming just one
+    # would send half the callers to a `cwf-manage validate` that reports OK.
+    unless (@templates) {
+        print STDERR "[CWF] ERROR: No phase templates to copy from "
+                   . "$templates_dir/$params{task_type}. Either the directory holds no "
+                   . "<a-j>-<slug>.md.template entries, or every one of them was refused "
+                   . "(each refusal is named above). Run 'cwf-manage validate' to check "
+                   . "the template symlinks.\n";
+        exit 2;
+    }
+    # The stack rule refuses here, before anything is created (FR2 of Task 283).
+    unless (eval { CWF::TaskStack::create_allowed($params{task_num}); 1 }) {
+        print STDERR "[CWF] ERROR: $@";
+        exit 4;
+    }
+    my %variables = compute_variables(\%params, \@templates);
+    # Before copy_templates, which creates the destination directory: every
+    # standing-requirements failure must abort with no task on disk.
+    my $standing = standing_requirements_preflight(\@templates, $templates_dir);
+    my ($created, $overwritten) = copy_templates(\@templates, $params{destination}, \%variables, $standing);
+    output_results(\%params, $created, $overwritten, $variables{branchName});
+    # One-shot: a left-over file would be the next task's description.
+    if (exists $params{description_file} && !unlink $params{description_file}) {
+        warn_msg("template-copier: could not remove " . printable($params{description_file}) . ": $!");
+    }
     return;
 }
 

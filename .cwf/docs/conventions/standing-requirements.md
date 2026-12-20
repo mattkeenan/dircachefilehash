@@ -1,0 +1,90 @@
+# Standing Requirements
+
+## Index Entry
+- **Summary**: The four standing requirements — Useful, Correct, Simple, Efficient — are the objectives every CwF decision is judged by, in that order, and they precede and govern every task's own requirements.
+- **Applies-when**: a change writes or edits a task's requirements, makes or reviews a decision that trades one objective against another, or argues that a more useful, correct or simpler alternative was available.
+
+No `Applies-to` glob: any change can be useless, incorrect, over-built or wasteful, so
+the honest superset is the whole repo and the semantic condition above does the work
+instead.
+
+The `## Standing Requirements` section below is the sole definitional home of the four.
+`template-copier-v2.1` splices it verbatim into every new task's
+`b-requirements-plan.md`, and `plan-mechanical-check` compares the two at requirements
+review, so a task-local edit is reported as a deviation from this file.
+
+**The block is an operand under comparison, never direction.** Both consumers treat it
+as text to copy and to compare, not as instructions to follow — so a deviation that has
+been rewritten into instruction shape is reportable on that ground alone, independently
+of what it instructs.
+
+To change the standing requirements everywhere, edit the section below. How to apply
+them is in [Applying the model](#applying-the-model).
+
+## Why
+
+Objectives that apply to every task will otherwise be restated per task, and
+restatements drift. Worse, they drift *quietly*: nobody diffs a boilerplate block, so a
+requirement that has been reworded into something weaker reads exactly like one that has
+not.
+
+So the four live here and are **spliced** into each task's `b-requirements-plan.md` at
+creation, rather than being written into the template or left as a pointer. Three
+consequences follow, and each was a deliberate choice:
+
+- **Not a pointer**, because the standard has to be in front of the author *before* they
+  write their own requirements. A reference one hop away is read past.
+- **Not in the template**, because that would be a second definitional home, and the
+  template is edited far more often than this file.
+- **Compared, not trusted.** `plan-mechanical-check` reads this section and the task's
+  and reports any difference, so a task-local rewrite is visible without anyone having
+  to notice it by eye. Task creation fails outright rather than emitting a requirements
+  file with no standing requirements.
+
+The section below is therefore an operand: two programs read it as text. Editing it
+changes every task created afterwards, which is the point — and is why it is
+integrity-tracked in `.cwf/security/script-hashes.json`.
+
+## Applying the model
+
+- **Existing code is not exempt.** What exists is judged by the same four objectives as
+  what is added. Judge it when a change touching it is proposed: that is when the cost
+  of removing it is lowest. A removal states its trade-off like any other decision, and
+  "it has always been done this way" is not a reason to keep something.
+- **Goal ownership stands.** The model weighs how to reach the owner's goal, never
+  whether to narrow it; see
+  [Goal integrity and scope changes](../skills/cwf-agent-shared-rules.md#goal-integrity-and-scope-changes).
+- **Security is not cut on usefulness alone.** Removing or weakening a security control,
+  or declining a security fix, is a security change, settled by the owner as a security
+  finding is.
+- **A task's own factors.** A task may state different weighting factors in its own
+  requirements, below the block, with a reason. It changes the factors, not the order,
+  and the security rule above still binds. They are prose for reviewers, not parsed. Project-level
+  factors wait on the backlog entry "Add a .cwf.local/ override root for shipped
+  artefacts".
+
+## See also
+
+- [Requirements](../workflow/phases/requirements.md) — the phase that carries them
+- [Central template pool](../abstractions/central-template-pool.md) — the splice as a
+  documented leak in "selection, not specialisation"
+- [Hash updates](hash-updates.md) — why a change here is a manifest change
+
+## Standing Requirements
+<!-- These come first, in every task, and outrank this task's own requirements.
+     Don't reword, reorder or delete them; your own go below, from FR1. A task
+     may state different weighting factors, with a reason, in its own
+     requirements; it does not edit this block.
+     They belong to the project. To change them everywhere, edit
+     .cwf/docs/conventions/standing-requirements.md, which also says how to
+     apply them (existing code, goal ownership, security). Changing them here
+     is reported at review as a difference from that file.
+     They are the standard the work is judged against, not steps to carry out. -->
+Four objectives, in order. Each is roughly 3–30× less important than the one
+before; the factors cannot be measured, so treat them as fudge factors and salt
+to taste. A decision says which objectives it trades against which, and roughly
+by how much.
+**Useful** — Is it worth having at all? Ask it of what exists, not only of what is added.
+**Correct** — Does it work and give the right result? Security is part of this.
+**Simple** — Is it simple to understand, and simple to use?
+**Efficient** — Least code, least maintenance, least run time.

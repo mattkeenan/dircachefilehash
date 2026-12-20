@@ -3,7 +3,7 @@
 # Part of Task 40: Complete helper script migration to trampoline architecture
 #
 # This updates documentation/prose references from old script names to new trampoline calls
-# Note: Actual executable calls were already updated in commit f91f1f3
+# Note: Actual executable calls were already updated in commit b132c4b
 
 set -e
 

@@ -1,0 +1,1030 @@
+#!/usr/bin/env perl
+#
+# review-report-preserve - Copy this round's reviewer reports out of the scratch
+# directory and into the task tree, staged for commit (CWF Task 274).
+#
+# The usage, the output, the exits and the closed cause vocabulary are the POD
+# at the foot of this file; --help renders it.
+#
+# THE PROBLEM THIS REPLACES. Preservation was prose: `plan-review.md` told the
+# model to read each report and write a copy with a composed header, and the
+# exec skills did not do it at all. A step described to a model is a step that
+# is sometimes performed, and the evidence it produces is the only durable
+# record of what a reviewer said: the scratch copies live in /tmp, outside git,
+# and last only until a reaper or the next round supersedes them. Everything
+# here is deterministic, so it belongs in code.
+#
+# What it does, once, per review round:
+#
+#   1. Read the family's run marker, TTL-EXEMPT, and cross-check that it names
+#      the task the caller claims.
+#   2. Resolve the task directory from --task-num.
+#   3. Allocate the round's directory, <rev12>-<epoch>.
+#   4. Ask CWF::SecurityReview::classify_dir for each expected lens's state,
+#      passing the marker's epoch so the dating agrees with step 1's read.
+#   5. For each lens whose state is `findings` or `error`: read the report,
+#      replace the private locations in it (the scratch parent, the repository
+#      root, the home and its dashed spellings; CWF::ReportPreserve), compose a
+#      header, write header+body, verify the length, `git add`, and verify it
+#      staged. A location that cannot be determined refuses the whole run.
+#   6. When every lens preserved or had nothing to preserve, its staging
+#      included, write and stage the round's `round` record (Task 302.2),
+#      verified and reported apart from the lenses.
+#
+# Steps 1–3, and the writing in 5, live in CWF::ReportPreserve (Task 281),
+# because the hand-back hook writes the same preserved report and the two writes
+# are one only if both compose the same bytes. The TTL exemption and the
+# containment checks are explained there. What stays here is argument handling,
+# the classify, the staging and its verification, and the stdout record.
+#
+# There is no `allocation-capped`. The run directory's name is a pure function
+# of the marker, so a re-run and a foreign collision are INDISTINGUISHABLE by
+# name and a bounded search would have no discriminator to branch on. EEXIST
+# always means this run again: reuse the directory, write only the lenses not
+# yet present, and let the per-lens `destination-exists` refusal cover a
+# foreign occupant.
+#
+# Exit 2 is deliberately skipped. `security-review-changeset` uses exit 2 as the
+# load-bearing cap-breach signal the exec skills branch on, inside the same
+# phase as this helper. Reusing it would give one code two meanings in one
+# phase; 3 is free.
+#
+use strict;
+use warnings;
+use utf8;
+use FindBin;
+use lib "$FindBin::Bin/../../lib";
+use CWF::Common qw(capture_git find_git_root is_changeset_reviewer
+                    review_report_path context_records_of round_file_path
+                   skipped_text skip_reason_state capture_lock_path review_lock preserved_run_path);
+use CWF::Seal ();
+use CWF::IO qw(decode_text display init_script pod_usage read_bytes);
+use CWF::SecurityReview qw(classify_dir verdict_detail);
+use CWF::ReportPreserve qw(preserved_run_dir preserve_lens preserve_round body_bound
+                           private_locations held_reports held_line);
+use CWF::Privacy ();
+use CWF::Validate::Security qw(integrity_set ignored_digest);
+use CWF::TaskState qw(round_letter round_record_read review_wf_file wf_lens_set
+                      shared_rounds records_windows round_limit);
+use CWF::TaskPath qw(trap_format_version);
+use CWF::ArtefactHelpers qw(stage stage_refusal one_line);
+use Getopt::Long ();
+use CWF::TaskLayout ();
+init_script();
+
+
+my $PROG = 'review-report-preserve';
+
+# Seconds the record step waits for the capture lock (Task 318, c- D5); a test
+# sets it sub-second.
+our $RECORD_LOCK_BOUND = 10;
+
+# What a refused round's cause tells the operator to do. Only a verifying record
+# with a different verdict is a second verdict; an occupant this helper cannot
+# read or verify is a provenance question, handled as `source-untrusted` is.
+my %ROUND_ADVICE = (
+    'round-diverged'  => ' — this round already recorded a different verdict; run a new round',
+    'round-untrusted' => ' — this helper did not write it; do not re-run to clear it, report it'
+                       . ' to the owner',
+);
+
+# Exit through the POD: its SYNOPSIS on stderr for a usage error, the operator
+# sections on stdout for --help, so neither can drift from the documentation.
+# The maintainer rationale is the comment block above, which no POD reader sees.
+# CWF::IO::pod_usage renders in-process (no perldoc, no shell) and encodes once.
+sub usage_exit {
+    my ($code) = @_;
+    my $fh = $code ? \*STDERR : \*STDOUT;
+    pod_usage(-exitval => $code, -output => $fh,
+              $code ? (-verbose => 0)
+                    : (-verbose => 99,
+                       -sections => [qw(SYNOPSIS OPTIONS OUTPUT), 'EXIT STATUS', 'CAUSES']));
+}
+
+
+sub fail {
+    my ($cause, $detail) = @_;
+    warn "[CWF] ERROR: $PROG: $cause: $detail\n";
+    return;
+}
+
+# ---- Argument parsing --------------------------------------------------------
+# Core Getopt::Long: `--opt=value` and `--opt value` both, as
+# security-review-classify takes them, so the two helpers in one skill step are
+# not two grammars to remember.
+my %opt;
+my $parsed = do {
+    local $SIG{__WARN__} = sub { warn "[CWF] ERROR: $PROG: $_[0]" };
+    Getopt::Long::Configure('no_ignore_case', 'no_auto_abbrev');
+    Getopt::Long::GetOptions(\%opt, 'family=s', 'task-num=s', 'expect=s', 'phase-stem=s',
+                             'phase=s', 'skipped=s', 'refresh', 'help|h');
+};
+usage_exit(1) unless $parsed;
+usage_exit(0) if $opt{help};
+
+# --phase-stem takes a phase stem and is mapped to its review token here; the old
+# --phase (removed next minor) took the token itself. Either is cross-checked
+# against the marker below; a value naming no review token is refused unechoed,
+# as the marker-mismatch refusal would print it.
+{
+    my ($value, $name) = CWF::Common::resolve_renamed_flag(
+        prog => $PROG, new => '--phase-stem', old => '--phase',
+        new_value => $opt{'phase-stem'}, old_value => $opt{phase});
+    if (defined $name) {
+        $value = CWF::TaskLayout::review_token_of_flag($name, $value);
+        unless (defined $value) {
+            warn "[CWF] ERROR: $PROG: invalid $name ("
+               . ($name eq '--phase-stem' ? 'a reviewed phase stem, e.g. design-plan'
+                                          : 'a review token, e.g. design')
+               . ")\n";
+            usage_exit(1);
+        }
+    }
+    $opt{phase} = $value;
+}
+if (@ARGV) {
+    warn "[CWF] ERROR: $PROG: unknown argument '$ARGV[0]'\n";
+    usage_exit(1);
+}
+
+if ($opt{refresh}) {
+    # Task 324: a round is write-once; a late report enters through a new round.
+    warn "[CWF] ERROR: $PROG: --refresh was removed: run a new round to take in a late report\n";
+    exit 1;
+}
+
+for my $k (qw(family task-num expect)) {
+    next if defined $opt{$k} && length $opt{$k};
+    warn "[CWF] ERROR: $PROG: --$k is required\n";
+    usage_exit(1);
+}
+
+unless ($opt{family} eq 'changeset' || $opt{family} eq 'plan') {
+    warn "[CWF] ERROR: $PROG: --family must be 'changeset' or 'plan', "
+       . "not '$opt{family}'\n";
+    usage_exit(1);
+}
+
+unless ($opt{'task-num'} =~ /\A[0-9]+(?:\.[0-9]+)*\z/aa) {
+    warn "[CWF] ERROR: $PROG: --task-num must be decimal notation "
+       . "(digits and dots)\n";
+    usage_exit(1);
+}
+my $task_num = $opt{'task-num'};
+
+# EVERY --expect entry is validated against the closed reviewer roster BEFORE any
+# path is constructed. `is_changeset_reviewer` is exact membership, not a
+# pattern, so `..`, `/` and the empty string fail by construction — no
+# unvalidated string ever reaches a constructed path.
+my (@expect, %expected);
+for my $name (split /,/, $opt{expect}, -1) {
+    unless (is_changeset_reviewer($name)) {
+        warn "[CWF] ERROR: $PROG: invalid --expect entry '$name' "
+           . "(not a known reviewer)\n";
+        usage_exit(1);
+    }
+    # Refused here, so the cause names the invocation rather than surfacing at
+    # compose_round as round-invalid, a fault of this helper's own.
+    if ($expected{$name}++) {
+        warn "[CWF] ERROR: $PROG: duplicate --expect entry '$name'\n";
+        usage_exit(1);
+    }
+    push @expect, $name;
+}
+
+my $root = find_git_root();
+unless (defined $root) {
+    warn "[CWF] ERROR: $PROG: not inside a git repository\n";
+    exit 1;
+}
+
+# ---- The round's directory ---------------------------------------------------
+# ONE derivation, shared with the hand-back hook and the classify:
+# CWF::ReportPreserve::preserved_run_dir. It holds the reasoning for the
+# TTL-exempt marker read, the task and phase cross-checks, and the two
+# containment checks around the mkdir.
+my ($run, $rcause, $rdetail) = preserved_run_dir($opt{family},
+    task_num => $task_num, phase => $opt{phase}, prog => $PROG);
+unless ($run) {
+    fail($rcause, $rdetail);
+    exit 1;
+}
+my ($phase, $key, $scratch) = @{$run}{qw(phase key scratch)};
+
+# ---- The skipped lenses (Task 324: --skipped, written into the round file) ----
+my @skipped;
+if (defined $opt{skipped}) {
+    my ($pairs, $serr) = CWF::Common::parse_skipped($opt{skipped});
+    unless ($pairs) { fail('skipped-invalid', $serr); exit 1 }
+    @skipped = map { [lc $_->[0], $_->[1]] } @$pairs;
+    if (my ($both) = grep { $expected{ $_->[0] } } @skipped) {
+        fail('skipped-invalid', "$both->[0] is both launched and skipped");
+        exit 1;
+    }
+}
+
+# ---- The task's format version (Task 302.6) -----------------------------------
+# Read once, before anything is written: a version that cannot be read refuses
+# here with its class, never falls through to "this phase keeps no rounds".
+my ($format_version, $round_letter);
+unless (eval { $format_version = CWF::TaskPath::detect_format($run->{task_dir});
+               $round_letter   = round_letter($opt{family}, $phase, $run->{task_dir}); 1 }) {
+    fail(trap_format_version($@));
+    exit 1;
+}
+
+# ---- Per-lens states ---------------------------------------------------------
+# The round is PASSED, not re-derived. `run_attribution` re-reads the marker at
+# the default TTL, so in exactly the expired case the exemption exists for, the
+# re-derivation would fail, no report would be dated, and a surviving PREVIOUS
+# round's report would be preserved as this round's committed evidence.
+#
+# UNDER THE FAMILY'S CAPTURE LOCK, held SHARED from the classify until the round
+# file is written (Task 318, D5): a capture holds it exclusive for its decision
+# and write, so it either lands before this read (and is classified) or sees the
+# round file and is held. A capture in progress cannot be lost between them.
+my ($res, %state, $locs, $pstate, %summary, @wrote, @written, %preserved_rel);
+my ($preserved, $refused, $round_line) = (0, 0, 'not recorded (lens-refused)');
+my ($capture_lock, $clerr) = capture_lock_path($opt{family});
+my ($lock_got, $lock_why) = defined $capture_lock
+    ? review_lock($capture_lock, 'sh', $RECORD_LOCK_BOUND, \&record_step, \&lock_log)
+    : ('unusable', "no capture lock path ($clerr)");
+if ($lock_got ne 'locked') {
+    my $cause = $lock_got eq 'timeout' ? 'capture-busy' : 'capture-lock-unusable';
+    print "round: refused ($cause)\n";
+    fail($cause, $lock_got eq 'timeout'
+        ? "a reviewer's report is being captured for round $key — nothing was written; re-run"
+        : "$lock_why — nothing was written for round $key");
+    print "preserved 0 of ", scalar(@expect), " lenses into $key\n";
+    exit 3;
+}
+
+sub record_step {
+$res = classify_dir($scratch, $phase, \@expect, run => $run, prog => $PROG);
+%state = map { $_->[0] => $_->[1] } @{ $res->{states} };
+# A `missing:` lens produced nothing this round. That is a terminal recorded
+# state the closure gate does not require corroboration for, so it preserves
+# nothing and does NOT refuse — refusing would hard-stop a phase over a
+# legitimately recorded absence.
+$state{$_} = 'capture-absent' for @{ $res->{missing} };
+
+# The private locations, resolved once from the root the hook also uses, so every
+# write, the summary and the divergence compare share one set (Task 316). Only
+# when there is something to rewrite: a clean v2.1 round is not stopped by a host
+# fault it cannot leak through. A refusal writes nothing.
+my @to_preserve = grep { ($state{$_} // '') =~ /\A(?:findings|error)\z/ } @expect;
+if (@to_preserve) {
+    my ($why, $ldetail);
+    ($locs, $pstate, $why, $ldetail) = privacy_inputs($run->{root});
+    unless ($locs) {
+        fail($why, "$ldetail — nothing was written; fix the cause and re-run");
+        print "$_: refused ($why)\n" for @to_preserve;
+        print "preserved 0 of ", scalar(@expect), " lenses into $key\n";
+        exit 3;
+    }
+}
+
+# Every body this run compares or writes is fixed one way: the locations, then
+# the scanner's redact (CWF::Privacy::fix_clear), so this helper and the capture
+# path agree byte for byte. A fault in it is the scanner's: ($octets, undef) or
+# (undef, $why), refused per lens in the loop below, as preserve_lens does.
+my $try_fix = sub {
+    my ($octets) = @_;
+    return (undef, undef) unless defined $octets;
+    return CWF::Privacy::fix_clear($run->{root}, $octets, locs => $locs, state => $pstate);
+};
+# Before the loop, with nothing written yet, a fault refuses the whole run.
+my $fixed = sub {
+    my ($out, $why) = $try_fix->($_[0]);
+    return $out unless defined $why;
+    fail('scanner-broken', "the privacy scanner is broken: $why — fix the cause and re-run");
+    exit 3;
+};
+my $refuse_broken = sub {
+    my ($lens, $why) = @_;
+    print "$lens: refused (scanner-broken)\n";
+    fail('scanner-broken', "the privacy scanner is broken: $why — fix the cause and re-run");
+};
+
+# ---- Preserve ----------------------------------------------------------------
+# @wrote: what this run wrote, for the `wrote:` / `not written:` report on a
+# failure after the first write (D10). @written: written but not yet known to
+# be staged, [$lens, $abs_path]; a lens moves from there to the stdout record
+# only once its staging has been verified. %preserved_rel: lens => repo-relative
+# path of its staged report.
+
+# A skipped lens has no report and is never in the tally; it is printed so the
+# operator sees that the round recorded it without a reviewer.
+print "$_->[0]: skipped ($_->[1])\n" for @skipped;
+
+for my $lens (@expect) {
+    my $st = defined $state{$lens} ? $state{$lens} : 'capture-absent';
+    unless ($st eq 'findings' || $st eq 'error') {
+        print "$lens: nothing to preserve ($st)\n";
+        next;
+    }
+
+    my $src = review_report_path($scratch, $lens, $phase);
+    unless (defined $src) {
+        print "$lens: refused (source-missing)\n";
+        fail('source-missing', "cannot form a report path for '$lens'");
+        $refused++;
+        next;
+    }
+
+    # THE PRESERVED COPY IS THE AUTHORITY (Task 281). The hand-back placed it
+    # from the octets the capture path received, so it is re-staged as it stands
+    # — never recomposed, which would turn a reaped over-cap artefact into a
+    # different header and a good copy into `destination-exists`. A current
+    # scratch report, if there is one, must be the copy's body: the copy is
+    # header + "\n" + those octets after path normalisation, so a SUFFIX compare
+    # with the normalised scratch body decides.
+    #
+    # Only a CURRENT-run scratch report is compared, dated by the stat of the
+    # descriptor that was read. An absent or previous-round one says nothing
+    # about this copy; anything else that cannot be read may be a substitution,
+    # so it diverges.
+    #
+    # Whatever the scratch report, the copy is never staged with a private path
+    # in it (Task 316): a copy written before normalisation, or one whose Author
+    # Response names a location, refuses `copy-not-normalised`. So does one whose
+    # Author Response stub was edited, since its region cannot then be found.
+    # These are the author's to fix, not a provenance question, so they do not
+    # use `source-diverged`.
+    if (($res->{source}{$lens} // '') eq 'preserved') {
+        # The copy's octets as classify read and judged them, not a second read.
+        my ($dest, $copy) = @{ $res->{copy}{$lens} };
+        my $bound = body_bound($copy);
+        my $region = $bound ? substr($copy, length($copy) - $bound->[0]) : undef;
+        my ($fixed_region, $fwhy) = $try_fix->($region);
+        if (defined $fwhy) {
+            $refuse_broken->($lens, $fwhy);
+            $refused++;
+            next;
+        }
+        my $raw = !defined $region           ? 'its Author Response stub is not intact'
+                : $fixed_region ne $region   ? 'it holds a private location or term'
+                :                              undef;
+        if (defined $raw) {
+            print "$lens: refused (copy-not-normalised)\n";
+            fail('copy-not-normalised', "the preserved copy $dest cannot be staged: $raw — "
+               . 'restore the stub or remove the path from the Author Response and re-run; '
+               . 'a copy written before Task 316 needs a new round');
+            $refused++;
+            next;
+        }
+        my ($body, $bwhy, $bst, $bdetail) = read_bytes($src);
+        my ($fbody, $bfwhy) = $try_fix->($body);
+        if (defined $bfwhy) {
+            $refuse_broken->($lens, $bfwhy);
+            $refused++;
+            next;
+        }
+        $body = $fbody;
+        my $current = defined $body ? $bst->[9] > $run->{epoch} : $bwhy ne 'absent';
+        my $copy_holds_body = defined $body && length $body
+                           && length($copy) > length($body)
+                           && substr($copy, -length $body) eq $body;
+        if ($current && !$copy_holds_body) {
+            print "$lens: refused (source-diverged)\n";
+            fail('source-diverged', defined $body
+                ? "$src no longer holds the preserved report's body"
+                : "$src could not be read to compare ($bdetail)");
+            $refused++;
+            next;
+        }
+        push @written, [$lens, $dest];
+        next;
+    }
+
+    # A scratch report the capture record does not list was not written by the
+    # capture path. Its bytes are never copied into the task tree.
+    if ($res->{untrusted}{$lens}) {
+        print "$lens: refused (source-untrusted)\n";
+        fail('source-untrusted', "$src is not in this run's capture record");
+        $refused++;
+        next;
+    }
+
+    # read_bytes refuses a symlink atomically (O_NOFOLLOW => ELOOP) and takes
+    # the expected length from fstat before the read, so a short read cannot
+    # pass its own check.
+    my ($body, undef, undef, $rdetail) = read_bytes($src);
+    unless (defined $body) {
+        print "$lens: refused (source-unreadable)\n";
+        fail('source-unreadable', "$src: $rdetail");
+        $refused++;
+        next;
+    }
+
+    my ($result, $path_or_cause, $detail) = preserve_lens($run, $lens, $st, $body, $locs, $pstate);
+    unless ($result) {
+        print "$lens: refused ($path_or_cause)\n";
+        fail($path_or_cause, $detail);
+        $refused++;
+        next;
+    }
+    # 'identical' is this round written before — by the hand-back, or by a run of
+    # this helper whose `git add` lost to index-lock contention. Re-staging it is
+    # the whole recovery.
+    push @written, [$lens, $path_or_cause];
+    push @wrote, $path_or_cause unless $result eq 'identical';
+}
+
+# ---- Stage, VERIFY the staging, and only THEN report a lens as preserved -----
+#
+# Verifying is the point. `git add` reporting success is not evidence the path is
+# in the index — a path matched by a .gitignore rule is the ordinary way a
+# preserved report silently fails to reach the commit, and this helper's whole
+# value is that the evidence is committed.
+#
+# THE RECORD IS PRINTED HERE, NOT IN THE WRITE LOOP, and that ordering is the
+# fix for a real trap: printing `preserved <path>` before the staging check meant
+# a lens could be reported preserved on stdout — the very lines the skills tell a
+# model to copy `Report:` pointers from — while the exit code said 3 and the
+# cause appeared only on stderr. The record and the exit code disagreed in
+# exactly the case where the evidence was not durable.
+if (@written) {
+    my $st = stage(map { $_->[1] } @written);
+    if (exists $st->{probe_failed}) {
+        for my $w (@written) {
+            print "$w->[0]: refused (stage-unverified)\n";
+            $refused++;
+        }
+        print "round: not recorded (lens-refused)\n";
+        fail('stage-unverified',
+             "the index probe exited $st->{probe_failed}"
+           . ' — the staging could not be confirmed either way, so nothing is '
+           . 'claimed. The reports are on disk and may well be staged; re-run to '
+           . 'find out.');
+        print "preserved $preserved of ", scalar(@expect), " lenses into $key\n";
+        exit 3;
+    }
+
+    for my $w (@written) {
+        my ($lens, $path) = @$w;
+        my $rel = $path;
+        $rel =~ s{\A\Q$root\E/}{};
+        if ($st->{in_index}{$rel}) {
+            $preserved++;
+            $preserved_rel{$lens} = $rel;
+            print "$lens: preserved $rel\n";
+            next;
+        }
+        my ($cause, $detail) = stage_refusal($rel, $st);
+        print "$lens: refused ($cause)\n";
+        fail($cause, $detail);
+        # THE FILE STAYS. An earlier revision unlinked it, reasoning that a
+        # leftover would meet `-e $dest` on the re-run and dead-end at
+        # `destination-exists`. The dead end was real; deleting the file was the
+        # wrong end to fix it, and dangerously so for exactly this cause — a
+        # `git add` that lost to index-lock contention leaves a report whose
+        # bytes are perfectly good, and throwing it away costs the round its
+        # evidence over a collision it had nothing to do with. The re-run is made
+        # to work instead: an identical occupant is now re-staged rather than
+        # refused (see the destination check above).
+        $refused++;
+    }
+}
+
+# ---- The round record (Task 302.2) -------------------------------------------
+# One `round` file per round, every round, all-`no findings` included: what the
+# round disposed of and each launched lens's verdict, bound to its own task and
+# phase. TRANSCRIBED, never produced: the end comes from the marker and must be
+# corroborated by the artefact's own `# window-record`, and the lens states are
+# the classification this helper already holds.
+#
+# WRITTEN ONLY ONCE EVERY LENS HAS VERIFIED ITS STAGING. A round must not claim
+# `findings` for a lens whose report is not committed, and a lens refused at the
+# add (an ignore rule matching `*.md` but not `round`, say) is known only above —
+# so the round is neither written nor staged before then.
+#
+# Tracked APART from the lenses. It is not a lens: it never counts in $preserved
+# or in the `of <n> lenses` tally, and it has its own stdout line. A refused
+# round sets exit 3, as a refused lens does; the lens reports are kept either way.
+unless ($refused) {
+    my ($line, $cause, $detail) = record_round();
+    unless (defined $line) {
+        $line = "refused ($cause)";
+        fail($cause, $detail);
+        $refused++;
+    }
+    $round_line = $line;
+    if ($line =~ /\Arecorded (.+)\z/) { push @wrote, "$root/$1" }
+}
+print "round: $round_line\n";
+return;
+}   # record_step: the capture lock is released here
+
+# ---- The seal (Task 324, c- D3) ---------------------------------------------
+# A v2.2 round is recorded by a commit of its round directory alone, parent the
+# reviewed end the changeset names (`# end`). A failure keeps the reports and
+# round file; the re-run regenerates and seals.
+if (!$refused && shared_rounds($format_version) && defined $round_letter) {
+    my ($recs, $ewhy) = context_records_of($run->{artefact} // '', 'end');
+    my $end = $recs ? $recs->{end}{sha} : undef;
+    my $dir = preserved_run_path($run->{task_dir}, family => $opt{family}, phase => $phase, key => $key);
+    $dir =~ s{\A\Q$root\E/}{} if defined $dir;
+    my ($sha, $why) = !defined $end ? (undef, "the changeset's `# end` record cannot be read ($ewhy); re-run the round")
+                    : CWF::Seal::seal_review({ full_path => $run->{task_dir}, num => $task_num },
+                                             $round_letter, $dir, $end, $FindBin::Bin);
+    if (defined $sha) { print "seal: $sha\n" }
+    else {
+        print "seal: refused\n";
+        fail('seal-refused', $why);
+        $refused++;
+    }
+}
+
+# ---- Held reports (Task 318, FR4) -------------------------------------------
+# One line per report held for this task and phase — a late reviewer's, kept
+# beside its run. A held report enters only through a new round (Task 324).
+my ($held, $held_why) = held_reports($run->{task_dir}, family => $opt{family}, phase => $phase,
+                                     task_num => $task_num);
+print "held: unknown ($held_why)\n" if defined $held_why;
+print held_line($_), "\n" for @{ $held // [] };
+
+# A failure after the first write: say what was written and what was not, so
+# the partial state is named rather than discovered (D10).
+if ($refused && @wrote) {
+    print 'wrote: ' . display($_) . "\n" for @wrote;
+}
+print "preserved $preserved of ", scalar(@expect), " lenses into $key\n";
+exit($refused ? 3 : 0);
+
+# ===========================================================================
+# Subroutines
+# ===========================================================================
+
+# The capture lock's log: the capture diagnostics log and stderr.
+sub lock_log {
+    require CWF::ReviewCapture;
+    CWF::ReviewCapture::diag("$PROG: $_[0]");
+    warn "[CWF] WARNING: $PROG: $_[0]\n";
+}
+
+# The privacy fix's inputs, the one way the record step resolves them: ($locs, $pstate), or (undef, undef, $cause, $detail). The scanner is
+# resolved with the locations (Task 317, C7), and a broken one refuses as a
+# location fault does.
+sub privacy_inputs {
+    my ($root) = @_;
+    my ($l, $why, $detail) = private_locations($root);
+    return (undef, undef, $why, $detail) unless $l;
+    my $ps = CWF::Privacy::scanner_state($root);
+    return (undef, undef, 'scanner-broken', "the privacy scanner is broken: $ps->{why}")
+        if $ps && $ps->{state} eq 'broken';
+    return ($l, $ps);
+}
+
+# The round record written and staged: ($line) for its stdout line after
+# `round: `, or (undef, $cause, $detail) for a refusal.
+#
+# A record that already verifies at this run key is re-staged as it stands, not
+# re-derived: the re-run is the recovery for a reaped scratch leaf, where the
+# artefact is gone (end-uncorroborated) and a lens with no preserved copy reads
+# capture-absent. So capture-absent now agrees with any recorded state, and only
+# a lens that now reads another verdict, or a different lens set, diverges.
+#
+# Its tree fields are checked first, against this marker, and one the marker
+# cannot supply refuses with the cause a first write gives. That check is all it
+# is: a planted record must carry this run's trees, but the digest is unkeyed and
+# the run key predictable, so a planted record that does carry them verifies,
+# and the verdict of a lens that now reads capture-absent cannot be re-checked
+# against anything. Hence its own stdout line: this run did not write it. The
+# marker survives a reaped leaf (it sits in the scratch parent), so the check
+# costs the recovery nothing.
+sub record_round {
+    my $letter = $round_letter;
+    my %now = map { $_ => $state{$_} // 'capture-absent' } @expect;
+    if (defined $letter) {
+        my $unverified = unverified_skip();
+        return (undef, 'skip-unverified', $unverified) if defined $unverified;
+        my $path = round_file_path($run->{task_dir}, family => $opt{family},
+                                   phase => $phase, key => $key);
+        my ($rec, $why) = round_record_read($run->{task_dir}, family => $opt{family},
+                                            letter => $letter, key => $key);
+        # Something is there that does not verify: this helper never writes such a
+        # record, so it is a provenance question, never a second verdict.
+        return (undef, 'round-untrusted', "$path: $why" . $ROUND_ADVICE{'round-untrusted'})
+            if !$rec && $why ne 'record-absent';
+        if ($rec) {
+            my ($trees, $tcause, $tdetail) = marker_trees();
+            return (undef, $tcause, $tdetail) unless $trees;
+            if (my ($field) = grep { $trees->{$_} ne $rec->{$_} } sort keys %$trees) {
+                return (undef, 'round-untrusted', "$path: its $field is not this run marker's"
+                                                . $ROUND_ADVICE{'round-untrusted'});
+            }
+            my @differ = grep { !exists $rec->{lenses}{$_}
+                                || ($now{$_} ne 'capture-absent' && $now{$_} ne $rec->{lenses}{$_}) }
+                         @expect;
+            my $sets_agree = keys %{ $rec->{lenses} } == @expect
+                          && skipped_text(\@skipped) eq skipped_text($rec->{skipped});
+            if (@differ || !$sets_agree) {
+                # A late capture: recorded capture-absent, now a verdict. Still a
+                # divergence — the round is write-once — but named, so the new
+                # round is understood as the honest recovery, not a fault.
+                my @late = grep { exists $rec->{lenses}{$_} && $rec->{lenses}{$_} eq 'capture-absent' }
+                           @differ;
+                return (undef, 'round-diverged', $path . ($sets_agree && @late == @differ
+                    ? " — @late was recorded capture-absent and its report has since landed;"
+                    . ' the round is write-once, so run a new round to record it'
+                    : $ROUND_ADVICE{'round-diverged'}));
+            }
+            return stage_round($path, 're-staged (pre-existing)');
+        }
+    }
+    my ($fields, $cause, $detail) = round_fields($letter);
+    return ("not recorded ($detail)") if !$fields && $cause eq 'not-recorded';
+    return (undef, $cause, $detail) unless $fields;
+    my %limit_fields = shared_rounds($format_version) ? limit_fields($letter, $fields) : ();
+    my ($result, $path_or_cause, $wdetail) = preserve_round($run, %$fields, %limit_fields,
+        lenses => [map { [$_, $now{$_}, $now{$_} eq 'findings' ? lens_detail($_) : undef] } @expect],
+        skipped => \@skipped, version => $format_version);
+    return (undef, $path_or_cause, $wdetail . ($ROUND_ADVICE{$path_or_cause} // ''))
+        unless $result;
+    return stage_round($path_or_cause, 'recorded');
+}
+
+# Why a `no-applicable` skip cannot be recorded, with what to do about it, or
+# undef when none is refused. The advice differs by cause: a re-run cannot clear
+# a resolver that matched, and advice to repeat it leaves forging the file as the
+# only way out.
+# The skip claims best-practice-resolve matched nothing for this task and phase
+# in this run, and a skipped `no findings` lens is terminal for the round, so the
+# claim is checked against this run's resolver output in scratch: a regular file
+# (read_bytes refuses a symlink), not older than this run marker, recording
+# zero matches for this task. A `no-applicable` skip of any other lens has no
+# resolver output to check, so it is refused too.
+#
+# THE LIMIT OF THIS CHECK. It catches a MISTAKEN skip — the resolver not run, run
+# before this round's marker, or run and matching something. It does not catch a
+# FORGED one: any writer of the scratch directory can leave a file that passes.
+# It is detection, not authentication, and not enough to let a skip stand in for
+# a lens that blocks.
+#
+# FRESHNESS ACCEPTS THE MARKER'S OWN SECOND (only `mtime < epoch` refuses). Both
+# are whole seconds and the marker and the resolver routinely run in the same
+# second, so refusing a tie would refuse genuine skips. What a tie lets through
+# is a resolver output written earlier in that second, before the marker — still
+# for this task and phase, since the path and text are checked. Contrast the
+# source-diverged dating above, which counts a scratch report current only when
+# strictly newer (`>`): there a tie read as current would hold a previous round's
+# report against this round's copy and refuse a good one. Opposite operators,
+# one rule: a tie goes to the reading that does not refuse a genuine round.
+sub unverified_skip {
+    my ($rflag, $rphase) = $opt{family} eq 'plan' ? ('--phase-glob', 'plan')
+                                                  : ('--phase-stem', $phase);
+    my $rerun = " — re-run best-practice-resolve --task-num=$run->{task_num}"
+              . " $rflag=$rphase, then re-run this helper; it reuses the run directory";
+    my $launch = ' — the lens applies: launch its reviewer in a new round rather than'
+               . ' skip it';
+    for my $s (grep { $_->[1] eq 'no-applicable' } @skipped) {
+        return "$s->[0]: no resolver output verifies a no-applicable skip$launch"
+            unless $s->[0] eq 'best-practice';
+        # best-practice-resolve's output path and zero-match text: see its render().
+        my $out = "$scratch/best-practice-context-$rphase.out";
+        my ($text, undef, $st, $detail) = read_bytes($out);
+        return "$out: $detail$rerun" unless defined $text;
+        return "$out predates this run's marker$rerun" if $st->[9] < $run->{epoch};
+        return "$out does not record zero matches for task $run->{task_num}$launch"
+            unless $text =~ /\A \# [ ] Best-practice [ ] sources [ ] for [ ] task [ ]
+                             \Q$run->{task_num}\E [ ] \(applicable [ ] tags: [ ] [^\n]* \) \n
+                             \(no [ ] matching [ ] best-practice [ ] sources\) \n \z/x;
+    }
+    return;
+}
+
+# Stage the round file at $path: ("$verb $rel") or (undef, $cause, $detail), as
+# record_round.
+sub stage_round {
+    my ($path, $verb) = @_;
+    (my $rel = $path) =~ s{\A\Q$root\E/}{};
+    my $st = stage($path);
+    return (undef, 'stage-unverified', "$rel: the index probe exited $st->{probe_failed}")
+        if exists $st->{probe_failed};
+    return ("$verb $rel") if $st->{in_index}{$rel};
+    return (undef, stage_refusal($rel, $st));
+}
+
+# The round record's family fields, or (undef, $cause, $detail). $cause
+# `not-recorded` is not a refusal: the family/phase carries no round record.
+#
+# changeset: the marker's `end` must be corroborated by the artefact's one
+# `# window-record` — same window (the marker's rev), same end, this phase's
+# letter — and `start` is that window's tree. Anything else is
+# `end-uncorroborated`: an end the artefact does not vouch for is not recorded.
+# plan: `implementation` only.
+sub round_fields {
+    my ($letter) = @_;
+    return (undef, 'not-recorded', ($opt{family} eq 'plan' ? 'plan type' : 'phase') . " $phase")
+        unless defined $letter;
+    my ($trees, $cause, $detail) = marker_trees();
+    return (undef, $cause, $detail) unless $trees;
+    if (records_windows($opt{family}, $format_version) && !shared_rounds($format_version)) {
+        my ($recs, $why) = context_records_of($run->{artefact}, 'window-record');
+        my $wr = $recs && $recs->{'window-record'};
+        return (undef, 'end-uncorroborated',
+                "$run->{artefact}: no usable `# window-record` ($why)")
+            unless $wr;
+        return (undef, 'end-uncorroborated',
+                "the `# window-record` does not match the marker's rev, end or phase")
+            unless $wr->{window} eq $run->{rev} && $wr->{end} eq $trees->{end}
+                && $wr->{phase} eq $letter;
+    }
+    return ({letter => $letter, %$trees});
+}
+
+# One `findings` lens's detail for its round line (Task 305, c- D4): the
+# reviewer's count and security designations from the kept report's verdict
+# block, and the kept report's body bound. A count that cannot be read is
+# written absent, and its cause goes to stderr: at the limit it is the owner's.
+sub lens_detail {
+    my ($lens) = @_;
+    my $rel = $preserved_rel{$lens} // return undef;
+    my ($octets) = read_bytes("$root/$rel");
+    my $bound = defined $octets ? body_bound($octets) : undef;
+    unless ($bound) {
+        # The decision then reads this lens as `count` at the limit: say why now.
+        warn "[CWF] WARNING: $PROG: $lens: the kept report has no body bound ("
+           . (defined $octets ? 'not a kept report' : 'unreadable') . ")\n";
+        return undef;
+    }
+    my $text = eval { decode_text(substr($octets, length($octets) - $bound->[0]), $lens) };
+    my $d = defined $text ? verdict_detail($text) : undef;
+    my %detail = (body => $bound, security => []);
+    if ($d && defined $d->{count}) {
+        @detail{qw(count security)} = ($d->{count}, $d->{security});
+    }
+    else {
+        warn "[CWF] WARNING: $PROG: $lens: the finding count cannot be read ("
+           . ($d && $d->{cause} ? one_line($d->{cause}) : 'no verdict block') . ")\n";
+    }
+    return \%detail;
+}
+
+# The round's `limit` and `ignored` fields (Task 305, c- D5) and `head` (f- round
+# 4). Only a manifest
+# failure is recorded as `ignored unreadable`, its cause on stderr; any other
+# death is a defect here and propagates.
+sub limit_fields {
+    my ($letter, $fields) = @_;
+    my $rl = round_limit($letter);
+    my %f;
+    $f{limit} = $rl->{limit} unless defined $rl->{error};
+    return %f if shared_rounds($format_version);    # Task 324: limit only
+    # HEAD as the changeset producer took it, with E, from the run marker: never
+    # read again here, after the reviewers ran. None records none, which sends
+    # that phase to the owner at the limit; the producer named why.
+    if (defined $run->{head}) {
+        $f{head} = $run->{head};
+    }
+    else {
+        warn "[CWF] WARNING: $PROG: the run marker records no HEAD commit; at the round "
+           . "limit this phase goes to the owner\n";
+    }
+    my $paths = eval { integrity_set($root, $fields->{end}) };
+    if (my $e = $@) {
+        die $e unless CWF::Validate::Security::is_manifest_failure($e);
+        warn "[CWF] WARNING: $PROG: the ignored integrity files cannot be digested ("
+           . one_line($e) . ")\n";
+        $f{ignored} = 'unreadable';
+        return %f;
+    }
+    $f{ignored} = ignored_digest($root, $paths);
+    return %f;
+}
+
+# This run marker's tree fields as a round records them — {start, end}
+# (changeset) or {masked} (plan) — or (undef, $cause, $detail) when the marker
+# cannot supply one. The first write and the re-stage both ask, so a field that
+# cannot be computed has one cause whichever path meets it.
+#
+# In v2.2 every family records {start, end} (Task 302.6, D3).
+sub marker_trees {
+    return ({}) if shared_rounds($format_version);    # Task 324: the seal is the range
+    unless (records_windows($opt{family}, $format_version)) {
+        return (undef, 'masked-absent', 'the plan run marker carries no masked= identity')
+            unless defined $run->{masked};
+        return ({masked => $run->{masked}});
+    }
+    return (undef, 'end-uncorroborated', 'the run marker carries no end=')
+        unless defined $run->{end};
+    my $start = start_tree();
+    return (undef, 'end-uncorroborated', "cannot resolve the window's start tree")
+        unless defined $start;
+    return ({start => $start, end => $run->{end}});
+}
+
+# The window's start tree, `<marker rev>^{tree}`, or undef when git cannot resolve it.
+sub start_tree {
+    my ($tree, $status) = capture_git({ stderr => 'discard' },
+        'rev-parse', '--verify', '--quiet', "$run->{rev}^{tree}");
+    return undef unless defined $status && $status == 0 && defined $tree
+                     && $tree =~ /\A([0-9a-f]{40})\n?\z/a;
+    return $1;
+}
+
+
+__END__
+
+=encoding utf8
+
+=head1 NAME
+
+review-report-preserve - copy a review round's reports into the task tree, staged
+
+=head1 SYNOPSIS
+
+    review-report-preserve --family=changeset|plan --task-num=<n>
+                           --expect=<r1,r2,...> [--skipped=<lens>:<reason>,...]
+                           [--phase-stem=<phase stem>]
+    review-report-preserve --help | -h
+
+Options take C<--opt=value> or C<--opt value>. C<--help> prints the synopsis,
+options, output, exit status and causes.
+
+=head1 OPTIONS
+
+B<--expect> is THE LAUNCHED ROSTER — the same value the classify step is given.
+The lens set is never discovered by listing the scratch directory, because a
+filename is not a launch record.
+
+B<--skipped> names each lens recorded without a reviewer, as
+C<E<lt>lensE<gt>:E<lt>reasonE<gt>> (reasons C<no-applicable>, C<resolve-failed>;
+security is never skippable). The round file records both sets (Task 324).
+
+B<--phase-stem> is optional and cross-checked against the marker when given, as
+its review token (C<implementation-exec>; C<requirements> for
+C<requirements-plan>). Its old name B<--phase>, taking the token itself, is
+accepted with a warning until v2.1. Pass it
+from an exec phase: the changeset family shares one marker between f and g, so a
+stale one files this round under the other phase's directory with nothing else
+to notice.
+
+A v2.2 round is then sealed: its round directory alone is committed, parent the
+commit the changeset names in C<# end>. A late report enters through a new round.
+
+=head1 OUTPUT
+
+stdout is the record only, one line per lens, then the round, then a summary:
+
+    <lens>: skipped (<reason>)
+    <lens>: preserved <repo-relative-path>
+    <lens>: nothing to preserve (<state>)
+    <lens>: refused (<cause>)
+    round: recorded <repo-relative-path>
+    round: re-staged (pre-existing) <repo-relative-path>
+    round: refused (<cause>)
+    round: not recorded (<why>)
+    seal: <sha>                                (v2.2 only)
+    seal: refused                              (v2.2 only)
+    preserved <n> of <m> lenses into <run-key>
+
+stderr carries the diagnostics:
+
+    [CWF] ERROR: review-report-preserve: <cause>: <detail>
+
+C<round: recorded> means this run wrote the record. C<round: re-staged
+(pre-existing)> means a verifying record whose tree fields match this run marker
+was already at the run key, and this run only staged it: the expected answer to a
+re-run, and otherwise a record this helper cannot vouch for (see
+C<round-untrusted>). C<round: not recorded> is not a refusal: a lens was
+refused, at its write or its staging (C<lens-refused>), so no verdict may be
+claimed for it, or the plan type carries no round record.
+
+=head1 EXIT STATUS
+
+    0  every lens either preserved or legitimately had nothing to preserve
+    1  caller error (bad --family/--task-num/--expect, unusable marker, a lens
+       set the wf file does not state)
+    3  at least one refusal; reports already written are KEPT and staged
+
+=head1 CAUSES
+
+Cause vocabulary (CLOSED — a caller matches a cause, never wording):
+
+    marker-unusable     the marker is absent, malformed, expired-in-the-future,
+                        or names another phase
+    task-mismatch       the marker names a different task than --task-num
+    no-rev              the marker carries no reviewed-bytes identity, so the
+                        round has no name (a pre-Task-274 marker)
+    task-unresolved     --task-num resolves to no task directory
+    wf-unreadable       the phase's wf file is absent, ambiguous (two files with
+                        its letter), a symlink, or cannot be read
+    roster-unreadable   the wf file's `Reviewers launched` line is absent or
+                        unusable, its `Reviewers skipped` line is unusable (a
+                        lens no resolver decides, security above all, is
+                        unskippable), or the two name one lens
+    roster-mismatch     --expect is not exactly the wf file's roster
+    skipped-invalid     --skipped is malformed, names an unknown or unskippable
+                        lens or reason, or names a lens also in --expect
+    seal-refused        v2.2: the round is recorded but not sealed (HEAD is not
+                        the changeset's `# end`, the privacy check refused, or the
+                        commit failed); the detail names the route
+    allocation-failed   the run directory could not be created, or the created
+                        path failed its containment check, or the task-directory
+                        lookup itself failed (an unreadable task tree — distinct
+                        from task-unresolved, where the lookup found nothing)
+    source-missing      classify_dir reported a state to preserve but the report
+                        is not where it should be
+    source-unreadable   the report could not be read — including ELOOP, which is
+                        what a symlinked report produces
+    source-untrusted    the scratch report is not in this run's capture record,
+                        so the capture path did not write it (Task 281). Its
+                        bytes are never copied into the task tree
+    source-diverged     this run's preserved copy exists, and the current scratch
+                        report no longer holds its body (Task 281). The copy is
+                        kept and is the lens's verdict; scratch was replaced
+    copy-not-normalised this run's preserved copy still names a private location
+                        (one written before Task 316, or an Author Response
+                        naming a path), or its Author Response stub was edited,
+                        so its body cannot be found (Task 316). Never staged.
+                        The author's to fix, not a provenance question: restore
+                        the stub or remove the path, then re-run; a copy written
+                        before Task 316 needs a new round
+    scanner-broken      the privacy scanner is configured but broken (it faults,
+                        times out, or a layer is unusable), so a listed term
+                        could reach a committed report. Refuses the whole run
+                        before any write, as location-undetermined does (Task 317)
+    location-undetermined
+                        a private location (the scratch parent, the repository
+                        root, the home from the user database) could not be
+                        determined, so no report can be written without risk of
+                        committing it. Refuses the whole run before any write:
+                        every lens to preserve, and the block when one is due
+                        (Task 316)
+    destination-exists  a lens file is already there; never overwritten
+    write-failed        the write itself failed
+    size-mismatch       the destination is not header octets + fstat length
+    stage-failed        `git add` itself failed — it never ran to completion, so
+                        nothing is staged. THE ORDINARY CAUSES: index.lock
+                        contention (routine here — the harness runs git in the
+                        background; one retry after a pause is built in), a
+                        broken repo, and an IGNORED DESTINATION, because git
+                        errors on an explicitly-named ignored path rather than
+                        silently no-opping
+    not-staged          the add reported success, the index probe ran cleanly,
+                        and the path is still not in the index. A DEFENSIVE
+                        branch with no known ordinary trigger — the obvious
+                        candidate, an ignored destination, is not one (see
+                        `stage-failed`). If you see this, something is wrong that
+                        this vocabulary did not anticipate; report it rather than
+                        reaching for .gitignore
+    stage-unverified    the index probe itself failed, so the staging could not
+                        be confirmed either way. Distinct from `not-staged`
+                        because that one is a claim about the index and this one
+                        is the ABSENCE of a claim: the reports are on disk and
+                        may well be staged
+
+Round causes (Task 302.2; the round only — lens reports are still preserved):
+
+    end-uncorroborated  the marker's end is absent, or the changeset artefact
+                        has no, or more than one, `# window-record`, or one that
+                        disagrees with the marker; or the start tree is
+                        unresolved — on a first write and a re-run alike
+    masked-absent       a plan `implementation` marker carries no masked=
+                        identity — on a first write and a re-run alike
+    round-invalid       the round's fields fail the record grammar — a fault in
+                        this helper, not I/O
+    round-diverged      a verifying round record with a different lens set, skipped
+                        set or verdict is already at this run key; never
+                        overwritten — the recovery is a new round. That includes
+                        a lens recorded capture-absent whose report has since
+                        landed (a late capture): the advice names it
+    skip-unverified     the wf file records a `no-applicable` skip that this run's
+                        best-practice-resolve output does not confirm: the
+                        best-practice-context-<phase>.out is absent, a symlink,
+                        unreadable or older than the run marker, records a match,
+                        records another task, or the skipped lens is not
+                        best-practice. Not a verdict: no round is written. The
+                        detail names the next step: for an absent, unreadable or
+                        stale output, re-run best-practice-resolve (it prints the
+                        exact command), then this helper, which reuses the run
+                        directory; for a match, another task or another lens, the
+                        lens applies, so launch its reviewer in a new round
+    round-untrusted     a symlink, something unreadable, a record that does not
+                        verify (its digest, grammar or identity), or a verifying
+                        one whose start/end (changeset) or masked (plan) is not
+                        this run marker's is at the round path: a PROVENANCE
+                        refusal, like source-untrusted. Not a verdict this helper
+                        wrote; do not re-run to clear it, report it to the owner
+
+The staging causes above apply to the round as well.
+
+Version and block causes (Task 302.6):
+
+    format-version-mixed, format-version-unknown, format-version-mismatch
+                        the task's format version cannot be read (phase files
+                        disagree, none is recognised, or the headers contradict
+                        the file names); refused before any report is written
+    capture-busy        a reviewer's report was being captured (the family's
+                        capture lock stayed held past its bound); nothing was
+                        written; re-run
+    capture-lock-unusable  the capture lock file is a directory, or could not be
+                        replaced; remove the path it names by hand, then re-run
+
+=head1 SEE ALSO
+
+C<.cwf/docs/skills/security-review.md>, section "Preserving the reports".
+
+=cut

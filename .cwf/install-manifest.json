@@ -9,9 +9,19 @@
       "dest": ".gitignore",
       "lines": [
         ".cwf/task-stack",
+        ".cwf/task-stack.lock",
         ".cwf/.update.lock",
         ".cwf/sandbox-violations.log",
+        ".cwf/changeset-review-capture.log",
         ".cwf/tool-check/*/settings.local.json"
+      ]
+    },
+    {
+      "id": "gitattributes-entries",
+      "kind": "line-additive",
+      "dest": ".gitattributes",
+      "lines": [
+        "<base-path>/** text=auto eol=lf"
       ]
     },
     {
@@ -20,7 +30,8 @@
       "source": ".claude/rules/",
       "dest": ".cwf-rules/",
       "files": {
-        "cwf-workflow-files.md": "05d3e1e76cfb82acf35d399d158a5e1a947209f167485f55e84c260656df7240"
+        "cwf-owner-questions.md": "95135d0bc4985f45596ebf6af193727744880f423a0ca75f4677c9ac16e66a6a",
+        "cwf-workflow-files.md": "069e6501d8ed1349a60c932f48738270347898f5e53b0eaf1c59b480df41f18b"
       }
     },
     {
@@ -30,7 +41,13 @@
       "marker_start": "<!-- CWF-PREAMBLE-START -->",
       "marker_end": "<!-- CWF-PREAMBLE-END -->",
       "source": ".cwf/templates/install/claude-md-preamble.md",
-      "sha256": "c72927c7a3b14d50bcc15f0acb790bc0b2208930e80b8d14af019350460b436a"
+      "sha256": "a7434612f001b54d7c103c2c8eac447f61f24eea0a55dc56ec26e29046368534"
+    },
+    {
+      "id": "git-hooks",
+      "kind": "hooks-dispatch",
+      "source": ".cwf/templates/install/githooks/",
+      "dest": ".githooks/"
     }
   ]
 }

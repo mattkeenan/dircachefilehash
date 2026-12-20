@@ -4,6 +4,48 @@ Per-task record of changes to dircachefilehash, maintained through the CWF workf
 
 Pre-CWF history — organised by release version under Keep a Changelog / Semantic Versioning, plus the earlier rejected-design log — is preserved in [`docs/changelog-old.md`](docs/changelog-old.md).
 
+## Task 35: Update CwF to v2.0.328
+
+### Status: Complete (2026-12-20; about 1.8 active hours measured by CwF, estimate 3–5)
+### Impact: Upgrades the vendored CwF tooling from v1.1.201 to v2.0.328, which brings sealed review and git hook parts. No product code changes.
+
+### Changes
+- **CwF trees**: laid down by `cwf-manage update` (read-tree) and proved equal to the release commit.
+- **`.githooks/pre-commit`**: calls the CwF hook dispatcher before the early exits, and again after re-staging Go files.
+- **`implementation-guide/cwf-project.json`**: `max-lines-exclude-paths` becomes `exclude-paths.cap`; `source-management` and the empty `wf_step_config` are removed.
+- **`.claude/settings.json`**: new CwF hooks and deny rules; the stale verdict-guard hook is removed.
+- **`CHANGELOG.md`** repaired for the stricter `backlog-manager`: Task 14's two entries merged, and the Status and Impact of 3.1, 3.2 and 3.3 moved back from Task 3. Older entries in both files gained UIDs.
+- **Task 35** is in CwF format v2.2. Tasks 1–34 stay on v2.1.
+
+### Notable
+- The plans, the upgrade commit and the migration were not reviewed by the exec reviewers: the owner's start seal covers them. The CwF trees were checked against the release instead.
+- govulncheck fails on go1.27.4, so pre-commit refuses commits that stage Go files until the Go 1.27.5 task lands. The owner accepted this.
+- A first attempt at this task, on v2.0.320 to v2.0.322, was deleted because its reviews could not be closed.
+
+### Retired Backlog Items
+#### Configure security.review.test-paths to exclude upstream-shipped CWF directories
+
+<!-- UID: X0eadGbbYfwHd2VSnR5xyw -->
+
+The exec-phase security-review changeset helper (T168 in CWF v1.1.168) caps the review at 500 production-weighted lines, where "production" means added+deleted lines outside any `security.review.test-paths` glob in `cwf-project.json`. This repo currently declares no `test-paths` patterns, so every line counts as production — including upstream-shipped CWF content laid down by `cwf-manage update`. Task 5's f-exec and g-exec both recorded `error: cap exceeded: 1632 production lines > 500` for this reason, even though the actually-new-in-task surface was tiny (settings.json hook entries + .cwf/version + workflow MD). **Task 9 (v1.1.169→v1.1.177 upgrade) is a second data point** — f-exec `1759` / g-exec `1906` production lines, an even-purer case where the *only* consumer-authored surface was `.cwf/version` + the task's own workflow MD.
+
+**Caveat surfaced by Task 9 (weigh before implementing):** the (renamed) `security.review.max-lines-exclude-paths` only discounts paths from the *cap count* — the **full changeset is always emitted to the subagent regardless of the cap**. So adding `.cwf/**` et al. to the exclude list would, for a *pure* CWF-upgrade task, flip its disposition from "cap exceeded → error → subagent skipped" to "cap not reached → subagent **invoked on the entire vendored delta**" (reviewing all of upstream's source change). For a pure upgrade the current error/skip outcome — backed by the deterministic `cwf-manage validate` (sha256 + perms) integrity gate — may be preferable to spending a subagent pass on upstream-vetted code. The config fix is best-aimed at *mixed* tasks where CWF laydown is incidental to consumer-authored work; the two cases deserve separate consideration.
+
+**Task 14 (v1.1.177→v1.1.183 upgrade) empirically confirms the caveat.** This repo *already* lists `implementation-guide/**` in `max-lines-exclude-paths`, yet both exec phases still tripped the cap (1302 / 1305 production lines) on the vendored `.cwf/` delta alone. The user chose to raise the cap once per phase (`--max-lines=5000`, no persistent config) and let the `cwf-security-reviewer-changeset` subagent review the full delta — outcome `no findings` both phases, at ~95–100k subagent tokens each. So the Task-9 prediction is now observed fact: excluding `.cwf/**` would route every CWF self-upgrade through a full subagent pass over upstream-vetted code at real token cost. Decision still pending: for *pure* upgrades the cheap deterministic `cwf-manage validate` gate may be preferable; reserve the exclude for *mixed* tasks.
+
+**Task 29 (v1.1.189→v1.1.201 upgrade) is the fourth data point.** Both exec phases exited 2 (`1384 production lines > 500`) on the relaid `.cwf/**` delta — consistent with Tasks 5/9/14. Handling differed from Task 14: rather than raise the cap and spend a full subagent pass on upstream-vetted code, Task 29 built a **55-line inter-repo-only changeset** (`.claude/settings.json` + `.gitignore` + `CLAUDE.md`) and reviewed *that* with `cwf-security-reviewer-changeset` → `no findings`, recording the mechanical exit-2 verbatim alongside the scoped verdict. This is the cheapest defensible option for a *pure* upgrade (it reviews exactly the consumer-authored surface) and reinforces the standing decision: reserve any `.cwf/**` exclude for *mixed* tasks; pure upgrades are better served by the scoped review + the deterministic `cwf-manage validate` integrity gate than by routing the whole vendored delta through a subagent.
+
+Scope when picked up:
+- Add `security.review.test-paths` to `implementation-guide/cwf-project.json` covering upstream-shipped CWF directories (candidate patterns: `.cwf/**`, `.cwf-skills/**`, `.cwf-rules/**`, `.cwf-agents/**`, `.claude/skills/**`, `.claude/agents/**`).
+- Verify the cap measures only consumer-authored code by re-running `security-review-changeset --max-lines=500` against a CWF-upgrade-shaped changeset.
+- Document the conscious decision that consumer overrides under `.claude/` (if any) are reviewed only when they sit *outside* these prefixes.
+
+Rationale: the cap is a useful gate for consumer-authored code, but tripping it on upstream-vetted laydown content is noise that masks signal. The fix is configuration, not code.
+
+Identified in: Task 5 retrospective.
+
+<!-- Note: Superseded, not implemented. CwF no longer has `test-paths`, and since CwF Task 309 the review sets aside vendored files that match the release exactly. -->
+
 ## Task 34: Reduce update RSS memory usage
 
 ### Status: Complete (2026-12-06; 2026-11-14 to 2026-12-06 calendar, estimate 4–6 days). Delivered as subtasks 34.1–34.4; 34.5 and 34.6 not needed.
@@ -23,6 +65,7 @@ Pre-CWF history — organised by release version under Keep a Changelog / Semant
 
 ### Status: Complete (2026-12-06, about 0.5 day; estimate 0.5 day). Discovery subtask of Task 34. No product code change.
 ### Impact: Decides Task 34 milestones 5 and 6 on measurements from the Task 33 corpus (go1.27.4), so 34.5 and 34.6 are not needed.
+
 - **Milestone 5 (return freed heap to the OS) is not built.** Idle heap at the peak is 96.5 MiB for incremental update and 92.2 MiB for clean status, above the 0.1× `main.idx` threshold, but it is GC headroom, not garbage left between phases. `GOGC=50` cut peak RSS by 15–26 % on three shapes but added 9 % wall time to fresh update; `GOMEMLIMIT=320MiB` made three shapes worse. The trial was inconclusive.
 - **Milestone 6 is re-scoped.** Only status with changes still builds a skiplist from a loaded index: the cache, 47.5 MB (19 MB of keys). Streaming `cache.idx` would remove all of it.
 
@@ -38,6 +81,7 @@ Pre-CWF history — organised by release version under Keep a Changelog / Semant
 
 ### Status: Complete (2026-12-06, under 1 day; estimate 2–3 days). Subtask of Task 34.
 ### Impact: Update and status now compare against a cursor merge over the mapped `main.idx` and `cache.idx`, releasing pages behind the cursor, instead of building a skiplist. Peak RSS on the Task 33 corpus (2.25M entries, 570 MB index):
+
 - incremental update: 1647 → 162 MiB;
 - status with 10 % changed: 2962 → 407 MiB;
 - clean status: 2642 → 176 MiB;
@@ -77,6 +121,7 @@ Output is byte-identical to the baseline.
 
 ### Status: Complete (2026-12-06, under 1 day; estimate 0.5 day). Subtask of Task 34.
 ### Impact: `dcfh update` no longer reloads the `main.idx` it has just written in order to report its totals. On the Task 33 corpus (2.25M entries, 570 MB index):
+
 - fresh peak RSS: 1.19 GB → 25 MB;
 - incremental peak RSS: 2.35 GB → 1.65 GB.
 
@@ -301,6 +346,8 @@ Output is byte-identical to the baseline.
 ### Retired Backlog Items
 #### Add comprehensive integration tests for edge cases
 
+<!-- UID: rFy6rhpo1AxpVYZEZ4j3nA -->
+
 Edge-case coverage (mid-scan interrupts, partial writes, concurrent modification) is uneven across packages. `pkg/shutdown_test.go` covers context cancellation; partial writes and concurrent modification during scan are not exercised.
 
 <!-- Note: Fully covered across Task 23 (delete/modify-before-hash TC-7/8, mid-scan cancel TC-9, atomic write-path faults in atomic_index_test.go) and Task 27 (grow/shrink/file→dir TC-10/11/12). Residual walk-phase lstat-ENOENT race re-filed as its own Low-priority item. -->
@@ -324,11 +371,15 @@ Edge-case coverage (mid-scan interrupts, partial writes, concurrent modification
 ### Retired Backlog Items
 #### Add usage examples for library consumers
 
+<!-- UID: ypLdksVsxZOGh3cFTEoMHA -->
+
 `pkg/` has no `example_*_test.go` files and no `examples/` directory; consumers must read source to figure out the entry points.
 
 <!-- Note: Delivered as 8 runnable godoc Example* functions in pkg/example_repo_test.go covering the full Repo consumer surface. -->
 
 #### Update API documentation with current architecture
+
+<!-- UID: Ys-7ORNW1xae6_sgSGp7Nw -->
 
 `pkg/doc.go` and exported-symbol godoc pre-date the layered/pipeline architecture and the scan-index workflow; library consumers see stale guidance.
 
@@ -365,6 +416,8 @@ Edge-case coverage (mid-scan interrupts, partial writes, concurrent modification
 ### Retired Backlog Items
 #### Reconcile RelativePath vs calculatePathLength 8-byte pathStart discrepancy
 
+<!-- UID: LgsYEqvGaGF5j8aArecMWw -->
+
 RelativePath() computes pathStart as entryStart+Sizeof(Entry); calculatePathLength() uses &be.Path[0] (= Sizeof-8). They disagree by 8 bytes over the same entry memory. Task 10 preserved both byte-for-byte (checkptr-clean only). Audit which offset is canonical against the on-disk writer (EntrySerialiser) and fix the wrong one; add a test pinning path-start.
 
 <!-- Note: Scope corrected during design: the discrepancy is 12 bytes (4-byte tail padding after Path), and the same false premise also broke validateLayout, making ValidateEntry a swallowed-panic no-op. Both fixed. -->
@@ -393,6 +446,8 @@ RelativePath() computes pathStart as entryStart+Sizeof(Entry); calculatePathLeng
 
 ### Retired Backlog Items
 #### Validate atomic index replacement under failure conditions
+
+<!-- UID: C8Si5G_lMuvi616Jrwsg0A -->
 
 Atomicity of the temp-write + rename path needs explicit failure-injection coverage (crash mid-write, rename failure, full disk). No `os.Rename` fault-injection tests exist today.
 
@@ -532,10 +587,10 @@ Atomicity of the temp-write + rename path needs explicit failure-injection cover
 - **Test-plan gap caught at test-writing.** TC-S3/S6 assumed an all-three "root row", but the implicit root (label "") is never rendered (`rebuildRows` walks `m.root.Children`); covered instead by the pure table plus a `treeAllThreeDir` fixture. Recorded as a lesson (e-/j-).
 - **Coverage / gates.** `nodeStyle` and `drawRow` 100% covered; package total 84.4%. Full `cmd`+`pkg` regression and `go test -race` green; `golangci-lint run ./cmd/dcfh/internal/tui/...` → 0 issues; `govulncheck` → 0 called. Both exec-phase `cwf-security-reviewer-changeset` runs recorded **no findings** (388 production lines, under the 500 cap) — TUI-only, glyph constrained to a closed alphabet pinned by `TestNodeStyle`.
 
-## Task 14: Upgrade CWF subtree to v1.1.185 (round 2)
+## Task 14: Upgrade CWF subtree to v1.1.183, then v1.1.185
 
-### Status: Complete (completed 2026-06-09, ~0.5 day, within the ~0.5 day / Medium estimate)
-### Impact: Upgrades the vendored CWF workflow tooling from v1.1.183 to v1.1.185 **merge-free**, layered as a single linear commit on top of the preserved 183 landing (`700baba`). v1.1.185 is the release that replaces `git subtree` with a `read-tree` laydown ("Task 185: Replace git-subtree with merge-free read-tree laydown") — the root-cause fix for the subtree merge-commit bug recorded against this repo. The recorded laydown method migrates `subtree`→`read-tree`. No dircachefilehash product code changes (no `*.go` diff). Branch: a–g + j phase checkpoints (incl. the b/c phases run at user request, normally skipped for a chore), squashed.
+### Status: Round 2 (v1.1.185): Complete (completed 2026-06-09, ~0.5 day, within the ~0.5 day / Medium estimate). Round 1 (v1.1.183): Complete (completed 2026-06-07, ~1 day, within the <0.5–1 day / Low estimate)
+### Impact: Round 2 (v1.1.185): Upgrades the vendored CWF workflow tooling from v1.1.183 to v1.1.185 **merge-free**, layered as a single linear commit on top of the preserved 183 landing (`700baba`). v1.1.185 is the release that replaces `git subtree` with a `read-tree` laydown ("Task 185: Replace git-subtree with merge-free read-tree laydown") — the root-cause fix for the subtree merge-commit bug recorded against this repo. The recorded laydown method migrates `subtree`→`read-tree`. No dircachefilehash product code changes (no `*.go` diff). Branch: a–g + j phase checkpoints (incl. the b/c phases run at user request, normally skipped for a chore), squashed. Round 1 (v1.1.183): Upgrades the vendored CWF workflow tooling from v1.1.177 to v1.1.183 via `cwf-manage update v1.1.183` (subtree method). No dircachefilehash product code changes — `.cwf/`, `.cwf-skills/`, `.cwf-rules/`, `.cwf-agents/`, `.claude/{skills,agents}` symlinks, `.cwf/version`, `.claude/settings.json`, and `.gitignore` only. Brings in the v1.1.178→183 deltas: Claude Code sandboxing substrate (T179), the phase-scoped planning-write PreToolUse guard (T180), the guarded-worktree convention (T181), the `security-review-changeset` `--wf-step=` contract (T182), and the permission-drift fix-on-sight rule (T183). All new sandbox/guard surface is **inert** in this repo. Branch: a/d/e/f/g/j phase checkpoints, squashed.
 
 ### Changes
 - **`.cwf/version`**: `cwf_version=v1.1.185`, `cwf_ref=v1.1.185`, `cwf_sha=6659c1cca72ef033d92546fcd9d42a0f4d817dd9` (commit form, consistent with the 183 record); **`cwf_method=read-tree`** (was `subtree`).
@@ -544,6 +599,12 @@ Atomicity of the temp-write + rename path needs explicit failure-injection cover
 - **`.cwf/lib/CWF/Backlog.pm`**: adds a CHANGELOG-005 stale-brand warning check (constant-needle `index`, intro-array scoped).
 - **`.cwf/security/script-hashes.json`**: re-pinned by the installer atomically with the scripts it hashes (hence `validate: OK` on first run, no separate hash refresh).
 - **`.claude/settings.json`**: settings-merge added **exactly one** scoped Bash allowlist entry — `Bash(.cwf/scripts/command-helpers/cwf-detect-merges:*)` — and **zero** hook entries.
+- **Round 1 (v1.1.183):**
+  - **`.cwf/` (+ `.cwf-skills/`, `.cwf-rules/`, `.cwf-agents/`)**: replaced at v1.1.183 by the subtree remove-then-add laydown. New runtime surface: `.cwf/scripts/hooks/pretooluse-planning-write-guard`, `.cwf/scripts/hooks/pretooluse-sandbox-logging`, `.cwf/lib/CWF/PlanningGuard.pm`, plus docs (`sandboxing.md`, `worktree-process.md`) and the rewritten `security-review-changeset` helper.
+  - **`.cwf/version`**: `cwf_version=v1.1.183`, `cwf_ref=v1.1.183`, `cwf_sha=faf92479fac564f241ce10afb8ec00c986ad37f1` — the **commit** SHA, recorded by the outer post-T175 v1.1.177 `cwf-manage` whose `resolve_sha` uses `^{commit}`.
+  - **`.claude/settings.json`**: the only mutation was removal of a stray empty `"deny": []` array (net −1 line). The settings-merge added **0 hook entries** — the new hooks ship as on-disk files but stay unregistered until a project enables sandbox.
+  - **`.gitignore`**: `+.cwf/sandbox-violations.log` (the sandbox-logging hook's output path).
+  - **`.claude/skills/cwf-*` / `.claude/agents/cwf-*`**: 20 skill + 5 agent symlinks recreated (incl. the T182-hardened `cwf-security-reviewer-changeset`).
 
 ### Notable
 - **The forward-only gap was the crux, caught in planning.** The *installed* 183 `cwf-manage` reads `cwf_method=subtree` and passes `CWF_METHOD=subtree`, which 185's `install.bash` hard-refuses (`:82-83`) — the `subtree`→`read-tree` translation lives only in 185's `cmd_update`. Three of four b-phase plan reviewers independently flagged this. Resolved by the user's suggestion: materialise a throwaway v1.1.185 checkout and drive the upgrade with **its** migration-aware `cwf-manage` (FindBin loads 185 libs while `$git_root` resolves to this repo via cwd) — CWF's documented forward-only recovery.
@@ -551,24 +612,11 @@ Atomicity of the temp-write + rename path needs explicit failure-injection cover
 - **Fail-closed migration confirmed.** `cwf_method` is rewritten to `read-tree` only after laydown/artefacts/perms succeed — a mid-update abort leaves `subtree` intact. Driver exited 0 first attempt; the design's bare-bootstrap fallback was not needed.
 - **detect-merges advisory (expected).** Flagged the 4 pre-existing subtree-install merges (`103537c`/`28cfb50`/`a2c7635`/`75e3ae4`), all in base history before `700baba` — advisory only; relates to the parked `.githooks`/re-linearisation decision, out of scope here.
 - **Security review: both exec phases `no findings`.** The changeset stayed under the production-weighted cap (209 lines), unlike the 183 round — the 183→185 source delta is small (4 files). The new `cwf-detect-merges` helper was reviewed in full and judged clean.
-
-## Task 14: Upgrade CWF subtree to v1.1.183
-
-### Status: Complete (completed 2026-06-07, ~1 day, within the <0.5–1 day / Low estimate)
-### Impact: Upgrades the vendored CWF workflow tooling from v1.1.177 to v1.1.183 via `cwf-manage update v1.1.183` (subtree method). No dircachefilehash product code changes — `.cwf/`, `.cwf-skills/`, `.cwf-rules/`, `.cwf-agents/`, `.claude/{skills,agents}` symlinks, `.cwf/version`, `.claude/settings.json`, and `.gitignore` only. Brings in the v1.1.178→183 deltas: Claude Code sandboxing substrate (T179), the phase-scoped planning-write PreToolUse guard (T180), the guarded-worktree convention (T181), the `security-review-changeset` `--wf-step=` contract (T182), and the permission-drift fix-on-sight rule (T183). All new sandbox/guard surface is **inert** in this repo. Branch: a/d/e/f/g/j phase checkpoints, squashed.
-
-### Changes
-- **`.cwf/` (+ `.cwf-skills/`, `.cwf-rules/`, `.cwf-agents/`)**: replaced at v1.1.183 by the subtree remove-then-add laydown. New runtime surface: `.cwf/scripts/hooks/pretooluse-planning-write-guard`, `.cwf/scripts/hooks/pretooluse-sandbox-logging`, `.cwf/lib/CWF/PlanningGuard.pm`, plus docs (`sandboxing.md`, `worktree-process.md`) and the rewritten `security-review-changeset` helper.
-- **`.cwf/version`**: `cwf_version=v1.1.183`, `cwf_ref=v1.1.183`, `cwf_sha=faf92479fac564f241ce10afb8ec00c986ad37f1` — the **commit** SHA, recorded by the outer post-T175 v1.1.177 `cwf-manage` whose `resolve_sha` uses `^{commit}`.
-- **`.claude/settings.json`**: the only mutation was removal of a stray empty `"deny": []` array (net −1 line). The settings-merge added **0 hook entries** — the new hooks ship as on-disk files but stay unregistered until a project enables sandbox.
-- **`.gitignore`**: `+.cwf/sandbox-violations.log` (the sandbox-logging hook's output path).
-- **`.claude/skills/cwf-*` / `.claude/agents/cwf-*`**: 20 skill + 5 agent symlinks recreated (incl. the T182-hardened `cwf-security-reviewer-changeset`).
-
-### Notable
-- **The `cwf_sha` form is the exact inverse of Task 9.** Task 9 recorded the tag-object SHA (pre-T175 writer); this upgrade records the commit SHA because the authoritative writer is now post-T175. Pinned in planning by reading the installed `cwf-manage` `resolve_sha` by sub name (drift-proof), not the changelog headline — making exec a confirmation pass.
-- **The top settings-merge risk failed safe.** The +260-line merge was expected to inject two PreToolUse hooks; it added none (hooks opt-in, unregistered with sandbox off). Verifying hook *registration state* — not just a behaviour knob — was the right check.
-- **T183 perms fix-on-sight ran in-laydown.** The exact-perms pass clamped the 5 pre-existing floor-drift files (agent `.md` 0600→0444, helper scripts 0700→0500), so `cwf-manage validate` was exit 0 on the first run with no `fix-security` pass.
-- **Security review: both exec phases `no findings`.** `security-review-changeset` (T182 `--wf-step=`) exited 2 (cap exceeded: 1302/1305 production lines > 500 — the vendored `.cwf/` delta; `implementation-guide/**` already excluded). Per user direction the cap was raised once per phase (`--max-lines=5000`, no persistent config change) and the `cwf-security-reviewer-changeset` subagent reviewed the full delta → `no findings` both times. This is a fresh data point for the standing BACKLOG item on excluding upstream CWF dirs from the cap (Task 5/9): it confirms excluding `.cwf/**` would route every CWF self-upgrade through a full ~100k-token subagent pass over upstream-vetted code.
+- **Round 1 (v1.1.183):**
+  - **The `cwf_sha` form is the exact inverse of Task 9.** Task 9 recorded the tag-object SHA (pre-T175 writer); this upgrade records the commit SHA because the authoritative writer is now post-T175. Pinned in planning by reading the installed `cwf-manage` `resolve_sha` by sub name (drift-proof), not the changelog headline — making exec a confirmation pass.
+  - **The top settings-merge risk failed safe.** The +260-line merge was expected to inject two PreToolUse hooks; it added none (hooks opt-in, unregistered with sandbox off). Verifying hook *registration state* — not just a behaviour knob — was the right check.
+  - **T183 perms fix-on-sight ran in-laydown.** The exact-perms pass clamped the 5 pre-existing floor-drift files (agent `.md` 0600→0444, helper scripts 0700→0500), so `cwf-manage validate` was exit 0 on the first run with no `fix-security` pass.
+  - **Security review: both exec phases `no findings`.** `security-review-changeset` (T182 `--wf-step=`) exited 2 (cap exceeded: 1302/1305 production lines > 500 — the vendored `.cwf/` delta; `implementation-guide/**` already excluded). Per user direction the cap was raised once per phase (`--max-lines=5000`, no persistent config change) and the `cwf-security-reviewer-changeset` subagent reviewed the full delta → `no findings` both times. This is a fresh data point for the standing BACKLOG item on excluding upstream CWF dirs from the cap (Task 5/9): it confirms excluding `.cwf/**` would route every CWF self-upgrade through a full ~100k-token subagent pass over upstream-vetted code.
 
 ## Task 13: Interactive-tree size column tracks the active sort metric
 
@@ -610,6 +658,8 @@ Atomicity of the temp-write + rename path needs explicit failure-injection cover
 
 ### Retired Backlog Items
 #### Byte-weighted sort option for interactive-tree viewer
+
+<!-- UID: eCnovEaVtApieCvmalPQNQ -->
 
 Sorting is by change COUNTS (added+modified+deleted) because per-category byte sizes are not retained for deleted/old-modified files (design KD8). A byte-weighted sort would need the update collector to capture the left-entry size at OnLeftOnly/OnMatch and thread an aggregated byte delta onto the tree Stats. Deferred from task 11 as out-of-scope plumbing.
 
@@ -656,6 +706,8 @@ Sorting is by change COUNTS (added+modified+deleted) because per-category byte s
 
 ### Retired Backlog Items
 #### Re-enable checkptr in the race gate: make zero-copy accessors checkptr-clean
+
+<!-- UID: temDXDAeF_GU-NDG1U4GlQ -->
 
 The `.githooks/pre-commit` gate runs `go test -race` with checkptr globally
 disabled (`GOFLAGS="-gcflags=all=-d=checkptr=0"`) because the zero-copy core
@@ -736,6 +788,8 @@ otherwise hides.
 ### Retired Backlog Items
 #### dcfhfix: default to non-destructive fix-to-new-file
 
+<!-- UID: 6f6JEDE3gTRBfqGMXtr-Iw -->
+
 Medium-priority item proposing `dcfhfix` preserve the original and require an explicit opt-in for in-place edits. Delivered as specified: non-destructive default across all four real write paths (header/entry-edit/append/remove — the docs' `scan` path does not exist), original preserved at a timestamped `.pre-fix-<UTC>` sibling, `--edit-in-place` gated behind `--force`, with help/DESIGN updated. Reconciled against the *existing* `--backup`/`fixes` stack during requirements: the sibling **complements** the backup stack rather than replacing it.
 
 ### New Backlog Items
@@ -762,6 +816,8 @@ Medium-priority item proposing `dcfhfix` preserve the original and require an ex
 ### Retired Backlog Items
 #### Clear pre-existing full-tree golangci-lint failures (cyclop, unparam)
 
+<!-- UID: FSbUFTiZg7IAcai0sJW1Kg -->
+
 Identified in Task 2 (Low priority) when gosec was wired into `.golangci.yml`, and explicitly carved out of Task 6's gosec scope. The three non-gosec findings — `parseTestToken`/`resolveOneSelector` cyclop overruns and the `createTestEntry` unparam — are now fixed via behaviour-preserving extract-method refactors plus an unused-parameter removal. `golangci-lint run ./...` is green tree-wide, unblocking a future hooks `--all` CI lint mode.
 
 ## Task 6: Triage deferred gosec findings (perms, subprocess, pprof, http timeout, G304 paths)
@@ -783,6 +839,8 @@ Identified in Task 2 (Low priority) when gosec was wired into `.golangci.yml`, a
 
 ### Retired Backlog Items
 #### Triage deferred gosec findings (perms, subprocess, pprof, http timeout, G304 paths)
+
+<!-- UID: -tIVnom0KHZGMhDBae3Iew -->
 
 Identified in Task 2 when gosec was wired into `.golangci.yml`. The deferred rules were triaged across the intervening tasks (perms/subprocess/pprof/http handled per-line in Tasks 3–5; G115 re-enabled in Task 3.3); this task closed the remaining work — the G304 blanket exclude — by converting it to 23 trust-classified per-line suppressions and reconciling all suppression-comment rule IDs against gosec's actual emission. Gate verified gosec-clean. (The separate Low-priority "cyclop/unparam full-tree lint" backlog item is explicitly **not** part of gosec scope and remains open.)
 
@@ -808,6 +866,8 @@ Identified in Task 2 when gosec was wired into `.golangci.yml`. The deferred rul
 ### Retired Backlog Items
 #### Upgrade CwF v1.1.155 to v1.1.163
 
+<!-- UID: UsIEldHP_llCWdO2O3mCNA -->
+
 The installed CwF tooling was v1.1.155, pinned via the subtree method from `file://~/repo/coding-with-files`. The original BACKLOG item targeted v1.1.163 to pick up a `security-review-changeset` empty-changeset fix observed during Task 3.3's f-phase. Landed as v1.1.169 instead — the v1.1.163 target carried an unrelated `rules-inject` packaging defect (upstream T167) that aborted `cwf-apply-artefacts` under non-TTY. Pivoting to v1.1.169 resolved that defect by construction and also picked up: T164 (hierarchy-aware validation), T165 (template-reference linter), T166 (subtask-aware context inference — *observably broken* on this branch under v1.1.155, *fixed* under v1.1.169), and T168 (production-weighted security-review cap). Verified end-to-end: `cwf-manage status` reports v1.1.169 with `cwf_sha=473baea2…`; `cwf-manage validate` exit 0; all 6/6 success-path TCs PASS.
 
 ## Task 4: Move FileSize/ByteSize to int64 in v4 and core
@@ -832,12 +892,6 @@ The installed CwF tooling was v1.1.155, pinned via the subtree method from `file
 
 ### Status: Complete (parent task; completed 2026-05-26 — ~4 calendar days across 3 subtasks vs a ~1.5–2 week single-task estimate)
 ### Impact: `dcfh` stored `Dev`/`Ino` as `uint32` and keyed hardlink dedup on a truncated `[2]uint32`, silently collapsing distinct files as hardlinks on large-inode filesystems (XFS, Btrfs, large ext4). This parent task eliminates that by widening `Dev`/`Ino` to 64-bit and, to make the change single-sited, first encapsulates the entire versioned on-disk format behind one module (`pkg/format`) — then re-enables the gosec G115 gate Task 2 had deferred. Closes the **Very High** inode/device-truncation backlog item.
-### Status: Complete (subtask of Task 3; completed 2026-05-25, within the 2–3 day estimate)
-### Impact: dcfh stored `Dev`/`Ino` as uint32 and keyed hardlink dedup on a truncated `[2]uint32`, so on large-inode filesystems (XFS, Btrfs, large ext4) two distinct files whose low 32 bits collided were silently treated as hardlinks and one was dropped from `dcfh dupes`. This widens `DevID`/`Inode` to `uint64` (on-disk format **v4**), removes the ingest truncation, and re-enables the gosec G115 gate that was disabled to land Task 2. Closes the parent's **Very High** backlog item.
-### Status: Complete (subtask of Task 3; completed 2026-05-24, within the 1–2 day estimate)
-### Impact: The index load path's "cast the mmap to the entry layout" step was implicitly correct only because every shipped version (v2, v3) has a byte-identical entry layout — there was no owned decision tying a version to *how* it is materialised, and no gate rejecting an out-of-range version byte before use. Task 3.2 makes that decision an explicit, single-owned, tested seam (`StrategyForVersion`) and gives `pkg/format` ownership of the write version, so Task 3.3's v4 becomes "flip one dispatch arm", not "add a new load-path branch". No on-disk format, width, or version change.
-### Status: Complete (subtask of Task 3; completed 2026-05-24, well under the 2–4 day estimate)
-### Impact: The on-disk layout (entry/header structs, field widths, offset tables, version constants/validation) was duplicated across `pkg` and `cmd/dcfhfix`, so the upcoming inode/device width change (Task 3.3) would have had to be applied in several places. A new `pkg/format` package is now the single, cycle-free owner of that layout; core and dcfhfix alias onto it. No on-disk format, field-width, version, or behaviour change.
 
 ### Changes (delivered across three subtasks — see their entries below for detail)
 - **3.1 (chore)** — extract `pkg/format` as the single, cycle-free owner of the on-disk layout (vocabulary, canonical `Entry`/`Header`, bounds-checked codec, version constants/validation); migrate core + dcfhfix onto it; delete both dcfhfix duplicates and the parallel offset table. No width/version/behaviour change.
@@ -851,6 +905,9 @@ The installed CwF tooling was v1.1.155, pinned via the subtree method from `file
 - G115's whole-tree count went 63 → 52 → 52 → **0**; the Dev/Ino class fixed structurally (zero suppressions on it). Three pre-existing non-G115 findings (cyclop ×2, unparam ×1) in untouched functions remain backlogged — not regressions; the enforcing `--new` gate is clean.
 
 ## Task 3.3: Widen Dev/Ino to uint64 and re-enable gosec G115
+
+### Status: Complete (subtask of Task 3; completed 2026-05-25, within the 2–3 day estimate)
+### Impact: dcfh stored `Dev`/`Ino` as uint32 and keyed hardlink dedup on a truncated `[2]uint32`, so on large-inode filesystems (XFS, Btrfs, large ext4) two distinct files whose low 32 bits collided were silently treated as hardlinks and one was dropped from `dcfh dupes`. This widens `DevID`/`Inode` to `uint64` (on-disk format **v4**), removes the ingest truncation, and re-enables the gosec G115 gate that was disabled to land Task 2. Closes the parent's **Very High** backlog item.
 
 ### Changes
 - `pkg/format`: `DevID`/`Inode` `uint32`→`uint64`; `CurrentIndexVersion` 3→4 (every entry field after `Ino` shifts +8). v4 is written exclusively.
@@ -871,9 +928,15 @@ The installed CwF tooling was v1.1.155, pinned via the subtree method from `file
 
 ### Retired Backlog Items
 #### Inode/device truncation makes dcfh dupes under-report on large-inode filesystems
+
+<!-- UID: G8wMPKWk30TCjT_SwlQUtQ -->
+
 Retired from BACKLOG (was **Very High**, identified in Task 2). Closed by this task: `DevID`/`Inode` widened to `uint64` (format v4), both ingest truncation casts removed, dedup key now `[2]uint64`, and gosec G115 re-enabled and structurally clean.
 
 ## Task 3.2: Add version-aware read/write dispatch seam in pkg/format
+
+### Status: Complete (subtask of Task 3; completed 2026-05-24, within the 1–2 day estimate)
+### Impact: The index load path's "cast the mmap to the entry layout" step was implicitly correct only because every shipped version (v2, v3) has a byte-identical entry layout — there was no owned decision tying a version to *how* it is materialised, and no gate rejecting an out-of-range version byte before use. Task 3.2 makes that decision an explicit, single-owned, tested seam (`StrategyForVersion`) and gives `pkg/format` ownership of the write version, so Task 3.3's v4 becomes "flip one dispatch arm", not "add a new load-path branch". No on-disk format, width, or version change.
 
 ### Changes
 - Added `pkg/format/version_dispatch.go`: `StrategyForVersion(version) → (DecodeStrategy, error)`, a switch-with-default that maps current/recognised-legacy versions to `DecodeZeroCopy` and rejects everything else — never raw-indexed by the untrusted version byte. (`DecodeHeap` is intentionally absent until v4 gives a legacy entry layout to decode in 3.3.)
@@ -887,6 +950,9 @@ Retired from BACKLOG (was **Very High**, identified in Task 2). Closed by this t
 - Deliberately the *non-speculative* half of the parent's read-old/write-new model: the concrete legacy entry decoder, dcfhfix repair read-path resolver adoption, `BEIndexFileIOEntry.readEntryData` routing, the `Dev`/`Ino` widening, and re-enabling G115 are deferred to Task 3.3, where v4 gives them a divergent layout to exercise.
 
 ## Task 3.1: Extract pkg/format as single owner of on-disk layout
+
+### Status: Complete (subtask of Task 3; completed 2026-05-24, well under the 2–4 day estimate)
+### Impact: The on-disk layout (entry/header structs, field widths, offset tables, version constants/validation) was duplicated across `pkg` and `cmd/dcfhfix`, so the upcoming inode/device width change (Task 3.3) would have had to be applied in several places. A new `pkg/format` package is now the single, cycle-free owner of that layout; core and dcfhfix alias onto it. No on-disk format, field-width, version, or behaviour change.
 
 ### Changes
 - Added `pkg/format`: vocabulary aliases (`DevID`/`Inode`/`WallTime`/… — same-width, single owner of width/signedness), canonical `Entry` + `Header` (with all methods), version constants + `headerSizeForVersion`/`ValidateVersion`, and a two-tier bounds-checked `SafeEntry` codec (generic `readField`/`writeField`). Verified cycle-free via `go list`.

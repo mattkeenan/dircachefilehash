@@ -1,5 +1,7 @@
 package CWF::WorkflowFiles::V21;
 
+=encoding utf8
+
 =head1 NAME
 
 CWF::WorkflowFiles::V21 - Workflow file mappings for v2.1 format
@@ -20,107 +22,106 @@ Key changes from v2.0:
 - Added g-testing-exec.md (execution phase after e-testing-plan.md)
 - Sequential a-j lettering for clean alphabetical progression
 
+=head1 SINGLE SOURCE OF TRUTH
+
+The phase set a task type gets is C<.cwf/templates/E<lt>typeE<gt>/> — the same
+symlinks the template copier reads when it creates the task. This module derives
+its answer from them and holds no list of its own; nor does it name the phases in
+prose, which was a third copy of the same fact.
+
+Failure contract, inherited from C<CWF::WorkflowFiles::template_phase_entries>
+(stated in full above that sub in F<.cwf/lib/CWF/WorkflowFiles.pm>, which is
+comment-documented rather than POD-documented): a malformed task type is caller
+misuse and C<croak>s; a missing, unreadable or empty template directory is an
+environment failure, which warns via C<Carp::carp> and yields an empty list.
+
 =cut
 
 use strict;
 use warnings;
 use utf8;
 use Exporter 'import';
+use CWF::WorkflowFiles ();
 
+# phase_set is deliberately absent: every caller is fully qualified, and this
+# module's own convention is `use CWF::WorkflowFiles ()`, importing nothing.
 our @EXPORT_OK = qw(get_workflow_files supported_types);
 
-=head1 WORKFLOW FILES
-
-v2.1 format uses sequential a-j lettering:
-  a-task-plan.md           (Planning)
-  b-requirements-plan.md   (Planning)
-  c-design-plan.md         (Planning)
-  d-implementation-plan.md (Planning)
-  e-testing-plan.md        (Planning - NEW POSITION in v2.1)
-  f-implementation-exec.md (Execution - NEW in v2.1)
-  g-testing-exec.md        (Execution - NEW in v2.1)
-  h-rollout.md             (Execution)
-  i-maintenance.md         (Execution)
-  j-retrospective.md       (Retrospective)
-
-=cut
-
-# Workflow file lists by task type
-our %WORKFLOW_FILES = (
-    feature => [
-        'a-task-plan.md',
-        'b-requirements-plan.md',
-        'c-design-plan.md',
-        'd-implementation-plan.md',
-        'e-testing-plan.md',
-        'f-implementation-exec.md',
-        'g-testing-exec.md',
-        'h-rollout.md',
-        'i-maintenance.md',
-        'j-retrospective.md',
-    ],
-    bugfix => [
-        'a-task-plan.md',
-        'c-design-plan.md',
-        'd-implementation-plan.md',
-        'e-testing-plan.md',
-        'f-implementation-exec.md',
-        'g-testing-exec.md',
-        'j-retrospective.md',
-    ],
-    hotfix => [
-        'a-task-plan.md',
-        'd-implementation-plan.md',
-        'e-testing-plan.md',
-        'f-implementation-exec.md',
-        'g-testing-exec.md',
-        'h-rollout.md',
-        'j-retrospective.md',
-    ],
-    chore => [
-        'a-task-plan.md',
-        'd-implementation-plan.md',
-        'e-testing-plan.md',
-        'f-implementation-exec.md',
-        'g-testing-exec.md',
-        'j-retrospective.md',
-    ],
-    discovery => [
-        'a-task-plan.md',
-        'b-requirements-plan.md',
-        'c-design-plan.md',
-        'd-implementation-plan.md',
-        'e-testing-plan.md',
-        'f-implementation-exec.md',
-        'g-testing-exec.md',
-        'j-retrospective.md',
-    ],
-);
+# The one templates locator, CWF::WorkflowFiles::templates_dir. A missing
+# directory surfaces at first use, where template_phase_entries reports it.
+my $TEMPLATES_DIR = CWF::WorkflowFiles::templates_dir();
 
 =head1 FUNCTIONS
 
 =head2 get_workflow_files($task_type)
 
-Get workflow file list for a task type.
+Get workflow file list for a task type, derived from the type's template symlinks.
 
 Parameters:
   $task_type - Task type (feature, bugfix, hotfix, chore, discovery)
 
 Returns:
-  Arrayref of workflow filenames
+  Arrayref of workflow filenames — a fresh arrayref per call. May be empty when
+  the template directory cannot be read; the callee has warned by then.
 
 =cut
 
 sub get_workflow_files {
     my ($task_type) = @_;
 
-    return $WORKFLOW_FILES{$task_type} || $WORKFLOW_FILES{feature};
+    my @names = CWF::WorkflowFiles::template_phase_entries(
+        $TEMPLATES_DIR, $task_type);
+    return \@names;
+}
+
+=head2 phase_set($task_type)
+
+Get the phase set for a task type as a determinability-carrying hashref.
+
+Prefer this over C<get_workflow_files>, which cannot distinguish "no phases"
+from "could not tell".
+
+Parameters:
+  $task_type - Task type (feature, bugfix, hotfix, chore, discovery)
+
+Returns:
+  { determined => 1, files => [ ordered a..j names, never empty ] }
+  { determined => 0, files => undef }
+
+Never dies. The full condition space (C1-C5) and the reasoning behind the two
+shapes are in the contract block above C<phase_set_from_dir> in
+F<.cwf/lib/CWF/WorkflowFiles.pm> — a source comment, not POD, because that
+module is comment-documented throughout.
+
+=cut
+
+sub phase_set {
+    my ($task_type) = @_;
+
+    return CWF::WorkflowFiles::phase_set_from_dir($TEMPLATES_DIR, $task_type);
+}
+
+=head2 pool_linked_names($task_type)
+
+The names C<.cwf/templates/E<lt>typeE<gt>/> links to the pool, for the version
+vocabulary (Task 286). The rule and its stricter-than-C<phase_set> reasons are
+above C<pool_linked_names_from_dir> in F<.cwf/lib/CWF/WorkflowFiles.pm>.
+
+Returns:
+  { determined => 1, files => [ sorted names ] }
+  { determined => 0, files => undef }
+
+=cut
+
+sub pool_linked_names {
+    my ($task_type) = @_;
+
+    return CWF::WorkflowFiles::pool_linked_names_from_dir($TEMPLATES_DIR, $task_type);
 }
 
 =head2 supported_types()
 
 Return the canonical list of supported task types.
-Derived from %WORKFLOW_FILES keys — single source of truth.
 
 Returns:
   Sorted list of type name strings
@@ -128,7 +129,7 @@ Returns:
 =cut
 
 sub supported_types {
-    return sort keys %WORKFLOW_FILES;
+    return CWF::WorkflowFiles::supported_types();
 }
 
 1;

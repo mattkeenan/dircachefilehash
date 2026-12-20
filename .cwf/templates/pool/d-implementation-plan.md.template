@@ -2,14 +2,20 @@
 **Task**: {{taskNum}} ({{taskType}})
 
 ## Task Reference
-- **Task ID**: {{taskId}}
+- **Tracker ID**: {{trackerId}}
 - **Task URL**: {{taskUrl}}
 - **Parent Task**: {{parentTask}}
 - **Branch**: {{branchName}}
-- **Template Version**: 2.1
+- **Template Version**: 2.2
 
 ## Goal
 Implement {{description}} following the approved design and requirements.
+
+## Trade-offs
+<!-- See `implementation-planning.md`, "Trade-offs and size". -->
+- **Spends / buys**: <which standing requirements the change spends and which it buys>
+- **Expected size**: <n | unknown: reason>
+- **Existing code (from a-)**: <chore and hotfix only: each a- item: stays | changes | goes — trade-off; other types write "see c-">
 
 ## Workflow
 Patterns first → Test → Minimal impl → Refactor green → Commit message explains "why"
@@ -22,6 +28,13 @@ Patterns first → Test → Minimal impl → Refactor green → Commit message e
 ### Supporting Changes
 - `path/to/config.ext` - Configuration updates
 - `path/to/test.ext` - Test additions
+
+<!-- If this task DELETES any named symbol (sub, constant, variable, function),
+     add a line here so the plan-mechanical-check gate sweeps the repo for stray
+     references, e.g.:
+         - **Deletes**: my_old_sub, $OLD_CONSTANT
+     Omit it entirely if nothing is deleted (a placeholder line would be grepped
+     literally). -->
 
 ## Implementation Steps
 ### Step 1: Setup
@@ -88,7 +101,7 @@ marked the task complete anyway, and created Task 38 to fix the deferred work.
 **Next Action**: {{nextAction}}
 **Blockers**: None identified
 
-**See `.cwf/docs/workflow/workflow-steps.md#status-values` for valid status values**
+**See `.cwf/docs/workflow/phases.md#status-values` for valid status values**
 
 ## Actual Results
 *To be filled upon completion*
