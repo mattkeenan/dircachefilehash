@@ -135,29 +135,31 @@ func TestSSHAuthOptsDirCreationFailure(t *testing.T) {
 	}
 }
 
-// installFakeSSH drops a shell script named "ssh" into a fresh dir and
-// prepends it to $PATH for the test. The script records its full argv
-// (one per line) to a file named after the fixture's stash path and
-// then exits with exitCode. Returns the stash path so the test can read
-// back what the fake ssh was called with.
-func installFakeSSH(t *testing.T, exitCode int) (stashPath string) {
+// installSSHScript drops a shell script named "ssh" into a fresh dir and
+// prepends that to $PATH for the test.
+func installSSHScript(t *testing.T, script string) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("fake-ssh harness assumes /bin/sh semantics")
 	}
 	dir := t.TempDir()
-	stashPath = filepath.Join(dir, "argv.log")
-	script := fmt.Sprintf(`#!/bin/sh
-for a in "$@"; do
-  printf '%%s\n' "$a" >> %q
-done
-exit %d
-`, stashPath, exitCode)
-	fake := filepath.Join(dir, "ssh")
-	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
 		t.Fatalf("write fake ssh: %v", err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// installFakeSSH installs a fake ssh that records its full argv
+// (one per line) to a file named after the fixture's stash path and
+// then exits with exitCode. Returns the stash path so the test can read
+// back what the fake ssh was called with.
+func installFakeSSH(t *testing.T, exitCode int) (stashPath string) {
+	t.Helper()
+	stashPath = filepath.Join(t.TempDir(), "argv.log")
+	installSSHScript(t, fmt.Sprintf(`for a in "$@"; do
+  printf '%%s\n' "$a" >> %q
+done
+exit %d`, stashPath, exitCode))
 	return stashPath
 }
 

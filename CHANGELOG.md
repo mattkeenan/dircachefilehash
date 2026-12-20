@@ -4,6 +4,41 @@ Per-task record of changes to dircachefilehash, maintained through the CWF workf
 
 Pre-CWF history — organised by release version under Keep a Changelog / Semantic Versioning, plus the earlier rejected-design log — is preserved in [`docs/changelog-old.md`](docs/changelog-old.md).
 
+## Task 37: fix govulncheck gap and flaky tests
+
+### Status: Complete (2026-12-20; about 1.2 active hours measured by CwF, estimate 2.2)
+### Impact: `dcfh update` works on `ssh://` repositories, a repository's ssh address can no longer run a command, commits of `go.mod` or `go.sum` alone are scanned for known vulnerabilities, and two causes of randomly failing tests are gone.
+
+### Changes
+- **ssh connection**: it now lasts as long as the repository is open. It used to end with the file scan, before hashing, so updates failed. Closing waits at most 2 seconds for ssh, then kills it.
+- **ssh addresses**: the host and user may contain only letters, digits and `_ : - . + %`, and cannot start with `- . + %`. The port must be a number. The path is quoted for the remote shell.
+- **Cancelled requests**: they report "context canceled", not a closed pipe.
+- **`.githooks/pre-commit`**: commits with module files and no Go files get the vulnerability scan alone. A scan that cannot finish is told apart from one that finds something, and a missing scanner gives a warning.
+- **CI**: runs govulncheck v1.9.0 as the last step of the `test` job.
+- **Tests**: the viewer tests no longer send keys while the screen is starting.
+- **`docs/ssh-shell-mode.md`**: the rule for host and user names.
+
+### Notable
+- A user name such as `DOMAIN\user` can no longer be written in an ssh address. Use a host alias from `~/.ssh/config`.
+- Not tested: a real ssh server, and fish or csh as the remote shell. The CI step first runs at the next push.
+
+### Retired Backlog Items
+#### Flaky TestWireRepoDiffAndApplyAgainstInProcessRemote
+
+<!-- UID: VO0wqGeZWBrkU8Kb11Po7g -->
+
+Fails about 3.5 % of runs (7/200 at 51cfeb35, before 34.3; 7/200 at 9c1c0831) with "comparison stage: right iterator initial read failed: wire client closed", from Apply or the post-apply Diff (fs-scan over the in-process wire remote). Reproduce: go test -count=200 -run TestWireRepoDiffAndApplyAgainstInProcessRemote ./pkg/. Suspected race between wire client close and the first walker read.
+
+#### govulncheck never runs on a commit that changes only go.mod or go.sum
+
+<!-- UID: dbwA9u8gwDIEZzzSFNSMBA -->
+
+`.githooks/pre-commit` exits with "No staged Go files, skipping checks." before it reaches `govulncheck`, so a commit that stages only `go.mod` and `go.sum` is never scanned. CI (`.github/workflows/ci.yml`) does not run `govulncheck` at all. A downgrade, or a move to a version with a known vulnerability, shows up only at the next commit that stages a Go file.
+
+Fix: run `govulncheck` in the hook when `go.mod` or `go.sum` is staged, and consider a CI step that runs it on every push. CI would also report vulnerabilities published after a commit was made.
+
+Found by the best-practice reviewer in Task 36's implementation review. Task 36 ran the scan by hand, so its result is not affected.
+
 ## Task 36: Move to Go 1.27.5 and x/net v0.64.0
 
 ### Status: Complete (2026-12-20; about 0.5 active hours measured by CwF, estimate 1.7)

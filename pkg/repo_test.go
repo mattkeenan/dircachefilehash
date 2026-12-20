@@ -78,6 +78,41 @@ func TestParseRepoURI(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:      "ssh host that ssh would read as an option",
+			input:     "ssh://-oProxyCommand=x/p",
+			wantErr:   true,
+			errSubstr: "ssh URI host",
+		},
+		{
+			name:      "ssh user that ssh would read as an option",
+			input:     "ssh+shell://-v@host/p",
+			wantErr:   true,
+			errSubstr: "ssh URI user",
+		},
+		{
+			name:      "ssh host with shell characters",
+			input:     "ssh://h$(x)/p",
+			wantErr:   true,
+			errSubstr: "ssh URI host",
+		},
+		{
+			name:      "ssh user with shell characters",
+			input:     "ssh://u`x`@host/p",
+			wantErr:   true,
+			errSubstr: "ssh URI user",
+		},
+		{
+			name:      "ssh port that is not a number",
+			input:     "ssh://host:x/p",
+			wantErr:   true,
+			errSubstr: "ssh URI port",
+		},
+		{
+			name:  "ssh names with every accepted kind of character",
+			input: "ssh://_a.b+c-1@::1%eth0:22/p",
+			want:  RepoURI{Scheme: "ssh", Transport: TransportWire, User: "_a.b+c-1", Host: "::1%eth0", Port: "22", Path: "/p"},
+		},
+		{
 			name:      "unknown scheme",
 			input:     "http://foo/bar",
 			wantErr:   true,

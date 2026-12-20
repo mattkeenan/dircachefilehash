@@ -496,15 +496,6 @@ Not safe as a drop-in `unsafe.String` over the mapping:
 
 If ever pursued: store keys as an (offset, length) pair with a comparator that reads the mapping, so keys never become escapable Go strings, and copy only explicitly at API boundaries.
 
-## Task: Flaky TestWireRepoDiffAndApplyAgainstInProcessRemote
-
-### UID: VO0wqGeZWBrkU8Kb11Po7g
-### Task-Type: bugfix
-### Priority: Medium
-### Identified in: Task 34.3
-
-Fails about 3.5 % of runs (7/200 at 51cfeb35, before 34.3; 7/200 at 9c1c0831) with "comparison stage: right iterator initial read failed: wire client closed", from Apply or the post-apply Diff (fs-scan over the in-process wire remote). Reproduce: go test -count=200 -run TestWireRepoDiffAndApplyAgainstInProcessRemote ./pkg/. Suspected race between wire client close and the first walker read.
-
 ## Task: Test that no .dcfh index writer rewrites in place
 
 ### UID: PZu_1aM5nIoAOSOFHFAqJg
@@ -625,15 +616,57 @@ In staged mode .githooks/pre-commit runs git add on every staged Go file that go
 
 `.githooks/pre-commit --all` stops at the gopls step with 37 errors such as "unknown field Mtim in struct literal of type syscall.Stat_t [darwin]". The cause is `pkg/fsdedupe/fsdedupe_other.go` and its test (`//go:build !linux`): naming them on the gopls command line makes it load a darwin view of `pkg`, which does not build there. Without those two files gopls reports nothing. Commits are not affected unless they stage one of the two. Reproduce: `git ls-files '*.go' | xargs gopls check -severity=error`. It fails the same way with go1.27.4 and go1.27.5. A possible fix is to pass gopls only the files that build on the current platform.
 
-## Task: govulncheck never runs on a commit that changes only go.mod or go.sum
+## Task: A failed filesystem scan can be mistaken for an empty tree
 
-### UID: dbwA9u8gwDIEZzzSFNSMBA
+### UID: B2zncaxt_na-alnrACpvZQ
 ### Task-Type: bugfix
+### Priority: High
+### Identified in: Task 37
+
+`FilesystemScanIterator.startScan` stores the walker's error after `Walk` has returned, but every walker closes the result channel before it returns. The reader can see the closed channel first, find no error, and treat the failed scan as a finished one. If the scan failed at the start, the tree looks empty.
+
+Measured with a walker that always fails: the error was lost 7 times in 2,000 under the race detector, which also reports the data race, and 0 times in 200,000 without it. By reading the code, an update that hit it would write `main.idx` without the files the scan did not reach, and report success.
+
+Fix: make the error visible before the reader can see the end of the scan, for example by letting the iterator close the channel after it stores the error.
+
+Found while planning Task 37, which does not fix it.
+
+## Task: Files left without a hash are reported as success and never repaired
+
+### UID: Mq7VI6gjUT1peZ0JrsFNww
+### Task-Type: bugfix
+### Priority: High
+### Identified in: Task 37
+
+Two faults that together can leave files without a hash for good.
+
+1. `hashPool.worker` (`pkg/hash_pool.go`) drops every hashing error and lets the entry through with an empty hash. For one unreadable file that is the intended behaviour. It also happens when the whole ssh connection is lost: every remaining file gets an empty hash, `main.idx` is replaced, and the update reports success.
+2. `needsHash` (`pkg/binary_entry_interface.go`) compares metadata only. An unchanged file whose entry has no hash is carried forward, so a later update does not fill it in. This affects local repositories too.
+
+Seen while planning Task 37: before its fix, an update of an ssh repository through the library reported success with no hash for any of 50 files. Task 37 fixes that cause, but a connection that drops for another reason still ends this way.
+
+Decide: should a lost connection fail the update and leave `main.idx` alone, and should an update hash entries that have none?
+
+## Task: Move go-git to v5.19.2
+
+### UID: M50tEdX3pbFI1ZWUhkrUyw
+### Task-Type: chore
+### Priority: Low
+### Identified in: Task 37
+
+go-git v5.19.1 has two known vulnerabilities, GO-2026-6213 and GO-2026-6214. Both are fixed in v5.19.2. govulncheck reports that dcfh's code does not reach either of them, so no command is at risk today and the scans in the commit hook and in CI pass.
+
+The move removes the risk that a later change starts to use the vulnerable code, and takes the two entries out of the scan's output.
+
+Work: `go get github.com/go-git/go-git/v5@v5.19.2`, `go mod tidy`, then the full tests. `pkg/ignore.go` and its tests cover the part dcfh uses (gitignore patterns). Check that the update does not raise the minimum Go version.
+
+## Task: CI runs the tests without the race detector
+
+### UID: cqKPtmBLsj8KCn2Kq-1DhQ
+### Task-Type: chore
 ### Priority: Medium
-### Identified in: Task 36
+### Identified in: Task 37 retrospective (j-retrospective.md)
 
-`.githooks/pre-commit` exits with "No staged Go files, skipping checks." before it reaches `govulncheck`, so a commit that stages only `go.mod` and `go.sum` is never scanned. CI (`.github/workflows/ci.yml`) does not run `govulncheck` at all. A downgrade, or a move to a version with a known vulnerability, shows up only at the next commit that stages a Go file.
+CI runs `make test`, which is `go test ./...`. Only `.githooks/pre-commit` uses the race detector (`go test -race -short ./...`). The viewer tests fixed in Task 37 failed only under the race detector, so CI would not have shown it, and a commit made without the hook gets no race test at all.
 
-Fix: run `govulncheck` in the hook when `go.mod` or `go.sum` is staged, and consider a CI step that runs it on every push. CI would also report vulnerabilities published after a commit was made.
-
-Found by the best-practice reviewer in Task 36's implementation review. Task 36 ran the scan by hand, so its result is not affected.
+A possible fix is one more step in the `test` job of `.github/workflows/ci.yml` with the hook's command. It takes well under a minute on a developer's machine.

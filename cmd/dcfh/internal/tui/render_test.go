@@ -4,7 +4,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/gdamore/tcell/v2"
 
@@ -58,21 +57,25 @@ func containsRune(sim tcell.SimulationScreen, r rune) bool {
 	return false
 }
 
-// driveUntilQuit runs the viewer loop and injects key until it returns,
-// retrying because keys posted before Init() are dropped by the
-// simulation screen. Returns the loop's error.
+// driveUntilQuit runs the viewer loop with key already waiting in its event
+// queue, which Init() creates. Returns the loop's error.
 func driveUntilQuit(t *testing.T, sim tcell.SimulationScreen, key tcell.Key, r rune) error {
 	t.Helper()
-	done := make(chan error, 1)
-	go func() { done <- runScreen(sim, treeForSim(t), Options{Title: "status"}) }()
-	for {
-		select {
-		case err := <-done:
-			return err
-		case <-time.After(5 * time.Millisecond):
-			sim.InjectKey(key, r, tcell.ModNone)
-		}
+	return runScreen(&keyOnInitScreen{sim, key, r}, treeForSim(t), Options{Title: "status"})
+}
+
+type keyOnInitScreen struct {
+	tcell.SimulationScreen
+	key tcell.Key
+	r   rune
+}
+
+func (s *keyOnInitScreen) Init() error {
+	if err := s.SimulationScreen.Init(); err != nil {
+		return err
 	}
+	s.InjectKey(s.key, s.r, tcell.ModNone)
+	return nil
 }
 
 // newSimModel returns a model plus a sized, initialised simulation screen.

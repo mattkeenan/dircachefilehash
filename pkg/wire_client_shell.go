@@ -201,12 +201,14 @@ func hashToolForAlgo(algo string) (string, error) {
 	}
 }
 
-// shellQuote returns s wrapped in single quotes with embedded single
-// quotes replaced by the POSIX-sh end-quote / escape / restart-quote
-// trick so /bin/sh splits the result as one argv.
+// shellQuote returns s wrapped in single quotes, with the characters that are
+// special even there moved outside and escaped, so the remote login shell
+// reads one word: quotes in every shell, backslashes in fish, '!' in csh.
 func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	return "'" + shellQuoter.Replace(s) + "'"
 }
+
+var shellQuoter = strings.NewReplacer(`'`, `'\''`, `\`, `'\\'`, `!`, `'\!'`)
 
 // parseFindOutput decodes the 10-field tab-separated output of
 // findPrintfFormat into a sorted FileMeta slice. Unknown file types

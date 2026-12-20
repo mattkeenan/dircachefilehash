@@ -21,6 +21,8 @@ func TestShellQuote(t *testing.T) {
 		{"simple", `'simple'`},
 		{"with space", `'with space'`},
 		{"it's tricky", `'it'\''s tricky'`},
+		{`a\';b`, `'a'\\''\'';b'`},
+		{"a!b", `'a'\!'b'`},
 		{"", `''`},
 		{"$HOME/`rm`", `'$HOME/` + "`rm`" + `'`},
 	}

@@ -1,6 +1,7 @@
 package dircachefilehash
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -30,31 +31,32 @@ var _ WireDriver = (*WireClient)(nil)
 // ID is monotonic so a future pipelined transport can correlate
 // out-of-order responses without changing the wire format.
 type WireClient struct {
-	transport wireTransport
-	enc       *json.Encoder
-	dec       *json.Decoder
+	enc *json.Encoder
+	dec *json.Decoder
 
 	mu     sync.Mutex
 	nextID atomic.Uint64
 	closed atomic.Bool
+
+	closeTransport func() error // runs once; later callers wait for it
 }
 
 // NewWireClient wraps an already-connected transport. Ownership of the
 // transport transfers; Close releases it.
 func NewWireClient(t wireTransport) *WireClient {
 	return &WireClient{
-		transport: t,
-		enc:       json.NewEncoder(t),
-		dec:       json.NewDecoder(t),
+		enc:            json.NewEncoder(t),
+		dec:            json.NewDecoder(t),
+		closeTransport: sync.OnceValue(t.Close),
 	}
 }
 
-// Close releases the underlying transport. Subsequent calls error.
+// Close releases the underlying transport. Subsequent calls error. If a
+// cancelled call is already closing it, Close waits for that to finish, so
+// no ssh process is left behind when Close returns.
 func (c *WireClient) Close() error {
-	if !c.closed.CompareAndSwap(false, true) {
-		return nil
-	}
-	return c.transport.Close()
+	c.closed.Store(true)
+	return c.closeTransport()
 }
 
 // WireRemoteError is the typed form of a WireKindError response. It
@@ -110,6 +112,10 @@ func (c *WireClient) call(ctx context.Context, kind WireKind, req, resp any) err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// Nothing is sent yet, so an ended context must not close the client.
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%s: %w", kind, err)
+	}
 
 	id := c.nextID.Add(1)
 	payload, err := json.Marshal(req)
@@ -117,28 +123,18 @@ func (c *WireClient) call(ctx context.Context, kind WireKind, req, resp any) err
 		return fmt.Errorf("marshal %s request: %w", kind, err)
 	}
 
-	// Only spawn a cancellation watcher for cancellable contexts;
-	// context.Background()'s Done() returns nil, so there's nothing to
-	// race against and we'd be allocating a goroutine + channel per call
-	// for no benefit.
-	if cancelCh := ctx.Done(); cancelCh != nil {
-		done := make(chan struct{})
-		defer close(done)
-		go func() {
-			select {
-			case <-cancelCh:
-				_ = c.Close()
-			case <-done:
-			}
-		}()
-	}
+	// stop() guarantees that a cancel arriving after this call returns
+	// cannot close the client: the scan's context ends before the session.
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	defer stop()
 
 	if err := c.enc.Encode(WireEnvelope{ID: id, Kind: kind, Payload: payload}); err != nil {
-		return fmt.Errorf("send %s: %w", kind, err)
+		return fmt.Errorf("send %s: %w", kind, cmp.Or(ctx.Err(), err))
 	}
 
 	var env WireEnvelope
 	if err := c.dec.Decode(&env); err != nil {
+		err = cmp.Or(ctx.Err(), err) // a cancel shows up here as a closed pipe
 		if errors.Is(err, io.EOF) {
 			return fmt.Errorf("remote closed connection while awaiting %s", kind)
 		}

@@ -30,8 +30,12 @@ type wireSession struct {
 // no pre-built client was supplied. The mutex is released around the
 // dial so a concurrent Close can tear the session down without blocking
 // on ssh startup latency; if two callers race the first dial, the
-// loser's client is discarded.
+// loser's client is discarded. ctx only guards the start: the process
+// belongs to the session and outlives the operation that dialled.
 func (s *wireSession) Client(ctx context.Context) (WireDriver, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -44,7 +48,8 @@ func (s *wireSession) Client(ctx context.Context) (WireDriver, error) {
 	}
 	s.mu.Unlock()
 
-	t, err := dialSSH(ctx, s.uri, []string{"dcfh", "remote", s.uri.Path})
+	// The remote login shell parses the command, so the path needs quoting.
+	t, err := dialSSH(s.uri, []string{"dcfh", "remote", shellQuote(s.uri.Path)})
 	if err != nil {
 		return nil, err
 	}

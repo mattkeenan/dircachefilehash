@@ -37,6 +37,10 @@ jobs:
         chmod +x ./run_benchmarks.sh
         ./run_benchmarks.sh -t small
 
+    - name: Scan for known vulnerabilities
+      if: ${{ !cancelled() }}
+      run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+
   lint:
     runs-on: ubuntu-latest
 

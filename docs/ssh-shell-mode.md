@@ -49,6 +49,14 @@ nothing else is needed.
   after the remote returns its listing, costing bandwidth on very-wide
   repositories with many ignored entries.
 
+## Host and user names
+
+In `ssh://` and `ssh+shell://` addresses, the host and user may contain only
+letters, digits and `_ : - . + %`, and cannot start with `- . + %`. Other
+characters could make ssh run a command on your machine. For a user name such
+as `DOMAIN\user`, set `User` for a host alias in `~/.ssh/config` and use the
+alias in the address.
+
 ## Host-key TOFU
 
 dcfh keeps its ssh host fingerprints in `~/.config/dcfh/known_hosts`,

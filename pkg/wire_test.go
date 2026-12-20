@@ -236,7 +236,7 @@ func TestDialSSHValidation(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := dialSSH(context.Background(), tc.uri, tc.cmd)
+			_, err := dialSSH(tc.uri, tc.cmd)
 			if err == nil {
 				t.Fatal("expected error")
 			}

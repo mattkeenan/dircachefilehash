@@ -1,7 +1,8 @@
 #!/bin/bash
 # Pre-commit hook: format, fix, lint, and test Go code.
 #
-# Default: checks only staged Go files (fast commit-time gate).
+# Default: checks only staged Go files (fast commit-time gate). A commit of
+# go.mod or go.sum without Go files gets the vulnerability scan alone.
 # Pass --all or set DCFH_HOOK_ALL=1 to check every tracked Go file —
 # drops the golangci-lint --new filter, walks the whole repo for
 # gofmt/gopls, and leaves formatting fixes as unstaged working-tree
@@ -11,6 +12,22 @@ set -e
 # CwF's hook parts: keep this above the no-Go-files exits below, or they
 # stop running on commits without Go files.
 .cwf/scripts/command-helpers/cwf-git-hook-dispatch pre-commit "$@"
+
+# Known vulnerabilities in the dependencies and the standard library.
+run_govulncheck() {
+    if ! command -v govulncheck &>/dev/null; then
+        echo "WARNING: govulncheck is not installed, vulnerability scan skipped. To scan: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./..."
+        return 0
+    fi
+    echo "Running govulncheck..."
+    local status=0
+    govulncheck ./... 2>&1 || status=$?
+    case $status in
+        0) ;;
+        3) echo "ERROR: govulncheck found vulnerabilities"; exit 1 ;;
+        *) echo "ERROR: govulncheck could not finish (exit $status); no result"; exit 1 ;;
+    esac
+}
 
 MODE_ALL="${DCFH_HOOK_ALL:-0}"
 for arg in "$@"; do
@@ -30,7 +47,12 @@ else
     echo "Running pre-commit checks..."
     STAGED_GO_FILES=$(git diff --cached --name-only --diff-filter=ACM -- '*.go')
     if [ -z "$STAGED_GO_FILES" ]; then
-        echo "No staged Go files, skipping checks."
+        if [ -n "$(git diff --cached --name-only --diff-filter=ACM -- go.mod go.sum)" ]; then
+            echo "Module files staged without Go files: vulnerability scan only."
+            run_govulncheck
+        else
+            echo "No staged Go files, skipping checks."
+        fi
         exit 0
     fi
 fi
@@ -94,14 +116,7 @@ if command -v golangci-lint &>/dev/null; then
     fi
 fi
 
-# Run govulncheck for known vulnerabilities in dependencies.
-if command -v govulncheck &>/dev/null; then
-    echo "Running govulncheck..."
-    if ! govulncheck ./... 2>&1; then
-        echo "ERROR: govulncheck found vulnerabilities"
-        exit 1
-    fi
-fi
+run_govulncheck
 
 # Run go test with race detector.
 # checkptr stays ON: the zero-copy accessors use unsafe.Add, which preserves

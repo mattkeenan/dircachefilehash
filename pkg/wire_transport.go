@@ -1,12 +1,15 @@
 package dircachefilehash
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"time"
 )
+
+// sshCloseGrace is how long Close lets ssh exit by itself before killing it.
+const sshCloseGrace = 2 * time.Second
 
 // wireTransport is the bidirectional byte stream underlying a WireClient.
 // Reader delivers server→client envelopes; Writer delivers client→server
@@ -31,7 +34,7 @@ type sshTransport struct {
 // dialSSH spawns an ssh subprocess targeting uri and runs remoteCmd on
 // the far side. It does not verify the remote speaks the wire protocol;
 // the first Call handshakes via ServerInfo.
-func dialSSH(ctx context.Context, uri RepoURI, remoteCmd []string) (*sshTransport, error) {
+func dialSSH(uri RepoURI, remoteCmd []string) (*sshTransport, error) {
 	if uri.Scheme != "ssh" {
 		return nil, fmt.Errorf("dialSSH requires ssh scheme, got %q", uri.Scheme)
 	}
@@ -46,7 +49,7 @@ func dialSSH(ctx context.Context, uri RepoURI, remoteCmd []string) (*sshTranspor
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, "ssh", argv...) //nolint:gosec // G204: fixed "ssh" binary; argv built from a validated RepoURI (same pattern git/go-git use)
+	cmd := exec.Command("ssh", argv...) //nolint:gosec // G204: fixed "ssh" binary; argv built from a validated RepoURI (same pattern git/go-git use)
 	cmd.Stderr = os.Stderr
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -86,10 +89,13 @@ func (t *sshTransport) Write(p []byte) (int, error) { return t.stdin.Write(p) }
 // Close shuts the transport down. Closing stdin signals EOF to the
 // remote server loop so it exits cleanly; Wait reaps the process. ssh
 // commonly exits non-zero on connection teardown we initiated, so the
-// Wait error is intentionally swallowed.
+// Wait error is intentionally swallowed. A process that ignores EOF is
+// killed after sshCloseGrace.
 func (t *sshTransport) Close() error {
 	_ = t.stdin.Close()
 	_ = t.stdout.Close()
+	kill := time.AfterFunc(sshCloseGrace, func() { _ = t.cmd.Process.Kill() })
+	defer kill.Stop()
 	_ = t.cmd.Wait()
 	return nil
 }

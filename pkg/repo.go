@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -259,6 +261,13 @@ const (
 	TransportShell = "shell" // shell pipeline (find -printf + sha256sum)
 )
 
+// sshNameRE is what a host or user in an ssh URI may look like. ssh reads a
+// leading '-' as an option, and the user's own ssh config can put either name
+// into a shell command (ProxyCommand, Match exec); both can run commands.
+var sshNameRE = regexp.MustCompile(`^[\pL\pN_:][-\pL\pN._+:%]*$`)
+
+const sshNameRule = "must start with a letter, digit, '_' or ':', and contain only those and - . + %"
+
 // String renders a RepoURI as its canonical string form — symmetric with
 // ParseRepoURI, so round-trips preserve all components. Bare ssh:// is
 // emitted for Transport=="wire" (the default) and ssh+shell:// for shell.
@@ -333,6 +342,17 @@ func ParseRepoURI(s string) (RepoURI, error) {
 		}
 		if host == "" {
 			return RepoURI{}, fmt.Errorf("ssh URI missing host: %s", s)
+		}
+		if !sshNameRE.MatchString(host) {
+			return RepoURI{}, fmt.Errorf("ssh URI host %q %s", host, sshNameRule)
+		}
+		if user != "" && !sshNameRE.MatchString(user) {
+			return RepoURI{}, fmt.Errorf("ssh URI user %q %s", user, sshNameRule)
+		}
+		if port != "" {
+			if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+				return RepoURI{}, fmt.Errorf("ssh URI port: %w", err)
+			}
 		}
 		return RepoURI{Scheme: "ssh", Transport: transport, User: user, Host: host, Port: port, Path: path}, nil
 	}
