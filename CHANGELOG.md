@@ -4,6 +4,32 @@ Per-task record of changes to dircachefilehash, maintained through the CWF workf
 
 Pre-CWF history — organised by release version under Keep a Changelog / Semantic Versioning, plus the earlier rejected-design log — is preserved in [`docs/changelog-old.md`](docs/changelog-old.md).
 
+## Task 38: scrub private text from the history
+
+### Status: Complete (2026-12-22; about 3.6 active hours measured by CwF, estimate 5.8)
+### Impact: The owner has a rehearsed script that removes private text from the history, and can undo it until the push. The history itself changes only when the owner runs it.
+
+### Changes
+- **`tools/scrub`** (in the task's directory): `list` records what GitHub has and what the owner must judge, `run` scrubs a copy, checks it and swaps it in, `restore` goes back, and `check` scans a copy of GitHub after the push.
+- **`tools/rehearse`**: runs the same command on a full copy of the repository, at its real path, without a network. The real run refuses without a passed rehearsal of the same `main`.
+- **`tools/check-plants`**: 15 tests, with private text planted in every kind of place and a kill at every critical point.
+- **Privacy check**: the script also switches on CwF's check of each commit.
+
+### Notable
+- The order of the real run is in the task's `h-rollout.md`. Nothing may be pushed before it.
+- The run changes nearly all commit ids. Other clones and worktrees must be made anew afterwards.
+- Only `main`'s history stays in use. Older branches, tags and stashes live in the backup.
+- Some published copies cannot be changed by a push.
+
+### Retired Backlog Items
+#### Enable the privacy gate
+
+<!-- UID: yVMYeTMSFttC57PpR_kgAg -->
+
+CwF v2.0.328 ships a commit-time privacy check (privgrep). It scans whole staged files, and Task 35 left it off because the tree has never been scanned. Steps: (1) scan the tree and settle each finding with the owner, generic or private, testing any clean-up with a history-filtering tool on a copy first; (2) enable the gate (privacy.scanner cwf, privacy.required true in cwf-project.json) once the tree is clean; (3) the owner decides what else needs filtering and does it (owner-only step).
+
+<!-- Note: The findings are settled and the script switches the check on. It takes effect with the owner's run after the merge. -->
+
 ## Task 37: fix govulncheck gap and flaky tests
 
 ### Status: Complete (2026-12-20; about 1.2 active hours measured by CwF, estimate 2.2)

@@ -1,0 +1,154 @@
+#!/bin/bash
+#
+# rehearse - run `scrub run` and `scrub restore` on a full copy of this
+# repository, shown at its real path inside a private mount, with no network and
+# a read-only home. c-design-plan.md, D4.
+#
+#   tools/rehearse                 rehearse; if all of it passes, write the record
+#                                  that a real run asks for
+#   tools/rehearse <command>...    run a command in the private mount; no record
+#
+# On a branch other than main, the copy's main is first moved to that branch, by
+# fast-forward only, and no record is written: a try before the merge.
+#
+# Exit: 0 passed, 1 not passed or refused, 2 wrong place. The repository is only
+# read; the copy is deleted at the end.
+#
+set -euo pipefail
+
+say() { echo "rehearse: $*"; }
+die() { say "stopped: $*" >&2; exit 1; }
+
+names=$(git rev-parse --local-env-vars)
+for name in $names GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_EXTERNAL_DIFF GIT_NAMESPACE; do
+    unset "$name"
+done
+export GIT_NO_REPLACE_OBJECTS=1 GIT_OPTIONAL_LOCKS=0
+
+repo=$(git rev-parse --show-toplevel) || exit 2
+repo=$(realpath "$repo")
+[ -d "$repo/.git" ] || { say 'run this from the repository' >&2; exit 2; }
+tools=$(realpath "$(dirname "$0")")
+parent=$(dirname "$repo")
+name=$(basename "$repo")
+scrub=$repo-scrub
+stand=$repo-rehearsal
+cd "$repo"
+
+for f in .scrub-dir known-items published stays-public; do
+    [ -f "$scrub/$f" ] || die "the scrub directory has no $f; run tools/scrub list first"
+done
+# Held to the end, so that no other command touches either directory meanwhile.
+exec 9< "$scrub/.scrub-dir"
+flock -n 9 || die 'another command of tools/scrub, or a rehearsal, is running'
+changed=$(git status --porcelain --untracked-files=no)
+[ -z "$changed" ] || die 'tracked files have uncommitted changes'
+
+# As tools/scrub reads it: the home comes from the user database.
+source=$(sed -n 's|^cwf_source=\(file://\)\{0,1\}||p' .cwf/version)
+case $source in \~/*) source=$(getent passwd "$(id -u)" | cut -d : -f 6)/${source#??} ;; esac
+case $source in /*) ;; *) source= ;; esac
+[ -d "$source" ] || die "CwF's recorded source is not a local checkout"
+source=$(realpath "$source")
+
+if [ -e "$stand" ]; then
+    [ -f "$stand/.scrub-rehearsal" ] || die 'the rehearsal directory is not from this script'
+    chmod -R u+w "$stand" && rm -rf "$stand"
+fi
+mkdir -m 0700 "$stand"
+: > "$stand/.scrub-rehearsal"
+
+# The reports come back after a failure too, for the owner only. The copy holds
+# all the private text, so nothing here may keep it from being deleted.
+finish() {
+    status=$?
+    set +e
+    # A second Ctrl-C must not stop the deletion; rm inherits this.
+    trap '' INT TERM HUP
+    trap - EXIT
+    from=$stand/parent/$name-scrub
+    if [ -d "$from/reports" ]; then
+        rm -rf "$scrub/rehearsal-reports"
+        cp -r "$from/reports" "$scrub/rehearsal-reports" || say 'the reports could not be copied back' >&2
+    fi
+    if [ -f "$from/notes" ]; then
+        cp "$from/notes" "$scrub/rehearsal-notes" || say 'the notes could not be copied back' >&2
+    fi
+    chmod -R u+w "$stand"
+    rm -rf "$stand"
+    if [ -e "$stand" ]; then
+        say "a copy that holds private text could not be deleted: delete $name-rehearsal, beside the repository, by hand" >&2
+        [ "$status" -ne 0 ] || status=1
+    fi
+    exit "$status"
+}
+trap finish EXIT
+trap 'exit 1' INT TERM HUP
+
+say 'copying the repository'
+mkdir "$stand/parent" "$stand/tmp"
+mkdir -m 0700 "$stand/parent/$name-scrub"
+cp -a --reflink=auto "$repo" "$stand/parent/$name"
+for f in .scrub-dir known-items published stays-public; do cp "$scrub/$f" "$stand/parent/$name-scrub/"; done
+: > "$stand/parent/$name-scrub/is-rehearsal"
+
+# The checkout of CwF needs its own mount only where the copy hides it.
+case $source/ in
+    "$parent"/*) mkdir -p "$stand/parent${source#"$parent"}"; set -- "$source" "$@" ;;
+    *) set -- '' "$@" ;;
+esac
+cwf=$1
+shift
+
+mounted() {
+    bwrap --die-with-parent --unshare-net --ro-bind / / --dev-bind /dev /dev --proc /proc \
+        --bind "$stand/tmp" /tmp --bind "$stand/parent" "$parent" ${cwf:+--ro-bind "$cwf" "$cwf"} \
+        --setenv TMPDIR /tmp --chdir "$repo" "$@"
+}
+
+if [ $# -gt 0 ]; then
+    mounted "$@"
+    exit
+fi
+
+branch=$(git symbolic-ref --short -q HEAD) || die 'no branch is checked out'
+main=$(git rev-parse refs/heads/main)
+if [ "$branch" != main ]; then
+    say "a try before the merge: the copy's main moves to this branch"
+    mounted git merge-base --is-ancestor main HEAD || die 'main cannot be fast-forwarded to this branch'
+    mounted sh -c 'git branch -q -f main HEAD && git -c core.hooksPath=/dev/null checkout -q main'
+fi
+
+# What a restore must bring back: refs, stashes, reflogs, every file and its mode.
+mounted_state() {
+    mounted bash -euo pipefail -c '
+        git for-each-ref; git stash list; git symbolic-ref HEAD
+        find .git/logs -type f -exec sha256sum {} + | sort -k 2
+        find . -path ./.git -prune -o -printf "%p %m %l\n" | sort
+        find . -path ./.git -prune -o -type f -exec sha256sum {} + | sort -k 2'
+}
+
+tool=${tools#"$repo"/}/scrub
+mounted_state > "$stand/before"
+say 'scrub run'
+mounted "$tool" run
+map=$stand/parent/$name-scrub/reports/map
+cp "$map" "$stand/map"
+say 'scrub restore'
+mounted "$scrub/scrub" restore
+mounted_state > "$stand/after"
+cmp -s "$stand/before" "$stand/after" || {
+    diff "$stand/before" "$stand/after" > "$stand/parent/$name-scrub/reports/restore-differs" || :
+    die 'the restore did not bring everything back (see rehearsal-reports/restore-differs)'
+}
+
+if [ "$branch" = main ]; then
+    [ "$(git rev-parse refs/heads/main)" = "$main" ] || die 'main moved during the rehearsal'
+    rm -rf "$scrub/rehearsed"
+    mkdir "$scrub/rehearsed"
+    cp "$stand/map" "$scrub/rehearsed/map"
+    echo "$main" > "$scrub/rehearsed/commit"
+    say 'passed: tools/scrub run may now be used for this commit of main'
+else
+    say 'passed: a try before the merge, so no record was written'
+fi

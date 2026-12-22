@@ -1,0 +1,1455 @@
+#!/usr/bin/env perl
+#
+# scrub - replace this repository's history by a scrubbed one, or go back.
+# Used once, by the owner, for Task 38; c-design-plan.md says why it works so.
+#
+#   tools/scrub list                           record GitHub's refs, list what may be private
+#   tools/scrub run                            scrub, check, and swap the result in
+#   tools/scrub check <copy>                   scan a fresh bare copy of what GitHub has
+#   <repository>-scrub/scrub restore [--discard-later-work]   put the original back
+#
+# Everything it writes goes to <repository>-scrub, for the owner only. It prints
+# kinds, places, counts and scanner ids, never the private text.
+# Exit: 0 done; 1 stopped, no harm done; 2 wrong use; 3 needs attention, do not
+# push, or `check` found private text. Each stop says which .git is in place.
+#
+package Scrub;
+use strict;
+use warnings;
+no warnings qw(recursion once);
+use Cwd ();
+use Digest::SHA ();
+use Fcntl qw(LOCK_EX LOCK_NB);
+use File::Basename qw(basename dirname);
+use File::Copy ();
+use File::Path ();
+use IPC::Open2 ();
+use POSIX ();
+use Storable ();
+use Time::HiRes ();
+
+my $SELF    = Cwd::realpath(__FILE__);
+my $USAGE   = "usage: scrub list | run | check <copy> | restore [--discard-later-work]\n";
+my $TOOL    = '.cwf/scripts/command-helpers/cwf-history-scrub';
+my $CONFIG  = 'implementation-guide/cwf-project.json';
+my $MARK    = 'scrubbed-history';             # inside the scrubbed .git: unconfirmed | confirmed
+my $BLOCK   = 'blocked://unscrubbed-history';  # the original's push address, from the swap on
+my $PUBLIC  = qr{\Arefs/tags/v0\.6\.[0-9]+\z};  # published tags the scrub must not change
+my $INSTALL = 'refs/cwf/install/';
+# Left out by the owner, decisions 8 and 9 of b-: two snapshots saved part-way
+# through a CwF update, which CwF's tool refuses to change; and an old backup
+# with an accidental log, which would need a verdict that hides private text.
+my %BACKUP_ONLY = map { ($_ => 1) } 'refs/tags/backup/main-pre-logtxt-scrub',
+    map { "refs/keep/task35-first-attempt/350d06e92f2c-$_" } 1796814668, 1796827868;
+my $HEX     = qr/(?<![0-9A-Za-z_])([0-9a-f]{7,})(?![0-9A-Za-z_])/;
+my $WORKERS = 8;
+
+# The one hook for the tests: every point where a kill matters calls it.
+our $AT = sub { };
+# The proofs that need this project's own build; the tests put their own here.
+our $PROVE = \&prove;
+
+# The tests put a made-up home and term list here.
+our $HOME = (getpwuid $>)[7];
+our @TERMS;
+
+our (%P, $CWF, $STATE, $LOCS, $LOCK);
+
+exit main(@ARGV) unless caller;
+
+sub main {
+    my ($cmd, @rest) = @_;
+    my $discard = @rest == 1 && $rest[0] eq '--discard-later-work';
+    unless (defined $cmd && ($cmd =~ /\A(?:list|run)\z/ && !@rest || $cmd eq 'restore' && (!@rest || $discard)
+                             || $cmd eq 'check' && @rest == 1)) {
+        print {*STDERR} $USAGE;
+        return 2;
+    }
+    local %ENV = %ENV;
+    my $exit = eval {
+        clean_env();
+        find_paths($cmd);
+        $cmd eq 'list' ? cmd_list() : $cmd eq 'run' ? cmd_run() : $cmd eq 'check' ? cmd_check($rest[0])
+                       : cmd_restore($discard);
+        0;
+    };
+    return $exit if defined $exit;
+    my $e = $@;
+    # A fault's own text may hold a path, so it goes to a file.
+    $e = { what => 'an unexpected fault' . logged('fault', "$e") } unless ref $e eq 'HASH';
+    my ($state, $safe) = eval { state_now() };
+    ($state, $safe) = ('it could not be read: DO NOT PUSH', 0) unless defined $state;
+    printf {*STDERR} "scrub: stopped: %s\nrepository: %s\nnext: %s\n", $e->{what}, $e->{state} // $state,
+        $e->{next} // ($safe ? 'remove the cause and run the same command again' : restore_command());
+    return $e->{exit} // ($safe && $cmd ne 'restore' ? 1 : 3);
+}
+
+# What is in place, read from the disk whatever happened before, and whether
+# it is safe to leave it so.
+sub state_now {
+    return ('not looked at', 1) unless %P;
+    my $in = kind_of($P{git});
+    return ('there is no usable .git: DO NOT PUSH', 0) if $in eq 'none' || $in eq 'other';
+    if ($in eq 'scrubbed') {
+        return ('the scrubbed, confirmed history is in place', 1) if slurp("$P{git}/$MARK") eq "confirmed\n";
+        return ('the scrubbed .git is in place, unconfirmed: DO NOT PUSH', 0);
+    }
+    my $list = read_list() // {};
+    return ('the original .git is in place, but some files are still the scrubbed ones', 0)
+        if grep { file_version($_) eq $list->{$_}[1] } keys %$list;
+    return ('the original is in place', 1);
+}
+
+sub kind_of {
+    my ($gd) = @_;
+    return !lstat $gd ? 'none' : !-d _ ? 'other' : -f "$gd/$MARK" ? 'scrubbed' : 'original';
+}
+
+sub stop {
+    my ($what, %o) = @_;
+    die { what => $what, %o };
+}
+
+# Never dies: a full disk must not hide the stop it is called for.
+sub logged {
+    my ($name, $text) = @_;
+    return '' unless defined $P{reports} && -d $P{dir} && length($text // '');
+    return " (see reports/$name in the scrub directory)"
+        if eval { File::Path::make_path($P{reports}); spew("$P{reports}/$name", $text); 1 };
+    return ' (its report could not be written)';
+}
+
+# ---- files and commands ------------------------------------------------------------
+
+sub slurp {
+    my ($path) = @_;
+    open my $fh, '<:raw', $path or die "cannot read $path: $!\n";
+    local $/;
+    my $text = <$fh>;
+    close $fh or die "cannot read $path: $!\n";
+    return $text // '';
+}
+
+sub spew {
+    my ($path, $text, $mode) = @_;
+    unlink "$path.new";
+    open my $fh, '>:raw', "$path.new" or die "cannot write $path: $!\n";
+    if (defined $mode) { chmod $mode & 07777, $fh or die "cannot set the mode of $path: $!\n" }
+    (print {$fh} $text) && close $fh or die "cannot write $path: $!\n";
+    rename "$path.new", $path or die "cannot rename to $path: $!\n";
+    return;
+}
+
+# spawn(\%o, @cmd) -> ($exit, $stdout, $stderr). %o: dir, stdin, log (a file that
+# gets both streams), merge (stderr joins stdout).
+sub spawn {
+    my ($o, @cmd) = @_;
+    my $in;
+    if (defined $o->{stdin}) {
+        open $in, '+>:raw', undef or die "no temporary file: $!\n";
+        # A list cut short here would make a check pass that never looked.
+        (print {$in} $o->{stdin}) && $in->flush && defined sysseek($in, 0, 0)
+            or die "cannot write the input of a command: $!\n";
+    }
+    open my $err, '+>:raw', undef or die "no temporary file: $!\n";
+    my $pid = open(my $out, '-|') // die "cannot fork: $!\n";
+    if (!$pid) {
+        my $ok = (!defined $o->{dir} || chdir $o->{dir})
+              && open(STDIN, defined $in ? '<&' : '<', $in // '/dev/null')
+              && (!defined $o->{log} || open STDOUT, '>>', $o->{log})
+              && open(STDERR, '>&', defined $o->{log} || $o->{merge} ? \*STDOUT : $err);
+        no warnings 'exec';
+        exec { $cmd[0] } @cmd if $ok;
+        POSIX::_exit(127);
+    }
+    binmode $out;
+    local $/;
+    my $text = <$out>;
+    close $out;
+    my $exit = $? & 127 ? 255 : $? >> 8;
+    seek $err, 0, 0;
+    return ($exit, $text // '', scalar(<$err>) // '');
+}
+
+# git on one .git directory, or on the working directory $where->{dir}.
+sub try_git {
+    my ($where, @args) = @_;
+    my %o = ref $where ? %$where : (dir => '/');
+    unshift @args, "--git-dir=$where" unless ref $where;
+    return spawn(\%o, 'git', '--literal-pathspecs', @args);
+}
+
+sub git {
+    my ($where, @args) = @_;
+    my ($c, $out, $err) = try_git($where, @args);
+    my ($name) = grep { !/\A-/ } @args;
+    stop("git $name failed (exit $c)" . logged('git', $err)) if $c;
+    return $out;
+}
+
+sub git_line { my $out = git(@_); chomp $out; return $out }
+
+# Runs independent parts side by side; each returns a reference.
+sub together {
+    my (@jobs) = @_;
+    my @fh = map {
+        my $job = $_;
+        my $pid = open(my $fh, '-|') // die "cannot fork: $!\n";
+        if (!$pid) {
+            my $r = eval { +{ ok => $job->() } } // { err => ref $@ ? $@ : "$@" };
+            binmode STDOUT;
+            print Storable::freeze($r);
+            close STDOUT;
+            POSIX::_exit(0);
+        }
+        binmode $fh;
+        $fh;
+    } @jobs;
+    my @r = map { my $fh = $_; local $/; my $t = <$fh>; close $fh; length($t // '') ? Storable::thaw($t) : undef } @fh;
+    for my $r (@r) {
+        die "a part ended without a result\n" unless $r;
+        die $r->{err} if defined $r->{err};
+    }
+    return map { $_->{ok} } @r;
+}
+
+# No variable may name another repository or inject a setting (NFR4).
+sub clean_env {
+    my ($c, $names) = spawn({}, 'git', 'rev-parse', '--local-env-vars');
+    stop('git does not name its environment variables') if $c || $names !~ /^GIT_DIR$/m;
+    delete @ENV{ split(/\n/, $names), qw(GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_EXTERNAL_DIFF GIT_NAMESPACE) };
+    delete @ENV{ grep { /\AGIT_CONFIG_(?:KEY|VALUE)_/ } keys %ENV };
+    @ENV{qw(GIT_NO_REPLACE_OBJECTS GIT_OPTIONAL_LOCKS)} = (1, 0);
+    return;
+}
+
+# The copy of this script in the scrub directory names its repository by its own
+# place, so it works when the repository or its .git is missing.
+sub find_paths {
+    my ($cmd) = @_;
+    my $home = dirname($SELF);
+    my $repo;
+    if (-f "$home/.scrub-dir" && $home =~ /\A(.+)-scrub\z/) {
+        $repo = $1;
+        stop('only `restore` runs from the scrub directory', exit => 2, next => 'use the script in the repository')
+            if $cmd ne 'restore';
+    } else {
+        my ($c, $top) = spawn({}, 'git', 'rev-parse', '--show-toplevel');
+        chomp $top;
+        stop('this is not a repository; to restore, run the copy of this script in the scrub directory',
+             exit => 2, next => 'go to the repository') if $c || !length $top;
+        $repo = Cwd::realpath($top);
+        stop('this is an extra worktree, not the repository', exit => 2, next => 'go to the repository')
+            if !-d "$repo/.git" || -l "$repo/.git";
+    }
+    set_paths($repo);
+    # Either file makes git show another history than the stored one.
+    stop('this repository has grafts or is shallow')
+        if $cmd ne 'restore' && grep { -e "$P{git}/$_" } qw(info/grafts shallow);
+    return;
+}
+
+sub set_paths {
+    my ($repo) = @_;
+    %P = (repo => $repo, git => "$repo/.git", dir => "$repo-scrub");
+    @P{qw(other work result reports list)} =
+        map { "$P{dir}/$_" } qw(git work work/result reports changed-files);
+    return;
+}
+
+# One command at a time. The kernel drops the lock when the process ends.
+sub lock_scrub_dir {
+    return if $LOCK;
+    open $LOCK, '<', "$P{dir}/.scrub-dir" or die "cannot open the scrub directory's marker: $!\n";
+    return if flock $LOCK, LOCK_EX | LOCK_NB;
+    undef $LOCK;
+    stop('another command of this script, or a rehearsal, is running', next => 'wait until it ends');
+}
+
+sub open_scrub_dir {
+    my $d = $P{dir};
+    if (mkdir $d, 0700) {
+        spew("$d/.scrub-dir", "made by tools/scrub\n");
+    }
+    my @st = lstat $d;
+    stop('the scrub directory beside the repository is not one this script made, or others can read it',
+         next => 'move it away, then run the same command again')
+        unless @st && -d _ && $st[4] == $> && !($st[2] & 077) && -f "$d/.scrub-dir";
+    lock_scrub_dir();
+    return;
+}
+
+# A leftover of a stopped run, and only that.
+sub remove_work {
+    my $w = $P{work};
+    return unless lstat $w;
+    stop('`work` in the scrub directory is not from this script', next => 'move it away, then run again')
+        unless -d _ && -f "$w/.scrub-work";
+    # A build cache holds read-only directories.
+    File::Path::remove_tree("$w/$_", { safe => 0 }) for grep { $_ ne '.scrub-work' } entries($w);
+    File::Path::remove_tree($w, { safe => 0 });
+    stop('the leftover of a stopped run could not be removed') if lstat $w;
+    return;
+}
+
+sub new_work {
+    remove_work();
+    mkdir $P{work}, 0700 or die "cannot create the work directory: $!\n";
+    spew("$P{work}/.scrub-work", '');
+    File::Path::make_path($P{reports});
+    return;
+}
+
+sub entries {
+    my ($d) = @_;
+    opendir my $dh, $d or die "cannot list $d: $!\n";
+    return grep { $_ ne '.' && $_ ne '..' } readdir $dh;
+}
+
+# ---- CwF ---------------------------------------------------------------------------
+
+# CwF's code comes from its checkout, where the scrub tool has the two options.
+sub load_cwf {
+    my ($src) = slurp("$P{repo}/.cwf/version") =~ /^cwf_source=(.+)$/m;
+    my $path = ($src // '') =~ s{\Afile://}{}r;
+    $path =~ s{\A~(?=/)}{$HOME};
+    $CWF = $path =~ m{\A/} ? Cwd::realpath($path) : undef;
+    stop('CwF\'s recorded source is not a local checkout') unless defined $CWF && -f "$CWF/$TOOL";
+    # So no command this script prints or writes needs quoting.
+    stop('the path of the repository or of the CwF checkout holds an unusual character')
+        if grep { m{[^\w./-]} } $P{repo}, $CWF;
+    unshift @INC, "$CWF/.cwf/lib";
+    require CWF::Common;
+    require CWF::IO;
+    require CWF::Privacy;
+    my ($ok, $why) = CWF::Privacy::verify_running($CWF, scripts => [$TOOL]);
+    stop('the CwF checkout\'s code does not match its recorded hashes' . logged('cwf', $why)) unless $ok;
+    my (undef, $usage) = spawn({ merge => 1 }, "$CWF/$TOOL");
+    stop('the scrub tool in the CwF checkout lacks --refs-from or --identities')
+        unless $usage =~ /--refs-from=/ && $usage =~ /--identities/;
+    $STATE = CWF::Privacy::scanner_probe(["$CWF/$CWF::Privacy::PRIVGREP_REL", @TERMS], $P{repo}, cwf => 1);
+    stop('CwF\'s privacy scanner is not configured' . logged('cwf', $STATE->{why}))
+        unless $STATE->{state} eq 'configured';
+    # CwF cannot resolve its scratch path while the base is missing, as it is
+    # after a reboot and in the rehearsal's own /tmp. The base is all this needs.
+    (my $scratch, $why) = CWF::Common::scratch_dir(38);
+    stop("CwF's scratch directory cannot be used ($why)" . logged('cwf', CWF::Common::scratch_fail_hint($why))) unless defined $scratch;
+    rmdir for $scratch, dirname($scratch);
+    ($LOCS, $why) = CWF::Privacy::locations($P{repo});
+    stop('the private locations could not be determined' . logged('cwf', $why)) unless $LOCS;
+    return;
+}
+
+sub redact {
+    my ($text) = @_;
+    my ($out, $why) = CWF::Privacy::fix_clear($P{repo}, $text, locs => $LOCS, state => $STATE);
+    stop('CwF\'s redaction failed' . logged('cwf', $why)) unless defined $out;
+    return $out;
+}
+
+sub scan {
+    my ($where, @args) = @_;
+    my $r = CWF::Privacy::scan($where, $STATE, @args);
+    stop('the privacy scanner failed' . logged('cwf', $r->{broken})) unless $r->{ran};
+    return $r->{findings};
+}
+
+# ---- refs --------------------------------------------------------------------------
+
+sub refs_of {
+    my ($gd) = @_;
+    my %r;
+    for (split /\n/, git($gd, 'for-each-ref', '--format=%(refname) %(objectname) %(*objectname)')) {
+        my ($name, $id, $peeled) = split / /;
+        $r{$name} = { id => $id, commit => length($peeled // '') ? $peeled : $id };
+    }
+    return \%r;
+}
+
+sub published {
+    my %p = map { my ($id, $ref) = split /\t/; ($ref => $id) } split /\n/, slurp("$P{dir}/published");
+    return \%p;
+}
+
+# The kept refs by the rule of b-: name => kind. Also a count of each kind.
+sub kept_refs {
+    my ($refs, $pub) = @_;
+    my (%keep, %count);
+    for my $name (sort keys %$refs) {
+        my $r = $refs->{$name};
+        my ($top) = $name =~ m{\Arefs/([^/]+)};
+        my $kind = $name =~ $PUBLIC && ($pub->{$name} // '') eq $r->{id} ? 'fixed'
+                 : index($name, $INSTALL) == 0 ? 'install'
+                 : $top eq 'keep' && !$BACKUP_ONLY{$name} ? 'keep'
+                 : undef;
+        if (!$kind && $top =~ /\A(?:heads|tags)\z/ && !$BACKUP_ONLY{$name}) {
+            my ($c) = try_git($P{git}, 'merge-base', $r->{commit}, 'refs/heads/main');
+            stop('git could not say whether a branch or tag shares main\'s history') if $c > 1;
+            $kind = $top unless $c;
+        }
+        $keep{$name} = $kind if defined $kind;
+        $count{ ($kind ? 'kept ' : 'left out ') . ($kind // $top) }++;
+    }
+    print '  ', join(', ', map { "$_: $count{$_}" } sort keys %count), "\n";
+    for my $name (grep { m{\Arefs/(?:heads|tags)/} } sort keys %$pub) {
+        stop('a branch or tag on GitHub is not among the kept refs', next => 'decide what happens to it')
+            unless $keep{$name};
+    }
+    return \%keep;
+}
+
+sub to_scrub { my ($keep) = @_; return grep { $keep->{$_} ne 'install' } sort keys %$keep }
+
+# A copy that holds only the refs named, for the scanner. Not bare: in a bare
+# repository the scanner takes every home-like path for the owner's own.
+sub copy_refs {
+    my ($to, $from, @refs) = @_;
+    git({ dir => '/' }, 'init', '-q', $to);
+    git("$to/.git", 'symbolic-ref', 'HEAD', 'refs/heads/main');
+    git({ dir => '/', stdin => join('', map { "+$_:$_\n" } @refs) }, "--git-dir=$to/.git",
+        'fetch', '-q', '--no-tags', '--no-write-fetch-head', '--update-head-ok', '--stdin', $from);
+    return $to;
+}
+
+# ---- objects -----------------------------------------------------------------------
+
+# A reader of objects through one git process: (type, data), or nothing for an
+# object that is not there. Anything else dies.
+sub batch {
+    my ($gd) = @_;
+    IPC::Open2::open2(my $out, my $in, 'git', "--git-dir=$gd", 'cat-file', '--batch');
+    binmode $_ for $in, $out;
+    return sub {
+        my ($id) = @_;
+        local $SIG{PIPE} = 'IGNORE';
+        print {$in} "$id\n" or die "git cat-file stopped\n";
+        my $head = readline($out) // die "git cat-file stopped\n";
+        return if $head =~ / missing\n\z/;
+        my ($type, $size) = $head =~ /\A[0-9a-f]+ (\w+) ([0-9]+)\n\z/ or die "git cat-file gave an unexpected answer\n";
+        my $data = '';
+        while (length $data <= $size) {
+            read($out, $data, $size + 1 - length $data, length $data) or die "git cat-file stopped\n";
+        }
+        chop $data;
+        return ($type, $data);
+    };
+}
+
+sub parse_tree {
+    my ($data) = @_;
+    die "a tree is missing\n" unless defined $data;
+    my @e;
+    push @e, [$1, $2, unpack 'H*', $3] while $data =~ /\G([0-7]+) ([^\0]+)\0(.{20})/gcs;
+    die "a tree does not parse\n" if (pos($data) // 0) != length $data;
+    return \@e;
+}
+
+# Header fields (a continuation joined to its line) and the message.
+sub parse_commit {
+    my ($raw) = @_;
+    my ($head, $msg) = split /\n\n/, $raw, 2;
+    $head =~ s/\n\z//;
+    return ([map { [split / /, $_, 2] } split /\n(?! )/, $head], $msg // '');
+}
+
+sub object_ids {
+    my ($gd, @refs) = @_;
+    return [] unless @refs;
+    my @only = $refs[0] =~ /\A--/ ? shift @refs : ();
+    my $out = git({ dir => '/', stdin => join('', map { "$_\n" } @refs) }, "--git-dir=$gd",
+                  'rev-list', '--objects', '--no-object-names', @only, '--stdin');
+    return [split /\n/, $out];
+}
+
+# Every ref name, path and identity line behind these refs, one per line: what
+# the history scan does not read.
+sub names_of {
+    my ($gd, @refs) = @_;
+    my $get = batch($gd);
+    my (%line, %seen);
+    my $walk;
+    $walk = sub {
+        my ($id, $prefix) = @_;
+        return if $seen{"$id $prefix"}++;
+        for my $e (@{ parse_tree(($get->($id))[1]) }) {
+            $line{"$prefix$e->[1]"} = 1;
+            $walk->($e->[2], "$prefix$e->[1]/") if $e->[0] eq '40000';
+        }
+    };
+    for my $id (@{ object_ids($gd, '--filter=tree:0', @refs) }) {
+        my ($type, $data) = $get->($id) or die "an object is missing\n";
+        next unless $type =~ /\A(?:commit|tag)\z/;
+        my ($h) = parse_commit($data);
+        for my $f (@$h) {
+            if    ($f->[0] eq 'tree') { $walk->($f->[1], '') }
+            elsif ($f->[0] =~ /\A(?:author|committer|tagger|tag)\z/) { $line{ $f->[1] } = 1 }
+        }
+    }
+    my $all = refs_of($gd);
+    for my $name (@refs) {
+        $line{$name} = 1;
+        my ($type) = $get->($all->{$name}{commit}) or die "an object is missing\n";
+        $walk->($all->{$name}{commit}, '') if $type eq 'tree';
+    }
+    # `i:` so that no line is one the scanner treats specially.
+    return join '', map { 'i:' . s/[\n\r]/ /gr . "\n" } sort keys %line;
+}
+
+sub scan_names {
+    my ($root, @refs) = @_;
+    my $file = "$P{work}/names";
+    spew($file, names_of("$root/.git", @refs));
+    my $f = scan($root, 'message', file => $file);
+    unlink $file;
+    return $f;
+}
+
+# ---- check after the push ------------------------------------------------------------
+
+# Everything the scanner can find in a copy, names and identity lines too. Refs
+# that the owner lists in `left-out`, by full name, are not scanned.
+sub cmd_check {
+    my ($copy) = @_;
+    open_scrub_dir();
+    load_cwf();
+    my $gd = Cwd::realpath($copy);
+    stop('this is not a bare copy of a repository', next => 'make one as the notes say')
+        unless defined $gd && -f "$gd/HEAD" && -d "$gd/objects";
+    my @all  = sort keys %{ refs_of($gd) };
+    my %skip = map { ($_ => 1) } -e "$P{dir}/left-out" ? split /\n/, slurp("$P{dir}/left-out") : ();
+    my @refs = grep { !$skip{$_} } @all;
+    my $unknown = keys(%skip) - (@all - @refs);
+    stop("$unknown name(s) in `left-out` are not in the copy", next => 'correct that file, one full ref name on each line') if $unknown;
+    stop('the copy has no main', next => 'make it anew, as the notes say') unless grep { $_ eq 'refs/heads/main' } @refs;
+    new_work();
+    my $own = copy_refs("$P{work}/checked", $gd, @refs);
+    my ($hist, $names) = together(sub { scan($own, 'history', allow_rev => 'refs/heads/main') },
+                                  sub { scan_names($own, @refs) });
+    remove_work();
+    problems({ exit => 3, next => 'read reports/problems and keep the backup. Generic text: commit a verdict, push, make the copy anew, check again.'
+                                  . ' Private text: `restore`, add the term, and start again from `tools/scrub list`' },
+             'GitHub holds private text, or text without a verdict',
+             (map { "text: $_->{kind} $_->{rule} id $_->{id} at " . ($_->{where} // '?') } @$hist),
+             (map { "name, path or identity: $_->{kind} $_->{rule} id $_->{id}" } @$names));
+    print "no private text in the copy: contents, messages, names, paths and identity lines, in ", scalar(@refs), " refs\n";
+    print 'left out, as the private list says: ', @all - @refs, " refs\n" if @all > @refs;
+    return;
+}
+
+# ---- list --------------------------------------------------------------------------
+
+sub cmd_list {
+    open_scrub_dir();
+    load_cwf();
+    my ($c, $out) = try_git({ dir => $P{repo} }, 'ls-remote', 'origin');
+    my @l = grep { !/\^\{\}\z/ } split /\n/, $out;
+    stop('GitHub did not give a complete list of its refs; nothing was recorded')
+        if $c || !grep({ m{\A[0-9a-f]{40}\trefs/heads/main\z} } @l) || grep { !/\A[0-9a-f]{40}\t\S+\z/ } @l;
+    spew("$P{dir}/published", join '', map { "$_\n" } @l);
+    print "recorded GitHub's refs: ", scalar(@l), "\n";
+
+    new_work();
+    my $keep = kept_refs(refs_of($P{git}), published());
+    my @scrub = to_scrub($keep);
+    my $copy = copy_refs("$P{work}/kept", $P{repo}, @scrub);
+    my ($items, $install, $hist, $names) = together(
+        sub { known_items($keep) },
+        sub { install_findings($keep) },
+        sub { scan($copy, 'history', allow_rev => 'HEAD') },
+        sub { scan_names($copy, @scrub) });
+
+    my $old = -f "$P{dir}/known-items" ? read_items() : undef;
+    my @new = $old ? grep { !$old->{$_} } keys %$items : ();
+    write_items($items, $install, { map { $_ => 1 } @new });
+    print 'known-items list: ', scalar(keys %$items), ' items', ($old ? ', new since the last list: ' . @new : ''),
+        "\n";
+    my (%seen, %open);
+    for my $f (@$hist, @$names) {
+        $seen{ $f->{label} // $f->{rule} }++;
+        $open{ $f->{id} }++ if $f->{kind} ne 'clear';
+    }
+    print "seen before the scrub, by label or rule:\n", map { "  $_: $seen{$_}\n" } sort keys %seen;
+    print 'ambiguous findings without a verdict: ', scalar(keys %open),
+        (%open ? ' (' . join(' ', sort keys %open) . ')' : ''), "\n";
+    remove_work();
+    stop('the CwF install refs hold ' . @{ $install->{clear} } . ' private finding(s)',
+         next => 'this needs the owner\'s decision: those refs are carried over unchanged')
+        if @{ $install->{clear} };
+    print "now read known-items in the scrub directory\n";
+    return;
+}
+
+sub items_in {
+    my ($t) = @_;
+    my @i;
+    push @i, "address\t$1" while $t =~ /([A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})/g;
+    push @i, "host\t$1" while $t =~ m{\b[a-z][a-z0-9+.-]*://(?:[^/\s@"'<>]*@)?([A-Za-z0-9][A-Za-z0-9.-]*)}g;
+    push @i, "host\t$1" while $t =~ /(?<![\w.-])((?:[A-Za-z0-9-]+\.)+(?:com|net|org|dev|io|app|cloud|uk|eu|local|lan|home|internal|corp))\b/g;
+    push @i, "host\t$1" while $t =~ /(?<![\w.])((?:[0-9]{1,3}\.){3}[0-9]{1,3})(?![\w.])/g;
+    push @i, "account\t$1" while $t =~ m{\b(?:github|gitlab|bitbucket)\.(?:com|org)[/:]([A-Za-z0-9_.-]+)}g;
+    push @i, "account\t$1" while $t =~ m{/(?:home|Users)/([^/\s"'`<>\\:,;()\[\]{}|*]+)}g;
+    push @i, "account\t$1" while $t =~ /(?<![\w\/.-])([a-z_][\w-]*@(?!v[0-9])[A-Za-z][\w-]*)(?![\w.\/])/g;
+    push @i, "credential\t$1" while $t =~ /(-----BEGIN [A-Z ]*PRIVATE KEY-----)/g;
+    push @i, "credential\t$1" while $t =~ /\b((?:gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AKIA|sk-|npm_)[A-Za-z0-9_-]{16,})/g;
+    push @i, "credential\t$1" while $t =~ /\b(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,})/g;
+    push @i, "credential\t$1" while $t =~ m{://([^/\s:@"'<>]+:[^/\s@"'<>]+)@}g;
+    push @i, "credential\t$1"
+        while $t =~ /\b((?:password|passwd|secret|token|api[_-]?key)["']?\s*[:=]\s*["'][^"'\s]{8,}["'])/gi;
+    return map { s/([^\x20-\x7e\t])/sprintf '\\x%02x', ord $1/ger } @i;
+}
+
+# { "kind\ttext" => { n => count, identity => 1, binary => 1 } } for every kept
+# ref, the install refs included.
+sub known_items {
+    my ($keep) = @_;
+    my $get = batch($P{git});
+    my %i;
+    my $take = sub { my ($text, $where) = @_; for (items_in($text)) { $i{$_}{n}++; $i{$_}{$where} = 1 } };
+    for my $id (@{ object_ids($P{git}, sort keys %$keep) }) {
+        my ($type, $data) = $get->($id) or die "an object is missing\n";
+        if ($type =~ /\A(?:commit|tag)\z/) {
+            my ($h, $msg) = parse_commit($data);
+            $take->($_->[1], 'identity') for grep { $_->[0] =~ /\A(?:author|committer|tagger)\z/ } @$h;
+            $take->($msg, 'text');
+        } else {
+            $data = join "\n", map { $_->[1] } @{ parse_tree($data) } if $type eq 'tree';
+            $take->($data, $type eq 'blob' && $data =~ /\0/ ? 'binary' : 'text');
+        }
+    }
+    $take->($_, 'text') for keys %$keep;
+    return \%i;
+}
+
+# What the scanner finds in the install refs, as { clear => [ids], ambiguous => [ids] }.
+sub install_findings {
+    my ($keep) = @_;
+    my @refs = grep { $keep->{$_} eq 'install' } sort keys %$keep;
+    my %f = (clear => {}, ambiguous => {});
+    if (@refs) {
+        my $copy = copy_refs("$P{work}/install", $P{repo}, @refs);
+        $f{ $_->{kind} }{ $_->{id} } = 1 for @{ scan($copy, 'history') };
+    }
+    return { map { $_ => [sort keys %{ $f{$_} }] } keys %f };
+}
+
+sub write_items {
+    my ($items, $install, $new) = @_;
+    my $t = "# count, where, kind, text. Add each private item to the term list; keep this file private.\n";
+    for my $k (sort keys %$items) {
+        my $i = $items->{$k};
+        $t .= join("\t", $i->{n}, join('+', grep({ $i->{$_} } qw(text binary identity)), $new->{$k} ? 'NEW' : ()), $k)
+            . "\n";
+    }
+    $t .= "1\tinstall\tscanner\t$_\n" for @{ $install->{ambiguous} };
+    spew("$P{dir}/known-items", $t);
+    return;
+}
+
+sub read_items {
+    return { map { (split /\t/, $_, 3)[2] => 1 } grep { !/\A#/ } split /\n/, slurp("$P{dir}/known-items") };
+}
+
+# ---- run ---------------------------------------------------------------------------
+
+sub cmd_run {
+    my $t0 = time;
+    my $step = sub { printf "[%3d min] %s\n", (time - $t0) / 60, $_[0] };
+    $| = 1;
+    $step->('checking that the run can start');
+    open_scrub_dir();
+    refuse();
+    my $start = start_state();
+    my $refs  = refs_of($P{git});
+    my $pub   = published();
+    my $main  = $refs->{'refs/heads/main'}{id};
+    my $rehearsal = -f "$P{dir}/is-rehearsal";
+    unless ($rehearsal) {
+        my $r = "$P{dir}/rehearsed";
+        stop('there is no rehearsal record', next => 'run tools/rehearse') unless -f "$r/commit" && -f "$r/map";
+        stop('the rehearsal was for another commit of main', next => 'run tools/rehearse')
+            unless slurp("$r/commit") eq "$main\n";
+    }
+    load_cwf();
+    for my $who (qw(GIT_AUTHOR_IDENT GIT_COMMITTER_IDENT)) {
+        my $ident = git({ dir => $P{repo} }, 'var', $who);
+        stop('your git name or address is on the term list', next => 'change user.name or user.email, then run again')
+            if redact($ident) ne $ident;
+    }
+    unlink $P{list};
+    new_work();
+    my $keep = kept_refs($refs, $pub);
+    my @worktrees = grep { /\Aworktree / } split /\0/, git($P{git}, 'worktree', 'list', '--porcelain', '-z');
+    shift @worktrees;
+    print '  extra worktree that will no longer be linked: ', basename($_), "\n" for @worktrees;
+
+    $step->('comparing the known items');
+    my ($items, $install) = together(sub { known_items($keep) }, sub { install_findings($keep) });
+    my $known = read_items();
+    my @new = grep { !$known->{$_} } keys %$items, map { "scanner\t$_" } @{ $install->{ambiguous} };
+    my %kinds;
+    $kinds{ (split /\t/)[0] }++ for @new;
+    stop(@new . ' item(s) are not on the known-items list (' . join(', ', map { "$_: $kinds{$_}" } sort keys %kinds)
+         . ')', next => 'run tools/scrub list, read the list, then rehearse again') if @new;
+    stop('the CwF install refs hold a private finding', next => 'this needs the owner\'s decision')
+        if @{ $install->{clear} };
+
+    $step->('scrubbing (the longest step)');
+    my ($map, $left) = scrub($keep);
+    stop('the scrub gave other commit ids than the rehearsal', next => 'run tools/rehearse')
+        if !$rehearsal && slurp("$P{reports}/map") ne slurp("$P{dir}/rehearsed/map");
+
+    $step->('checking the result');
+    my $gd = "$P{result}/.git";
+    my ($bad, $legit) = check_result($keep, $refs, $gd, $map, $left);
+    problems('the result differs from the original in a way the scrub does not explain', @$bad);
+
+    $step->('adding the install refs, settings and the privacy check');
+    my $moved = add_to_result($keep, $refs, $pub);
+    problems('the final state is not clean', check_final($gd, $keep, $refs, $map, $legit));
+
+    $step->('proving that the project works');
+    $PROVE->($P{result});
+
+    $step->('writing the changed-files list, the notes and the push command');
+    my $list = changed_files($main, $gd);
+    write_push($pub, $refs, $gd, $moved);
+    write_notes($moved, \@worktrees, $t0);
+    my @differs = state_differs($start, start_state());
+    stop('the repository changed during the run' . logged('changed-during-run', join "\n", @differs)) if @differs;
+
+    $step->('swapping');
+    swap($list, $gd);
+    my @wrong;
+    my $done = eval { refresh($list, 1); @wrong = confirm($start, $list, $keep, $map, $legit); 1 };
+    push @wrong, 'the last check could not finish: ' . (ref $@ ? $@->{what} : $@) unless $done;
+    if (@wrong) {
+        my $why = 'the last check failed after the swap' . logged('problems', join "\n", @wrong);
+        eval { cmd_restore(0); 1 }
+            and stop($why, state => 'the original is back; pushing from it is blocked');
+        my $e = $@;
+        stop($why . ', and the original could not be put back'
+             . (ref $e ? ": $e->{what}" : logged('fault', "$e")), exit => 3,
+             next => ref $e && $e->{next} ? $e->{next} : restore_command());
+    }
+    spew("$P{git}/$MARK", "confirmed\n");
+    eval { remove_work(); 1 } or print "`work` in the scrub directory could not be removed: delete it by hand\n";
+    $step->('done: the scrubbed history is in place');
+    print "read notes in the scrub directory before you push\n";
+    return;
+}
+
+sub restore_command { return $P{dir} =~ s/\A\Q$HOME\E(?=\/)/~/r . '/scrub restore' }
+
+sub problems {
+    my %o = ref $_[0] ? %{ shift @_ } : ();
+    my ($what, @p) = @_;
+    return unless @p;
+    my %n;
+    $n{ s/:.*//sr }++ for @p;
+    stop("$what: " . join(', ', map { "$_ ($n{$_})" } sort keys %n) . logged('problems', join "\n", @p), %o);
+}
+
+sub refuse {
+    my $g = $P{git};
+    if (lstat $P{other}) {
+        stop('the scrub directory already holds a backup or a finished result',
+             next => 'go back with `restore`, or delete the backup when you no longer need it');
+    }
+    stop('main is not checked out') unless slurp("$g/HEAD") eq "ref: refs/heads/main\n";
+    my @busy = grep { lstat "$g/$_" } qw(MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG rebase-merge
+                                         rebase-apply sequencer index.lock HEAD.lock config.lock packed-refs.lock);
+    stop("a git operation is in progress (@busy)") if @busy;
+    my $tree = tree_files($g, 'HEAD');
+    my $same = !(try_git($g, 'diff-index', '--cached', '--quiet', 'HEAD', '--'))[0];
+    stop('tracked files have uncommitted changes', next => 'commit or stash them, then run again')
+        if !$same || grep { file_version($_) ne $tree->{$_} } keys %$tree;
+    for ([published => 'record of GitHub\'s refs'], ['known-items' => 'known-items list']) {
+        stop("there is no $_->[1]", next => 'run tools/scrub list') unless -f "$P{dir}/$_->[0]";
+    }
+    stop('there is no note on what stays public', next => 'write it to `stays-public` in the scrub directory')
+        unless -s "$P{dir}/stays-public";
+    # The swap needs the atomic exchange; try it on two empty directories.
+    my @d = map { "$P{dir}/exchange-$_" } 1, 2;
+    mkdir $_ for @d;
+    my $ok = -d $d[0] && -d $d[1] && exchange(@d) && (stat $P{dir})[0] == (stat $P{repo})[0];
+    rmdir $_ for @d;
+    stop('this system cannot exchange two directories in one step') unless $ok;
+    return;
+}
+
+# renameat2(2) with RENAME_EXCHANGE: core Perl has no name for it.
+sub exchange {
+    my ($x, $y) = @_;
+    return 0 unless (POSIX::uname())[4] eq 'x86_64';
+    return syscall(316, -100, "$x", -100, "$y", 2) == 0;
+}
+
+# Every ref, reflog, the index and each working file, to see whether anything changed.
+sub start_state {
+    my %s = (refs => git($P{git}, 'for-each-ref') . slurp("$P{git}/HEAD"),
+             index => git($P{git}, 'ls-files', '-s', '-z'));
+    my $walk;
+    $walk = sub {
+        my ($d, $what) = @_;
+        for my $n (entries($d)) {
+            next if $what eq 'file' && "$d/$n" eq $P{git};
+            my @st = Time::HiRes::lstat("$d/$n") or next;
+            if (-d _) { $walk->("$d/$n", $what) }
+            else      { $s{"$what " . substr("$d/$n", length($P{repo}) + 1)} = join ' ', @st[2, 7, 9] }
+        }
+    };
+    $walk->($P{repo}, 'file');
+    $walk->("$P{git}/logs", 'log') if -d "$P{git}/logs";
+    return \%s;
+}
+
+sub state_differs {
+    my ($x, $y) = @_;
+    my %all = (%$x, %$y);
+    return grep { ($x->{$_} // '') ne ($y->{$_} // '') } sort keys %all;
+}
+
+# Runs CwF's tool; returns its map and the ids it left alone.
+sub scrub {
+    my ($keep) = @_;
+    spew("$P{work}/refs", join '', map { "$_\n" } to_scrub($keep));
+    unlink "$P{reports}/scrub.log";
+    my ($c) = spawn({ log => "$P{reports}/scrub.log" }, "$CWF/$TOOL", 'rewrite', @TERMS,
+                    "--refs-from=$P{work}/refs", '--identities', $P{repo}, $P{result});
+    stop("CwF's scrub tool stopped (exit $c; see reports/scrub.log in the scrub directory)") if $c;
+    for my $f (qw(map report)) {
+        rename "$P{result}/.git/cwf-history-scrub/$f", "$P{reports}/$f" or die "no $f from the scrub tool: $!\n";
+    }
+    File::Path::remove_tree("$P{result}/.git/cwf-history-scrub");
+    my %map  = map { (split / /)[0, 1] } split /\n/, slurp("$P{reports}/map");
+    my %left = map { $_ => 1 } slurp("$P{reports}/report") =~ /^(?:ambiguous|unresolved|forward-reference)\t(\S+)$/mg;
+    return (\%map, \%left);
+}
+
+# ---- checks on the result ----------------------------------------------------------
+
+# Compares every kept object with its new version. Returns the problems
+# ("kind: place") and the set of new ids seen.
+sub check_result {
+    my ($keep, $refs, $gd, $map, $left) = @_;
+    my @refs = to_scrub($keep);
+    my %x = (map => $map, left => $left, old => [sort @{ object_ids($P{git}, @refs) }]);
+    my ($old, $new) = (batch($P{git}), batch($gd));
+    my (@bad, %legit, %pair, %seen);
+
+    # Refs: the same number, each with its name as text and its target's new version.
+    my $have = refs_of($gd);
+    for my $name (@refs) {
+        my $want = $map->{ $refs->{$name}{id} } // '';
+        my ($n) = $have->{$name} ? $name
+                : grep { $have->{$_}{id} eq $want && !compare_text(\%x, $name, $_, '') } sort keys %$have;
+        my $r = defined $n ? delete $have->{$n} : undef;
+        push @bad, 'ref: to object ' . $refs->{$name}{id} unless $r && $r->{id} eq $want;
+        push @bad, "fixed ref changed: $name" if $keep->{$name} eq 'fixed' && $want ne $refs->{$name}{id};
+    }
+    push @bad, 'ref added: ' . scalar(keys %$have) if %$have;
+
+    my $trees;
+    $trees = sub {
+        my ($o, $n, $path) = @_;
+        my $class = $path =~ m{(?:changeset|plan)-reviews/} ? 'record' : '';
+        return if $seen{"$o $n $class"}++;
+        $legit{$n} = 1;
+        my ($eo, $en) = map { parse_tree($_) } ($old->($o))[1], ($new->($n))[1] // '';
+        my %by = map { $_->[1] => $_ } @$en;
+        push @bad, "entries of a tree: $o" if @$eo != @$en;
+        for my $e (@$eo) {
+            my ($m) = $by{ $e->[1] } ? $e->[1] : grep { !compare_text(\%x, $e->[1], $_, '') } sort keys %by;
+            my $f = defined $m ? delete $by{$m} : undef;
+            if (!$f)                      { push @bad, "missing from a tree: $o"; next }
+            if ($f->[0] ne $e->[0])       { push @bad, "file mode: in tree $o"; next }
+            if ($e->[0] eq '40000')       { $trees->($e->[2], $f->[2], "$path$e->[1]/") }
+            elsif ($e->[0] eq '160000')   { push @bad, "submodule: in tree $o" if $e->[2] ne $f->[2] }
+            else {
+                my $c = "$path$e->[1]" eq '.cwf/security/script-hashes.json' ? 'manifest' : $class;
+                $legit{ $f->[2] } = 1;
+                $pair{"$e->[2] $f->[2] $c"} = 1;
+            }
+        }
+    };
+
+    my $commits = 0;
+    for my $id (@{ object_ids($P{git}, '--filter=tree:0', @refs) }) {
+        my ($type, $raw) = $old->($id) or die "an object is missing\n";
+        next unless $type =~ /\A(?:commit|tag)\z/;
+        $commits++ if $type eq 'commit';
+        my $nid = $map->{$id} // '';
+        my ($ntype, $nraw) = $nid ? $new->($nid) : ();
+        if (($ntype // '') ne $type) { push @bad, "missing $type: $id"; next }
+        $legit{$nid} = 1;
+        my ($ho, $mo) = parse_commit($raw);
+        my ($hn, $mn) = parse_commit($nraw);
+        if ($raw ne $nraw) {
+            # The tool drops signatures, which a rewrite breaks, and lists them.
+            @$ho = grep { $_->[0] !~ /\A(?:gpgsig|gpgsig-sha256|mergetag)\z/ } @$ho;
+            $mo =~ s/^-----BEGIN (?:PGP|SSH) SIGNATURE-----\n.*\z//ms if $type eq 'tag';
+        }
+        if ("@{[map { $_->[0] } @$ho]}" ne "@{[map { $_->[0] } @$hn]}") { push @bad, "header fields: $id"; next }
+        for my $i (0 .. $#$ho) {
+            my ($k, $o, $n) = (@{ $ho->[$i] }, $hn->[$i][1]);
+            if    ($k eq 'tree')   { $trees->($o, $n, '') }
+            elsif ($k eq 'parent' || $k eq 'object') { push @bad, "$k: $id" if ($map->{$o} // '') ne $n }
+            elsif ($k =~ /\A(?:author|committer|tagger)\z/) { push @bad, "identity: $id" unless same_identity($o, $n) }
+            elsif ($k eq 'tag')    { push @bad, "tag name: $id" if compare_text(\%x, $o, $n, '') }
+            else                   { push @bad, "header $k: $id" if $o ne $n }
+        }
+        my $why = compare_text(\%x, $mo, $mn, '');
+        push @bad, "message, $why: $id" if $why;
+    }
+    $trees->($refs->{$_}{id}, $map->{ $refs->{$_}{id} } // '', '')
+        for grep { ($old->($refs->{$_}{commit}))[0] eq 'tree' } @refs;
+    push @bad, 'number of commits' if $commits != git_line($gd, 'rev-list', '--all', '--count');
+
+    # Each changed text needs a scanner process, so the pairs are shared out.
+    my @pairs = sort keys %pair;
+    my @share;
+    push @{ $share[$_ % $WORKERS] }, $pairs[$_] for 0 .. $#pairs;
+    push @bad, map { @$_ } together(map { my $s = $_; sub { compare_blobs(\%x, $gd, $s) } } @share);
+    return (\@bad, \%legit);
+}
+
+sub compare_blobs {
+    my ($x, $gd, $pairs) = @_;
+    my ($old, $new) = (batch($P{git}), batch($gd));
+    my @bad;
+    for (@$pairs) {
+        my ($o, $n, $class) = split / /, $_, 3;
+        my $to = ($old->($o))[1];
+        my $tn = $o eq $n ? $to : ($new->($n))[1];
+        if (!defined $tn) { push @bad, "missing file content: $o"; next }
+        if ($to =~ /\0/ || !utf8::decode(my $copy = $to)) {
+            push @bad, "binary file: $o" if $to ne $tn;
+            next;
+        }
+        my $why = compare_text($x, $to, $tn, $class);
+        push @bad, "text, $why: $o" if $why;
+    }
+    return \@bad;
+}
+
+# Why $new is not the scrubbed $old, or undef. Both are cut at every hex run;
+# the pieces between are the same, or the same once CwF has redacted $old.
+sub compare_text {
+    my ($x, $old, $new, $class) = @_;
+    my $cut = sub {
+        my @p = split /$HEX/, $_[0], -1;
+        # A round record gives the length of a report the scrub may shorten.
+        if ($class eq 'record') { s/\bbody \K[0-9]+(?= \z)/N/ for @p }
+        return \@p;
+    };
+    my ($o, $n) = ($cut->($old), $cut->($new));
+    my $same = sub { @$o == @$n && !grep { !($_ % 2) && $o->[$_] ne $n->[$_] } 0 .. $#$o };
+    if (!$same->()) {
+        $o = $cut->(redact($old));
+        return 'other text' unless $same->();
+    }
+    for my $i (grep { $_ % 2 } 0 .. $#$o) {
+        my ($ho, $hn) = ($o->[$i], $n->[$i]);
+        # The time in a run key is long enough to be a piece of its own.
+        my $after = $o->[$i + 1] . ($o->[$i + 2] // '');
+        my $run_key = length $ho == 12 && ($after =~ /\A-[0-9]/ || $o->[$i - 1] =~ /\b(?:run|round) \z/);
+        my $id = $run_key ? undef : named_object($x, $ho);
+        my $to = defined $id ? $x->{map}{$id} : undef;
+        if ($ho eq $hn) {
+            return 'an id not updated' if defined $to && $to ne $id && !$x->{left}{$ho};
+        } elsif ($run_key) {
+            return 'a run key';
+        } elsif (defined $to) {
+            return 'a wrong id' unless length $hn >= length $ho && index($to, $hn) == 0;
+        } else {
+            # A digest in a CwF record or the checksum list: the tool verified it.
+            return 'an unlisted id' unless $class && length $ho == length $hn && length($ho) =~ /\A(?:12|64)\z/;
+        }
+    }
+    return undef;
+}
+
+# The one old object this hex run names, or undef.
+sub named_object {
+    my ($x, $h) = @_;
+    return undef if length $h > 40;
+    my $ids = $x->{old};
+    my ($lo, $hi) = (0, scalar @$ids);
+    while ($lo < $hi) {
+        my $mid = int(($lo + $hi) / 2);
+        if ($ids->[$mid] lt $h) { $lo = $mid + 1 } else { $hi = $mid }
+    }
+    return undef unless $lo < @$ids && index($ids->[$lo], $h) == 0;
+    return undef if $lo + 1 < @$ids && index($ids->[$lo + 1], $h) == 0;
+    return $ids->[$lo];
+}
+
+my %IDENTITY;
+sub same_identity {
+    my ($old, $new) = @_;
+    return 1 if $old eq $new;
+    my ($name, $addr, $when) = $old =~ /\A(.*)<([^<>]*)>([^<>]*)\z/s or return 0;
+    $IDENTITY{"$name<$addr>"} //= join '<', map { my $r = redact($_); $r eq $_ ? $_ : $r =~ tr/<>//dr } $name, $addr;
+    return $new eq $IDENTITY{"$name<$addr>"} . ">$when";
+}
+
+# ---- additions, final checks and proofs --------------------------------------------
+
+# What D6 adds. Returns the tags moved out of refs/tags/.
+sub add_to_result {
+    my ($keep, $refs, $pub) = @_;
+    my $dir = $P{result};
+    my $gd  = "$dir/.git";
+    my @install = grep { $keep->{$_} eq 'install' } sort keys %$keep;
+    git({ dir => '/', stdin => join '', map { "+$_:$_\n" } @install }, "--git-dir=$gd",
+        'fetch', '-q', '--no-tags', '--no-write-fetch-head', '--stdin', $P{repo}) if @install;
+
+    my @tags = grep { m{\Arefs/tags/} && $pub->{$_} } sort keys %$keep;
+    my $now = refs_of($gd);
+    my @moved = grep { ($now->{$_}{id} // '') ne $pub->{$_} } @tags;
+    git({ dir => '/', stdin => join '', map {
+              my $id = $now->{$_}{id} // stop('a published tag changed its name');
+              "create refs/local-tags/" . substr($_, 10) . " $id\ndelete $_ $id\n" } @moved },
+        "--git-dir=$gd", 'update-ref', '--stdin') if @moved;
+
+    for my $f (grep { -f "$P{git}/$_" } qw(config info/exclude)) {
+        File::Path::make_path(dirname("$gd/$f"));
+        spew("$gd/$f", slurp("$P{git}/$f"), (stat "$P{git}/$f")[2]);
+    }
+    unblock($gd);
+
+    # One ordinary commit, hooks included.
+    my ($json, $why) = CWF::IO::read_json("$dir/$CONFIG");
+    stop('the project settings cannot be read' . logged('cwf', $why)) unless ref $json eq 'HASH';
+    stop('the project settings already hold a privacy block') if exists $json->{privacy};
+    $json->{privacy} = { required => JSON::PP::true(), scanner => 'cwf' };
+    CWF::IO::write_json("$dir/$CONFIG", $json, mode => 'preserve');
+    unlink "$P{reports}/commit.log";
+    my ($c) = spawn({ dir => $dir, log => "$P{reports}/commit.log" }, 'git', 'commit', '-q',
+                    '-m', 'Task 38: Switch on the commit-time privacy check', '--', $CONFIG);
+    stop("the commit that switches on the privacy check failed (exit $c; see reports/commit.log)") if $c;
+    return \@moved;
+}
+
+sub check_final {
+    my ($gd, $keep, $refs, $map, $legit) = @_;
+    my $now = refs_of($gd);
+    my @bad = map { "install ref changed: $_" }
+              grep { $keep->{$_} eq 'install' && ($now->{$_}{id} // '') ne $refs->{$_}{id} } sort keys %$keep;
+    my @own = grep { index($_, $INSTALL) != 0 } sort keys %$now;
+    push @bad, map { "name, path or identity: $_->{rule} id $_->{id}" } @{ scan_names($P{result}, @own) };
+    my $file = "$P{work}/added";
+    spew($file, git($gd, 'show', '--format=%B', 'refs/heads/main') =~ s/^/i:/mgr);
+    push @bad, map { "added commit: $_->{rule} id $_->{id}" } @{ scan($P{result}, 'message', file => $file) };
+    return (@bad, old_objects($gd, $map, $legit));
+}
+
+# Replaced objects still in the repository, but for those an install ref reaches.
+sub old_objects {
+    my ($gd, $map, $legit) = @_;
+    my @old = grep { $map->{$_} ne $_ && !$legit->{$_} } sort keys %$map;
+    my $out = git({ dir => '/', stdin => join '', map { "$_\n" } @old }, "--git-dir=$gd", 'cat-file',
+                  '--batch-check=%(objectname)');
+    my @answer = split /\n/, $out;
+    die "git did not answer for every replaced object\n" if @answer != @old;
+    my %there = map { $_ => 1 } grep { !/ missing\z/ } @answer;
+    my @install = grep { index($_, $INSTALL) == 0 } keys %{ refs_of($gd) };
+    delete @there{ @{ object_ids($gd, @install) } } if %there;
+    return ((map { "old object left: $_" } sort keys %there),
+            (-s "$gd/objects/info/alternates" ? 'shared object store: objects/info/alternates' : ()));
+}
+
+# FR6 and FR12, on the result's own files and in a throwaway clone of it.
+sub prove {
+    my ($dir) = @_;
+    my $log = "$P{reports}/prove.log";
+    unlink $log;
+    local $ENV{GOCACHE} = "$P{work}/go-cache";
+    local $ENV{GOLANGCI_LINT_CACHE} = "$P{work}/lint-cache";
+    delete local $ENV{CWF_SOURCE};
+    my $do = sub {
+        my ($what, $where, @cmd) = @_;
+        my ($c) = spawn({ dir => $where, log => $log }, @cmd);
+        stop("$what failed on the result (exit $c; see reports/prove.log in the scrub directory)") if $c;
+    };
+    my $manage = '.cwf/scripts/cwf-manage';
+    $do->('setting CwF\'s file modes', $dir, $manage, 'fix-security');
+    $do->('CwF\'s validation', $dir, $manage, 'validate');
+    $do->('finding CwF\'s update source', $dir, $manage, 'list-releases');
+    $do->('the build', $dir, 'make', 'build');
+    $do->('the Go tests', $dir, 'go', 'test', './...');
+
+    my $clone = "$P{work}/clone";
+    git({ dir => '/' }, 'clone', '-q', $dir, $clone);
+    for my $k (qw(core.hooksPath user.name user.email)) {
+        my ($c, $v) = try_git("$dir/.git", 'config', $k);
+        chomp $v;
+        git({ dir => $clone }, 'config', $k, $v) unless $c;
+    }
+    my $commit = sub {
+        my ($text) = @_;
+        spew("$clone/scrub-proof.txt", $text);
+        git({ dir => $clone }, 'add', 'scrub-proof.txt');
+        return (spawn({ dir => $clone, log => $log }, 'git', 'commit', '-q', '-m', 'A commit to try the check'))[0];
+    };
+    stop('a commit with a made-up home path was not refused') unless $commit->('/ho' . "me/quillfeather/notes\n");
+    stop('the refusal did not come from the privacy check') unless slurp($log) =~ /core\/home-path/;
+    stop('an ordinary commit was refused') if $commit->("an ordinary line\n");
+
+    my $num = git_new_number($clone);
+    my ($scratch) = CWF::Common::scratch_parent($clone);
+    File::Path::make_path("$scratch/task-$num", { mode => 0700 });
+    spew("$scratch/task-$num/description.txt", "Try a new task\n");
+    my $ok = eval {
+        $do->('creating a CwF task', $clone, '.cwf/scripts/command-helpers/task-workflow', 'create',
+              '--task-type=chore', "--task-num=$num", "--description-file=$scratch/task-$num/description.txt");
+        1;
+    };
+    my $e = $@;
+    File::Path::remove_tree($scratch);
+    die $e unless $ok;
+    return;
+}
+
+sub git_new_number {
+    my ($clone) = @_;
+    my ($c, $num) = spawn({ dir => $clone }, '.cwf/scripts/command-helpers/task-workflow', 'next-num');
+    stop('CwF gave no new task number') if $c || $num !~ /\A([0-9]+)\n?\z/;
+    return $1;
+}
+
+# ---- list of changed files, push command, notes --------------------------------------
+
+# Tracked files of a commit: path => "mode id".
+sub tree_files {
+    my ($gd, $rev) = @_;
+    return { map { my ($m, $id, $p) = /\A(\d+) \w+ (\w+)\t(.*)\z/s; ($p => "$m $id") }
+             split /\0/, git($gd, 'ls-tree', '-r', '-z', $rev) };
+}
+
+# A working file as git would store it, "mode id", or '' when it is missing. A
+# file behind a link is not in place, however right it looks.
+sub file_version {
+    my ($name) = @_;
+    return 'other' if defined not_a_directory($name);
+    my $path = "$P{repo}/$name";
+    my @st = lstat $path or return '';
+    my ($mode, $data) = -l _ ? ('120000', readlink $path) : -f _ ? ($st[2] & 0100 ? '100755' : '100644', slurp($path))
+                      : return 'other';
+    return "$mode " . Digest::SHA::sha1_hex('blob ' . length($data) . "\0$data");
+}
+
+# path => [original version, scrubbed version] of every file of main that differs.
+sub changed_files {
+    my ($main, $gd) = @_;
+    my ($o, $n) = (tree_files($P{git}, $main), tree_files($gd, 'refs/heads/main'));
+    stop('the scrub would rename, add or remove a tracked file of main',
+         next => 'rename that file in an ordinary commit first')
+        if join("\0", sort keys %$o) ne join("\0", sort keys %$n);
+    return { map { $_ => [$o->{$_}, $n->{$_}] } grep { $o->{$_} ne $n->{$_} } keys %$o };
+}
+
+sub read_list {
+    return undef unless -f $P{list};
+    return { map { my ($o, $n, $p) = split /\t/, $_, 3; ($p => [$o, $n]) } split /\0/, slurp($P{list}) };
+}
+
+sub write_push {
+    my ($pub, $refs, $gd, $moved) = @_;
+    my $now = refs_of($gd);
+    my @send = map { [$_, $now->{$_}{id}] } grep { m{\Arefs/heads/} } sort keys %$pub;
+    push @send, map { [$_, ''] } @$moved;
+    for (@send) {
+        stop('a ref for the push command has an unusual name', next => 'rename it, then run again')
+            if $_->[0] !~ m{\A[A-Za-z0-9._/-]+\z};
+        stop('a published branch has no new version') unless defined $_->[1];
+    }
+    spew("$P{dir}/push", "cd $P{repo} && exec git push --atomic "
+        . join(' ', map { "--force-with-lease=$_->[0]:$pub->{ $_->[0] }" } @send)
+        . ' "$@" origin ' . join(' ', map { "$_->[1]:$_->[0]" } @send) . "\n");
+    return;
+}
+
+sub write_notes {
+    my ($moved, $worktrees, $t0) = @_;
+    my $minutes = int((time - $t0) / 60);
+    my $d = $P{dir};
+    spew("$d/notes", <<"END" . slurp("$d/stays-public"));
+PRIVATE: keep this file out of every repository.
+
+The run took about $minutes minutes, up to the swap.
+
+Go back:   $d/scrub restore
+A result is confirmed when .git/$MARK says `confirmed`. Do not push before that.
+
+PUSH
+Do not fetch or pull before the push: that brings the old history back.
+1. sh $d/push --dry-run
+2. sh $d/push
+The command names the exact commits to send and the commits GitHub must still
+have. If GitHub has moved, it refuses everything: run `tools/scrub list` and look.
+
+These tags are deleted on GitHub (the reason is at the end); the scrubbed ones
+stay here, under refs/local-tags/:
+@{[join "\n", map { '  ' . substr($_, 10) } @$moved]}
+
+AFTER THE PUSH
+Scan a fresh copy of what GitHub now has, before you delete anything:
+  git clone --mirror @{[CWF::Common::shell_quote(git_line({ dir => $P{repo} }, 'config', 'remote.origin.url'))]} $d/github
+  tools/scrub check $d/github      (tools is in the directory of task 38)
+It reads contents, messages, names, paths and identity lines. The scanner's own
+`history` command reads only the first two. Refs named in `left-out`, beside
+these notes, are not scanned; the end of the notes says why.
+
+EXTRA WORKTREES
+Their files are untouched, but they belong to the original .git. Make them anew
+from the scrubbed repository, or restore to link them again:
+@{[join "\n", map { '  ' . s/\Aworktree //r } @$worktrees]}
+
+WHAT TO DELETE, AND WHEN
+All of it holds or quotes private text.
+- after the push and the check: $d/github, $d/reports, $d/rehearsal-reports,
+  $d/rehearsal-notes
+- when you no longer need the old history: $d/git, then $d itself
+- if it is there: $P{repo}-rehearsal
+
+WHAT STAYS PUBLIC
+END
+    return;
+}
+
+# ---- swap --------------------------------------------------------------------------
+
+sub swap {
+    my ($list, $gd) = @_;
+    spew("$gd/$MARK", "unconfirmed\n");
+    spew("$P{dir}/result-refs", ref_state($gd));
+    spew("$P{dir}/scrub", slurp($SELF), 0700);
+    spew($P{list}, join '', map { "$list->{$_}[0]\t$list->{$_}[1]\t$_\0" } sort keys %$list);
+    my $undo = sub {
+        rename $P{other}, $gd;
+        unlink $P{list};
+        stop($_[0]);
+    };
+    rename $gd, $P{other} or $undo->('the result could not be put beside the repository');
+    $AT->('before-block');
+    my ($was, $mode) = (slurp("$P{git}/config"), (stat "$P{git}/config")[2]);
+    eval { block(); 1 } or do { spew("$P{git}/config", $was, $mode); $undo->('pushes could not be blocked') };
+    $AT->('before-exchange');
+    syscall(162);    # sync(2): what a restore needs is on the disk before the exchange
+    unless (exchange($P{git}, $P{other})) {
+        spew("$P{git}/config", $was, $mode);
+        $undo->('the exchange failed');
+    }
+    $AT->('after-exchange');
+    return;
+}
+
+# HEAD and every ref, to see later work.
+# A push moves refs/remotes/, which is no work.
+sub ref_state {
+    my ($gd) = @_;
+    return slurp("$gd/HEAD") . join "\n", grep { !m{\trefs/remotes/} } split /\n/, git($gd, 'for-each-ref');
+}
+
+# Brings each listed file from one version to the other: to => 1 the scrubbed
+# one, 0 the original. A file that holds neither is left alone.
+sub refresh {
+    my ($list, $to) = @_;
+    my $get = batch($P{git});
+    for my $path (sort keys %$list) {
+        next unless file_version($path) eq $list->{$path}[ 1 - $to ];
+        put_file($get, $path, $list->{$path}[$to]);
+        $AT->('between-files');
+    }
+    # Only a convenience: git compares contents when this fails.
+    try_git({ dir => $P{repo} }, 'update-index', '-q', '--refresh');
+    return;
+}
+
+# Written beside the repository and renamed, so no half-written file is ever in it.
+sub put_file {
+    my ($get, $path, $version) = @_;
+    my ($mode, $id) = split / /, $version;
+    my ($type, $data) = $get->($id) or die "a file's content is missing\n";
+    my $tmp = "$P{dir}/file.new";
+    unlink $tmp;
+    if ($mode eq '120000') {
+        symlink $data, $tmp or die "cannot write a link: $!\n";
+    } else {
+        my @st = lstat "$P{repo}/$path";
+        my $perm = @st && -f _ ? $st[2] & 0777 : 0666 & ~umask;
+        open my $fh, '>:raw', $tmp or die "cannot write a file: $!\n";
+        (print {$fh} $data) && close $fh or die "cannot write a file: $!\n";
+        chmod $mode eq '100755' ? $perm | (($perm & 0444) >> 2) : $perm & ~0111, $tmp
+            or die "cannot set a file's mode: $!\n";
+    }
+    $AT->('before-rename');
+    File::Path::make_path(dirname("$P{repo}/$path"));
+    rename $tmp, "$P{repo}/$path" or die "cannot rename a file into place: $!\n";
+    return;
+}
+
+sub remotes { my ($gd) = @_; return split /\n/, git($gd, 'remote') }
+
+# The original's push address. What was there before the first block is kept, so
+# the result and the owner can have it back.
+sub block {
+    my $saved = "$P{dir}/push-address";
+    for my $r (remotes($P{git})) {
+        my (undef, $was) = try_git($P{git}, 'config', '--get-all', "remote.$r.pushurl");
+        next if $was eq "$BLOCK\n";
+        my @others = grep { !/\A\Q$r\E\t/ } -f $saved ? slurp($saved) =~ /^(.+\n)/mg : ();
+        spew($saved, join '', @others, map { "$r\t$_\n" } split /\n/, $was);
+        git($P{git}, 'config', '--replace-all', "remote.$r.pushurl", $BLOCK);
+    }
+    return;
+}
+
+sub unblock {
+    my ($gd) = @_;
+    my $saved = "$P{dir}/push-address";
+    my %was;
+    for (-f $saved ? split /\n/, slurp($saved) : ()) {
+        my ($r, $url) = split /\t/, $_, 2;
+        $was{$r}{$url} = 1;
+    }
+    for my $r (remotes($gd)) {
+        my (undef, $now) = try_git($gd, 'config', '--get-all', "remote.$r.pushurl");
+        next unless $now eq "$BLOCK\n";
+        git($gd, 'config', '--unset-all', "remote.$r.pushurl");
+        git($gd, 'config', '--add', "remote.$r.pushurl", $_) for sort keys %{ $was{$r} || {} };
+    }
+    return;
+}
+
+# After the swap: what is wrong, if anything.
+sub confirm {
+    my ($start, $list, $keep, $map, $legit) = @_;
+    my $g = $P{git};
+    my @bad;
+    push @bad, 'the scrubbed .git is not in place' unless -f "$g/$MARK";
+    push @bad, old_objects($g, $map, $legit);
+    push @bad, 'git shows changed tracked files'
+        if length git({ dir => $P{repo} }, 'status', '--porcelain', '--untracked-files=no');
+    my $tree = tree_files($g, 'HEAD');
+    push @bad, map { "changed file: $_" } grep { file_version($_) ne $tree->{$_} } sort keys %$tree;
+    my $now = start_state();
+    push @bad, map { "changed: $_" } grep { /\Afile (.*)\z/s && !$list->{$1} } state_differs($start, $now);
+    my ($p) = CWF::Privacy::project_privacy(git($g, 'cat-file', 'blob', "HEAD:$CONFIG"), $CONFIG);
+    push @bad, 'the privacy check is not on' unless $p && $p->{required} && ($p->{scanner} // '') eq 'cwf';
+    my @hooks = map { (try_git($_, 'config', 'core.hooksPath'))[1] } $g, $P{other};
+    push @bad, 'the hooks differ' if $hooks[0] ne $hooks[1];
+    push @bad, 'the result cannot be pushed' if git($g, 'config', '--list') =~ /\Q$BLOCK\E/;
+    return @bad;
+}
+
+# ---- restore -------------------------------------------------------------------------
+
+sub cmd_restore {
+    my ($discard) = @_;
+    my ($g, $other) = @P{qw(git other)};
+    lock_scrub_dir() if -f "$P{dir}/.scrub-dir";
+    my ($in, $out) = (kind_of($g), kind_of($other));
+    my $list = read_list();
+    if ($in eq 'original' && $out ne 'original' && !$list) {
+        print "nothing to restore: the original is in place and no swap was made\n";
+        return;
+    }
+    stop("no backup found (in place: $in; in the scrub directory: $out)",
+         next => 'do not push; look for the backup .git before anything else')
+        if $in eq 'other' || ($in eq 'original' ? $out eq 'original' : $out ne 'original');
+
+    rebuild() unless -d $P{repo};
+    my $original = $in eq 'original' ? $g : $other;
+    my $tree = tree_files($original, 'HEAD');
+    my @edited = grep {
+        my $v = file_version($_);
+        $v ne $tree->{$_} && !($list && $list->{$_} && $v eq $list->{$_}[1]);
+    } sort keys %$tree;
+    my $commits = $in eq 'scrubbed' && -f "$P{dir}/result-refs" && ref_state($g) ne slurp("$P{dir}/result-refs");
+    if (!$discard && $in ne 'original' && (@edited || $commits)) {
+        print "later work found:\n", ($commits ? "  commits, or other changes to branches or tags\n" : ()),
+            map { "  $_\n" } @edited;
+        stop('there is work made after the swap',
+             state => ($in eq 'scrubbed' ? 'the scrubbed .git is in place' : 'there is no .git')
+                    . ', nothing was changed: do not push',
+             next => 'save that work, or run ' . restore_command() . ' --discard-later-work (it keeps a copy)');
+    }
+    my $stamp = POSIX::strftime('%Y%m%d-%H%M%S', localtime) . "-$$";
+    if ($discard && @edited) {
+        # Kept before anything is moved, so a copy that fails changes nothing.
+        # What stands where a directory belongs is moved, last: the files that go
+        # back below it need the directory, and must not be written through a link.
+        my %in_the_way = map { ($_ => 1) } map { not_a_directory($_) // () } @edited;
+        my $keep = sub {
+            my ($path, $move) = @_;
+            my ($from, $to) = ("$P{repo}/$path", "$P{dir}/later-work-$stamp/$path");
+            File::Path::make_path(dirname($to));
+            ($move ? rename($from, $to) : -l $from ? symlink(readlink($from), $to)
+                   : -f $from ? File::Copy::copy($from, $to) : rename($from, $to))
+                or die "cannot keep a copy of later work: $!\n";
+        };
+        $keep->($_, 0) for grep { !defined not_a_directory($_) && lstat "$P{repo}/$_" } @edited;
+        $keep->($_, 1) for sort keys %in_the_way;
+        print "edited files are kept in later-work-$stamp in the scrub directory\n";
+    }
+    $AT->('before-exchange');
+    if ($in eq 'none') {
+        rename $other, $g or die "cannot move the backup into place: $!\n";
+    } elsif ($in eq 'scrubbed') {
+        exchange($g, $other) or stop('the exchange failed', state => 'the scrubbed .git is in place: do not push',
+                                     next => restore_command());
+    }
+    $AT->('after-exchange');
+    if (kind_of($other) eq 'scrubbed') {
+        rename $other, "$P{dir}/scrubbed-$stamp" or die "cannot set the scrubbed .git aside: $!\n";
+    }
+    if ($discard) {
+        my $get = batch($g);
+        put_file($get, $_, $tree->{$_}) for @edited;
+    }
+    $AT->('before-refresh');
+    refresh({ map { $tree->{$_} ? ($_ => [$tree->{$_}, $list->{$_}[1]]) : () } keys %{ $list || {} } }, 0);
+    $AT->('before-block');
+    block();
+    my @differ = grep { file_version($_) ne $tree->{$_} } sort keys %$tree;
+    print "the original is in place\n",
+          (@differ ? ("these tracked files differ from it:\n", map { "  $_\n" } @differ) : ()),
+          (lstat "$g/index.lock" ? "a killed git command left .git/index.lock: remove it\n" : ()),
+          "pushing is blocked, because this history holds private text; `tools/scrub run` gives a result\n",
+          "without the block. To remove it: git config --unset-all remote.origin.pushurl\n",
+          (-s "$P{dir}/push-address" ? "the push address before the block is in push-address\n" : ());
+    return;
+}
+
+# The first directory of a tracked path that is now a file or a link, or undef.
+sub not_a_directory {
+    my ($path) = @_;
+    my @part = split m{/}, $path;
+    for my $n (0 .. $#part - 1) {
+        my $dir = join '/', @part[0 .. $n];
+        return undef unless lstat "$P{repo}/$dir";
+        return $dir unless -d _;
+    }
+    return undef;
+}
+
+# The repository directory is gone: the files of main, from the backup.
+sub rebuild {
+    my $new = "$P{dir}/rebuild";
+    File::Path::remove_tree($new);
+    mkdir $new or die "cannot create a directory: $!\n";
+    my $get = batch($P{other});
+    my $tree = tree_files($P{other}, 'HEAD');
+    local $P{repo} = $new;
+    for my $path (sort keys %$tree) {
+        put_file($get, $path, $tree->{$path});
+        $AT->('rebuild');
+    }
+    rename $new, $P{dir} =~ s/-scrub\z//r or die "cannot move the files into place: $!\n";
+    print "the repository directory was missing: tracked files are back, untracked files are not in the backup\n";
+    return;
+}
+
+1;

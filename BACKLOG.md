@@ -560,15 +560,6 @@ Confirm with a heap profile taken just before output (or by comparing `--json` a
 
 Doc-only. (1) The dcfhfix examples still document the pre-28.2 surface (scan/header example syntax); the shipped surface is the header|entry|fixes families, so match dcfhfix --help (Task 28). (2) The Security Review section describes one cwf-security-reviewer-changeset agent. Since CwF v2.0.328 six changeset lenses run after implementation-exec (security, best-practice, improvements, robustness, misalignment, privacy), and six plan lenses run too. .githooks/pre-commit also runs CwF hook parts, and there are new commit-msg and post-checkout hooks. Describe these, and the privacy gate once it is enabled (Task 35).
 
-## Task: Enable the privacy gate
-
-### UID: yVMYeTMSFttC57PpR_kgAg
-### Task-Type: chore
-### Priority: Medium
-### Identified in: Task 35
-
-CwF v2.0.328 ships a commit-time privacy check (privgrep). It scans whole staged files, and Task 35 left it off because the tree has never been scanned. Steps: (1) scan the tree and settle each finding with the owner, generic or private, testing any clean-up with a history-filtering tool on a copy first; (2) enable the gate (privacy.scanner cwf, privacy.required true in cwf-project.json) once the tree is clean; (3) the owner decides what else needs filtering and does it (owner-only step).
-
 ## Task: Migrate task docs to v2.2
 
 ### UID: 72aIPtikcC5O4RX_W7KlYA
@@ -670,3 +661,17 @@ Work: `go get github.com/go-git/go-git/v5@v5.19.2`, `go mod tidy`, then the full
 CI runs `make test`, which is `go test ./...`. Only `.githooks/pre-commit` uses the race detector (`go test -race -short ./...`). The viewer tests fixed in Task 37 failed only under the race detector, so CI would not have shown it, and a commit made without the hook gets no race test at all.
 
 A possible fix is one more step in the `test` job of `.github/workflows/ci.yml` with the hook's command. It takes well under a minute on a developer's machine.
+
+## Task: Option to keep scans on one filesystem
+
+### UID: O_KmXDWTVIbGfpIomax2tA
+### Task-Type: feature
+### Priority: Medium
+
+The walk descends into mount points like any other directory (`pkg/scan.go`, the `info.IsDir()` case): there is no device check and no equivalent of `find -xdev` or rsync's `--one-file-system`. Today the only ways to keep a scan off another filesystem are `.dcfhignore` patterns by path, or leaving `--symlinks` at `none` for symlinked directories.
+
+Add both:
+- a global flag, `--one-file-system`, that stops the walk at any directory whose device differs from the repository root's;
+- a config file option for the same, set with `dcfh config` and seeded in `defaultKeys` (`pkg/config.go`), with the flag overriding it as other options do.
+
+To settle in the task: the default (off keeps today's behaviour); whether a directory reached through a followed symlink is held to the same rule; whether a skipped mount point is reported (verbose, or in `status`); and that `dcfh remote` and `dcfhfind` scan the same way.
