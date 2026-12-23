@@ -1,6 +1,10 @@
 {
   "_cwf-version-note" : "Should match your project version for consistency",
   "cwf-version" : "HEAD",
+  "privacy" : {
+    "required" : true,
+    "scanner" : "cwf"
+  },
   "project" : {
     "description" : "Go CLI tool and library for directory scanning, file hashing, and duplicate detection with a git-compatible binary index format",
     "name" : "dircachefilehash"
