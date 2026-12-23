@@ -220,8 +220,9 @@ v0.7 tree" and deliberately deferred all CI feature additions. Candidate
 enhancements, none load-bearing for correctness:
 - **Coverage upload** — emit `go test -coverprofile` and publish (e.g. Codecov or
   a job-summary artefact).
-- **Module/build caching** — `actions/setup-go@v5` cache or an explicit
-  `actions/cache` keyed on `go.sum` to cut CI wall-clock.
+- **Cache key** — `actions/setup-go` already caches modules and builds, keyed on
+  `go.mod`. Set its `cache-dependency-path` input to `go.sum`, so that a change to
+  `go.sum` alone refreshes the cache too.
 - **Local `actionlint`** — add to the toolchain (and optionally the pre-commit
   gate) so GitHub-Actions syntax errors (like the `golangci-lint-action` `version`
   input rejecting a `v2.x` wildcard, caught by plan review in Task 19) surface

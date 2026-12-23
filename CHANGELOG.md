@@ -4,6 +4,20 @@ Per-task record of changes to dircachefilehash, maintained through the CWF workf
 
 Pre-CWF history — organised by release version under Keep a Changelog / Semantic Versioning, plus the earlier rejected-design log — is preserved in [`docs/changelog-old.md`](docs/changelog-old.md).
 
+## Task 39: update the ci linter for go 127
+
+### Status: Complete (2026-12-23; about 0.6 active hours measured by CwF, estimate 0.7)
+### Impact: CI's lint job can check the code again, security rules included. It had failed on every push because its linter was too old for Go 1.27.
+
+### Changes
+- **Linter**: golangci-lint v2.11.2 to v2.15.0, the version used by the pre-commit hook here. No rule changed.
+- **Actions**: `golangci-lint-action` v7 to v9 and `setup-go` v5 to v7. The old versions target Node.js 20, which GitHub warns about on every run.
+
+### Notable
+- `setup-go` v7 installs the Go version on `go.mod`'s `toolchain` line and stops later steps from switching to another.
+- The linter must be built with a Go minor version at least as new as the project's, so a move to Go 1.28 needs a newer linter here too.
+- CI itself first runs with these versions at the next push.
+
 ## Task 38: scrub private text from the history
 
 ### Status: Complete (2026-12-22; about 3.6 active hours measured by CwF, estimate 5.8)
