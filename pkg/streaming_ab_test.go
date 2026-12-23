@@ -4,6 +4,7 @@ package dircachefilehash
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -645,31 +646,20 @@ func TestStreamingInterruption(t *testing.T) {
 		})
 	}
 
-	// Status: main.idx untouched, and the cache files end as the reference
-	// (pre-34.3 skiplist) refresh leaves them under the same interruption.
-	// Status may still promote after a late cancel (as before), so the
-	// cancel fires at the first check to make both runs deterministic.
-	cacheState := func(ms *MetaStore) (string, int) {
-		return string(entryRegion(t, ms.CacheFile)), len(cacheTempFiles(t, ms))
+	// Status: an interrupted run fails and replaces neither index.
+	for _, n := range []int{1, 60} {
+		restoreMeta(t, meta, snap)
+		withMS(t, root, func(ms *MetaStore) {
+			before := readBytes(t, ms.IndexFile)
+			if err := ms.refreshFsScanCache(newCancelAfter(n), ms.scanRun()); !errors.Is(err, context.Canceled) {
+				t.Errorf("status, cancel at check %d: error %v, want context.Canceled", n, err)
+			}
+			if string(readBytes(t, ms.IndexFile)) != string(before) {
+				t.Errorf("status, cancel at check %d: main.idx changed", n)
+			}
+			if _, err := os.Stat(ms.CacheFile); !os.IsNotExist(err) {
+				t.Errorf("status, cancel at check %d: cache.idx was written", n)
+			}
+		})
 	}
-	restoreMeta(t, meta, snap)
-	var gotCache string
-	var gotTemps int
-	withMS(t, root, func(ms *MetaStore) {
-		before := readBytes(t, ms.IndexFile)
-		_ = ms.refreshFsScanCache(newCancelAfter(1), ms.scanRun())
-		if string(readBytes(t, ms.IndexFile)) != string(before) {
-			t.Error("status changed main.idx")
-		}
-		gotCache, gotTemps = cacheState(ms)
-	})
-	restoreMeta(t, meta, snap)
-	withMS(t, root, func(ms *MetaStore) {
-		_ = referenceRefresh(newCancelAfter(1), ms)
-		wantCache, wantTemps := cacheState(ms)
-		if gotCache != wantCache || gotTemps != wantTemps {
-			t.Errorf("cache state (%d bytes, %d temps), reference (%d bytes, %d temps)",
-				len(gotCache), gotTemps, len(wantCache), wantTemps)
-		}
-	})
 }

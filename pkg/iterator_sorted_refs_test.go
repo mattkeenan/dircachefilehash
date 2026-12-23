@@ -91,6 +91,35 @@ func TestSortedRefsIteratorParity(t *testing.T) {
 	}
 }
 
+// Pages read again behind the reader go at its next drop, and do not stay.
+func TestSortedRefsIteratorDropsReturnedPages(t *testing.T) {
+	idx := loadFixture(t, bigSortedEntries(t, 26000))
+	it := newSortedRefsIterator(t.Context(), idx, "s")
+	defer func() { _ = it.Close() }()
+	start := idx.File.Data[:dropWindow/2]
+	readTo := func(offset int) {
+		t.Helper()
+		for it.pos < len(idx.Refs) && idx.Refs[it.pos].Offset < offset {
+			if _, err := it.Next(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	readTo(2*dropWindow + dropWindow/2)
+	if got := residentPages(t, start); got != 0 {
+		t.Fatalf("%d pages at the start resident after the first drop", got)
+	}
+	_ = bytes.Count(start, []byte{0}) // a late write reads its entries again
+	if residentPages(t, start) == 0 {
+		t.Fatal("reading brought no page back")
+	}
+	readTo(3*dropWindow + dropWindow/8)
+	if got := residentPages(t, start); got != 0 {
+		t.Errorf("%d pages at the start still resident after the second drop", got)
+	}
+}
+
 // TC-6
 func TestSortedRefsIteratorDropAndClose(t *testing.T) {
 	idx := loadFixture(t, bigSortedEntries(t, 26000))

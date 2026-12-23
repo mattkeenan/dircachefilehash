@@ -16,7 +16,10 @@ import (
 // Only entries that differ from main are written to the cache (sparse delta).
 // The resulting cache file IS the status — its entries are the changes.
 // The caller derives StatusResult by reading the cache after the pipeline completes.
-func RunStatusPipeline(ctx context.Context, ms *MetaStore, sr *ScanRun, cacheSkiplist *skiplistWrapper, leftIter, rightIter BinaryEntryIterator, tempPath string) error {
+//
+// A cancelled run returns the context's error. The file at tempPath then holds
+// some of the changes only, and none whose hash the cancel cut short.
+func RunStatusPipeline(callerCtx context.Context, ms *MetaStore, sr *ScanRun, cacheSkiplist *skiplistWrapper, leftIter, rightIter BinaryEntryIterator, tempPath string) error {
 	const bufSize = 100
 
 	hashCh := make(chan *PipelineEntry, bufSize)
@@ -24,7 +27,7 @@ func RunStatusPipeline(ctx context.Context, ms *MetaStore, sr *ScanRun, cacheSki
 	hashedCh := make(chan *PipelineEntry, bufSize)
 	retiredCh := make(chan *PipelineEntry, bufSize)
 
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(callerCtx)
 	defer cancel()
 
 	var errs []error
@@ -40,9 +43,13 @@ func RunStatusPipeline(ctx context.Context, ms *MetaStore, sr *ScanRun, cacheSki
 		}
 	}
 
+	// Made before the stages start: the comparison takes its sequence numbers
+	// from it.
+	rb := newReorderBuffer(retiredCh)
+
 	// Delta (cache-refresh) pass: never collect change-set labels here —
 	// that is the canonical update pass's job (see comparison_sink.go).
-	sink := newScanWriteSink(cacheSkiplist, scanWriteDelta, hashCh, bypassCh, nil)
+	sink := newScanWriteSink(ctx, rb, cacheSkiplist, scanWriteDelta, hashCh, bypassCh, nil)
 
 	// --- Stage 1: Compare (main.idx vs filesystem) ---
 	wg.Go(func() {
@@ -63,7 +70,6 @@ func RunStatusPipeline(ctx context.Context, ms *MetaStore, sr *ScanRun, cacheSki
 
 	// --- Stage 3: Reorder Buffer ---
 	wg.Go(func() {
-		rb := newReorderBuffer(retiredCh)
 		if err := rb.Run(ctx, bypassCh, hashedCh); err != nil && ctx.Err() == nil {
 			recordErr(fmt.Errorf("reorder stage: %w", err))
 		}
@@ -84,5 +90,7 @@ func RunStatusPipeline(ctx context.Context, ms *MetaStore, sr *ScanRun, cacheSki
 		return errs[0]
 	}
 
-	return nil
+	// The stages do not report a cancel. The caller's own context is asked,
+	// because the derived one can learn of it later.
+	return callerCtx.Err()
 }

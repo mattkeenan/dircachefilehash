@@ -48,10 +48,14 @@ func runUpdatePipeline(ctx context.Context, ms *MetaStore, sr *ScanRun, leftIter
 		}
 	}
 
+	// Made before the stages start: the comparison takes its sequence numbers
+	// from it.
+	rb := newReorderBuffer(retiredCh)
+
 	// --- Stage 1: Compare (runs in this goroutine via hwangLin) ---
 	// We run comparison in a goroutine so the other stages can start concurrently.
 	wg.Go(func() {
-		sink := newScanWriteSink(nil, scanWriteCanonical, hashCh, bypassCh, collector)
+		sink := newScanWriteSink(ctx, rb, nil, scanWriteCanonical, hashCh, bypassCh, collector)
 		adapter := newSinkCallbackAdapter(sink)
 		err := hwangLin(leftIter, rightIter, adapter, ctx)
 		if err != nil {
@@ -75,7 +79,6 @@ func runUpdatePipeline(ctx context.Context, ms *MetaStore, sr *ScanRun, leftIter
 
 	// --- Stage 3: Reorder Buffer ---
 	wg.Go(func() {
-		rb := newReorderBuffer(retiredCh)
 		if err := rb.Run(ctx, bypassCh, hashedCh); err != nil && ctx.Err() == nil {
 			recordErr(fmt.Errorf("reorder stage: %w", err))
 		}

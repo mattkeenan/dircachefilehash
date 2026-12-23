@@ -50,7 +50,9 @@ func (it *sortedRefsIterator) Next() (BinaryEntryInterface, error) {
 
 	if ref.IndexFile != nil {
 		if behind := ref.IndexFile.headerSize + ref.Offset - dropWindow; behind-it.dropped >= dropWindow {
-			it.dropped = ref.IndexFile.dropPages(it.dropped, behind)
+			// From 0, not from the last drop: entries that waited behind a
+			// long hash are written late, and bring dropped pages back.
+			it.dropped = ref.IndexFile.dropPages(0, behind)
 		}
 	}
 

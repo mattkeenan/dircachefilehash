@@ -62,8 +62,9 @@ const dropWindow = 8 << 20
 
 // madviseDrop releases the resident pages of data[from:to] with
 // MADV_DONTNEED, rounding inwards to whole pages so no byte outside the
-// range is affected. It returns the rounded end, which callers use as
-// their next start so no resident page is left between two windows.
+// range is affected. It returns the rounded end. A caller that starts its
+// next drop there leaves no resident page between two windows; one whose
+// dropped pages can come back starts from 0 again.
 //
 // data must be a read-only file mapping: on heap, anonymous or written
 // private memory MADV_DONTNEED zero-fills the next read. No lock is taken.

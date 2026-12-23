@@ -3,7 +3,6 @@ package dircachefilehash
 import (
 	"context"
 	"fmt"
-	"sync/atomic"
 )
 
 // FilesystemScanIterator streams files directly from filesystem scanning
@@ -14,17 +13,14 @@ type FilesystemScanIterator struct {
 	iteratorBase
 
 	// Filesystem scanning
-	sr           *ScanRun
-	paths        []string
-	scanChan     chan *scannedPath
-	ctx          context.Context
-	cancel       context.CancelFunc
-	scanComplete atomic.Bool
-	scanError    error
-
-	// Current state
-	nextScanned *scannedPath
+	sr          *ScanRun
+	paths       []string
+	scanChan    chan *scannedPath
+	ctx         context.Context
+	cancel      context.CancelFunc
 	scanStarted bool
+	walkDone    chan struct{} // closed once the walk has returned
+	scanError   error         // the walk's result; read only after walkDone
 }
 
 // NewFilesystemScanIterator creates a new iterator that scans
@@ -49,6 +45,7 @@ func NewFilesystemScanIterator(ctx context.Context, sr *ScanRun, paths []string,
 		scanChan:     make(chan *scannedPath, 100), // Buffered for performance
 		ctx:          childCtx,
 		cancel:       cancel,
+		walkDone:     make(chan struct{}),
 	}
 
 	return iterator
@@ -96,51 +93,25 @@ func (ufsi *FilesystemScanIterator) Next() (BinaryEntryInterface, error) {
 	return scanEntry, nil
 }
 
-// getNextScannedFile gets the next scanned file from the scan channel
+// getNextScannedFile gets the next scanned file from the scan channel, or nil
+// once a walk that succeeded has sent them all.
 func (ufsi *FilesystemScanIterator) getNextScannedFile() (*scannedPath, error) {
-	// If we have a next entry cached, use it
-	if ufsi.nextScanned != nil {
-		current := ufsi.nextScanned
-		ufsi.nextScanned = nil
-		return current, nil
-	}
-
-	// Read next entry from scan channel
 	select {
 	case scanned, ok := <-ufsi.scanChan:
-		if !ok {
-			// Channel closed - scan is complete
-			if ufsi.scanError != nil {
-				return nil, ufsi.scanError
-			}
-			return nil, nil
-		}
-		return scanned, nil
-
-	default:
-		// No entry available yet, but scan might still be running
-		if ufsi.scanComplete.Load() {
-			if ufsi.scanError != nil {
-				return nil, ufsi.scanError
-			}
-			return nil, nil
-		}
-
-		// Wait for next entry with blocking read
-		select {
-		case scanned, ok := <-ufsi.scanChan:
-			if !ok {
-				if ufsi.scanError != nil {
-					return nil, ufsi.scanError
-				}
-				return nil, nil
-			}
+		if ok {
 			return scanned, nil
-
-		case <-ufsi.ctx.Done():
-			return nil, fmt.Errorf("filesystem scan interrupted: %w", ufsi.ctx.Err())
 		}
+		// A walker closes the channel before it returns its error. Reporting
+		// the end now could pass a failed walk off as a complete one, and
+		// every file it did not reach as deleted.
+		select {
+		case <-ufsi.walkDone:
+			return nil, ufsi.scanError
+		case <-ufsi.ctx.Done():
+		}
+	case <-ufsi.ctx.Done():
 	}
+	return nil, fmt.Errorf("filesystem scan interrupted: %w", ufsi.ctx.Err())
 }
 
 // createScanEntry creates a heap-allocated BEScanEntry from scannedPath
@@ -165,14 +136,9 @@ func (ufsi *FilesystemScanIterator) startScan() error {
 
 	// Start scanning in background goroutine
 	go func() {
-		defer func() {
-			ufsi.scanComplete.Store(true)
-			// scanPath already closes the channel, so we don't need to close it
-		}()
-
-		if err := ufsi.sr.Walker.Walk(ufsi.ctx, ufsi.paths, ufsi.sr, ufsi.scanChan); err != nil {
-			ufsi.scanError = err
-		}
+		defer close(ufsi.walkDone)
+		// The walker closes scanChan itself.
+		ufsi.scanError = ufsi.sr.Walker.Walk(ufsi.ctx, ufsi.paths, ufsi.sr, ufsi.scanChan)
 	}()
 
 	return nil
@@ -211,31 +177,4 @@ func (ufsi *FilesystemScanIterator) Close() error {
 	}
 
 	return nil
-}
-
-// HasNext returns true if there might be more entries available
-func (ufsi *FilesystemScanIterator) HasNext() bool {
-	if ufsi.exhausted || ufsi.closed {
-		return false
-	}
-
-	// If we have a cached next entry, we definitely have more
-	if ufsi.nextScanned != nil {
-		return true
-	}
-
-	// If scan is complete and channel is empty, no more entries
-	if ufsi.scanComplete.Load() {
-		select {
-		case <-ufsi.scanChan:
-			// There was an entry available
-			return true
-		default:
-			// No entries available and scan is complete
-			return false
-		}
-	}
-
-	// Scan is still running, so there might be more entries
-	return true
 }

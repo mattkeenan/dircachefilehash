@@ -23,7 +23,8 @@ type hashPool struct {
 }
 
 // newHashPool creates a hash pool. The caller must close input when no more
-// entries will be sent. The pool closes output after all workers finish.
+// entries will be sent. The pool closes output once all workers have ended;
+// see Run for when it does not.
 // The hasher used per file comes from sr.FileHasher; ms is held only for
 // hashSymlinkTargetToBytes (territory-side helper) and getHashBufferSize.
 func newHashPool(ms *MetaStore, sr *ScanRun, input <-chan *PipelineEntry, output chan<- *PipelineEntry, workers int) *hashPool {
@@ -39,22 +40,20 @@ func newHashPool(ms *MetaStore, sr *ScanRun, input <-chan *PipelineEntry, output
 	}
 }
 
-// Run starts the worker pool and blocks until all workers complete.
-// It closes the output channel before returning.
+// Run starts the worker pool and blocks until all workers have ended or ctx is
+// cancelled. A normal run closes the output channel. It stays open when the
+// pool cannot start, so that the reorder buffer does not report the missing
+// entries before this error is recorded, and when workers are left behind
+// after a cancel.
 func (hp *hashPool) Run(ctx context.Context) error {
+	bufferSize, err := hp.ms.getHashBufferSize()
+	if err != nil {
+		return fmt.Errorf("failed to get hash buffer size: %w", err)
+	}
+
 	var wg sync.WaitGroup
-	wg.Add(hp.workers)
-
-	// Collect the first error from any worker
-	errCh := make(chan error, hp.workers)
-
 	for range hp.workers {
-		go func() {
-			defer wg.Done()
-			if err := hp.worker(ctx); err != nil {
-				errCh <- err
-			}
-		}()
+		wg.Go(func() { hp.worker(ctx, make([]byte, bufferSize)) })
 	}
 
 	done := make(chan struct{})
@@ -63,12 +62,7 @@ func (hp *hashPool) Run(ctx context.Context) error {
 	select {
 	case <-done:
 		close(hp.output)
-		close(errCh)
-		// Return the first error, if any
-		for err := range errCh {
-			return err
-		}
-		return nil
+		return ctx.Err() // nil unless a cancel is what ended the workers
 	case <-ctx.Done():
 		// Cancelled: a worker may be parked inside an uninterruptible/slow
 		// read() it cannot break out of (ctx is only checked between reads).
@@ -85,19 +79,14 @@ func (hp *hashPool) Run(ctx context.Context) error {
 
 // worker processes entries from the input channel until it is closed or the
 // context is cancelled.
-func (hp *hashPool) worker(ctx context.Context) error {
-	bufferSize, err := hp.ms.getHashBufferSize()
-	if err != nil {
-		return fmt.Errorf("failed to get hash buffer size: %w", err)
-	}
-	buffer := make([]byte, bufferSize)
+func (hp *hashPool) worker(ctx context.Context, buffer []byte) {
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return
 		case pe, ok := <-hp.input:
 			if !ok {
-				return nil // input closed
+				return // input closed
 			}
 			if err := hp.hashEntry(ctx, pe, buffer); err != nil {
 				// Log hash errors but don't fail the pipeline — the entry
@@ -107,10 +96,15 @@ func (hp *hashPool) worker(ctx context.Context) error {
 					VerboseLog(3, "[HASH-POOL] Hash failed: %v", err)
 				}
 			}
+			// A cancelled hash is an empty one, and the select below could
+			// still send it. In a kept cache file, later runs would trust it.
+			if ctx.Err() != nil {
+				return
+			}
 
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
+				return
 			case hp.output <- pe:
 			}
 		}

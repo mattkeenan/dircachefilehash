@@ -639,6 +639,8 @@ Seen while planning Task 37: before its fix, an update of an ssh repository thro
 
 Decide: should a lost connection fail the update and leave `main.idx` alone, and should an update hash entries that have none?
 
+Also found in Task 40, by reading only: an interrupted `status` on an ssh repository. Ctrl-C reaches the `ssh` process as well. If it ends before dcfh has cancelled its own context, the hashes under way fail as ordinary errors, and their entries can reach the kept `cache-<timestamp>.idx` with empty hashes. Later runs trust them, because they compare metadata only. Treating a cached entry with an empty hash as a miss in the sink's lookup (`emitHashed`) would cover this, a dropped connection and an unreadable file, for `status`.
+
 ## Task: Move go-git to v5.19.2
 
 ### UID: M50tEdX3pbFI1ZWUhkrUyw
@@ -676,3 +678,46 @@ Add both:
 - a config file option for the same, set with `dcfh config` and seeded in `defaultKeys` (`pkg/config.go`), with the flag overriding it as other options do.
 
 To settle in the task: the default (off keeps today's behaviour); whether a directory reached through a followed symlink is held to the same rule; whether a skipped mount point is reported (verbose, or in `status`); and that `dcfh remote` and `dcfhfind` scan the same way.
+
+## Task: A recreated file is missing from main.idx after update
+
+### UID: IrGqFHnGqMeHZ5NYrPxaNQ
+### Task-Type: bugfix
+### Priority: High
+
+`update` leaves a file out of `main.idx` when an earlier `status` recorded it as deleted and it was then created again. Confirmed with a run on `9306db33`:
+
+1. `dcfh update` on a tree that holds `in/a.txt`.
+2. Remove `in/a.txt`, then `dcfh status`. The cache now marks it as deleted.
+3. Create `in/a.txt` again, then `dcfh update`.
+4. `dcfhfind main --print` does not list `in/a.txt`, and `dcfh status` shows it as untracked.
+
+Cause: `scanWriteSink.OnMatch` in `pkg/comparison_sink.go` returns without emitting anything when the old entry is marked as deleted. A match with such an entry should be handled as a new file, like `diffComparisonSink` does. `update` removes `cache.idx` at the end, so a second `update` should add the file; that was not tested.
+
+Second cause, found by reading the code and not yet confirmed with a run: `scanWriteSink.emitHashed` looks up a new file in the old cache without checking whether the entry there is marked as deleted. When a file comes back with unchanged metadata, change time included (an ignore pattern that is added and later removed, or a parent directory that is moved away and back), `status` writes it to the new cache as deleted again.
+
+## Task: update with paths drops all other files from main.idx
+
+### UID: zQc7v1EjtP1tr2sQwYnEgQ
+### Task-Type: bugfix
+### Priority: High
+
+`dcfh update <path>` writes a `main.idx` that holds only the files inside the path. Confirmed with a run on `9306db33`: after `dcfh update in`, `dcfhfind main --print` lists only `in/`, and `dcfh status` shows every other file as untracked. The second pass of the command writes the others to `cache.idx`, so their hashes are kept there or made again. If that pass is interrupted, the hashes that were only in the old `main.idx` are gone.
+
+Cause: the canonical sink (`scanWriteSink.OnLeftOnly` in `pkg/comparison_sink.go`) drops every entry that the scan did not see, and a scan of one path sees only that path. An entry outside the given paths should be copied to the new index.
+
+The "path-scoped" case in `pkg/update_stats_test.go` expects this behaviour and refers to baseline `be0aaecb`, so first decide whether it is intended. The help text says that `update [paths...]` updates the index with the current state, which suggests that it is not.
+
+## Task: Make the reorder buffer limit configurable
+
+### UID: EqO4aN6KK1T3zf5ErsESNQ
+### Task-Type: hotfix
+### Priority: Medium
+### Identified in: Task 40
+
+Task 40 fixed the limit at 65,536 entries (`reorderLimit` in `pkg/reorder_buffer.go`). Large files that lie further apart than that are no longer hashed at the same time: with six of them spread over 500k small files, `update` went from 8.3 s to 14.0 s, and its peak from 275 MiB to 80 MiB. A higher limit trades memory for that time.
+
+- Setting: `[performance] reorder_limit`, in entries, default 65536. It covers `update` and `status`.
+- Values: any whole number from 1 up. Zero, a negative or a non-numeric value is an error. There is no "unlimited".
+- The value reaches the buffer when it is created. No command-line flag.
+- The config help and documentation state the cost: about 0.5 kB for each waiting entry, so 65,536 entries are about 32 MiB and 1 million about 500 MiB. Changed files with very long paths take more.

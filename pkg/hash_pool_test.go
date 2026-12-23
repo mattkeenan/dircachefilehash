@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -195,4 +198,88 @@ func TestHashPoolClosesOutput(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Error("timed out waiting for output close")
 	}
+}
+
+// TC-5: a buffer size that cannot be read is reported as such, not as the
+// missing entries that it leads to.
+func TestHashPoolBadBufferSize(t *testing.T) {
+	ms := seedMainRepo(t)
+	defer func() { _ = ms.Close() }()
+	before := readBytes(t, ms.IndexFile)
+	writeFile(t, ms.RootDir, "c.txt", "charlie\n")
+	ms.config.ini.Section("performance").Key("hash_buffer").SetValue("nonsense")
+
+	err := runUpdate(t.Context(), ms, ms.scanRun(), nil)
+	if err == nil || !strings.Contains(err.Error(), "hash buffer size") {
+		t.Errorf("error %v does not name the buffer size", err)
+	}
+	if string(readBytes(t, ms.IndexFile)) != string(before) {
+		t.Error("main.idx changed")
+	}
+}
+
+// cancelledHasher is interrupted in the middle of every hash.
+type cancelledHasher struct{ cancel context.CancelFunc }
+
+func (h cancelledHasher) HashOne(ctx context.Context, _ string, _ []byte) ([]byte, uint16, error) {
+	h.cancel()
+	return nil, 0, ctx.Err()
+}
+
+func (cancelledHasher) Close() error { return nil }
+
+// TC-11: an entry whose hash was cut short goes no further. A worker that
+// chose between sending it and ending would do so at random, hence the
+// repeats.
+func TestHashPoolDropsCancelledHash(t *testing.T) {
+	ms := seedMainRepo(t)
+	defer func() { _ = ms.Close() }()
+	info, err := os.Stat(filepath.Join(ms.RootDir, "a.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 50 {
+		ctx, cancel := context.WithCancel(t.Context())
+		sr := ms.scanRun()
+		sr.FileHasher = cancelledHasher{cancel}
+		input := make(chan *PipelineEntry, 1)
+		output := make(chan *PipelineEntry, 1)
+		input <- &PipelineEntry{Entry: NewBEScanEntry("a.txt", info, info.Sys().(*syscall.Stat_t)), NeedsHash: true}
+
+		before := runtime.NumGoroutine()
+		if err := newHashPool(ms, sr, input, output, 1).Run(ctx); err != context.Canceled {
+			t.Fatalf("Run returned %v, want context.Canceled", err)
+		}
+		eventually(t, "the worker to end", func() bool { return runtime.NumGoroutine() <= before })
+		if len(output) > 0 {
+			t.Fatal("an entry without a hash was passed on")
+		}
+	}
+}
+
+// A cancel ends a worker that waits to pass on a finished hash. The bubble
+// deadlocks if the worker stays.
+func TestHashPoolCancelledWhileSending(t *testing.T) {
+	ms := seedMainRepo(t)
+	defer func() { _ = ms.Close() }()
+	info, err := os.Stat(filepath.Join(ms.RootDir, "a.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		input := make(chan *PipelineEntry, 1)
+		pe := &PipelineEntry{Entry: NewBEScanEntry("a.txt", info, info.Sys().(*syscall.Stat_t)), NeedsHash: true}
+		input <- pe
+		done := make(chan error, 1)
+		go func() { done <- newHashPool(ms, ms.scanRun(), input, make(chan *PipelineEntry), 1).Run(ctx) }()
+		synctest.Wait()
+		if hashType, err := pe.Entry.HashType(); err != nil || hashType == 0 {
+			t.Error("the worker is not waiting with a finished hash")
+		}
+		cancel()
+		if err := <-done; err != context.Canceled {
+			t.Errorf("Run returned %v, want context.Canceled", err)
+		}
+	})
 }

@@ -62,7 +62,7 @@ elided for brevity.
 | `pkg/iterator.go` | `BinaryEntryIterator` interface and shared `iteratorBase` helpers. |
 | `pkg/iterator_skiplist.go`, `pkg/iterator_filesystem.go` | Iterator implementations for skiplists and live filesystem walks. |
 | `pkg/hwang_lin.go` | The Hwang-Lin merge of two sorted iterators (`pkg/hwang_lin.go:10`). |
-| `pkg/reorder_buffer.go` | Restores sorted order after parallel hashing — keys on `PipelineEntry.SeqNum`. |
+| `pkg/reorder_buffer.go` | Restores sorted order after parallel hashing — keys on `PipelineEntry.SeqNum`. Gives out the numbers, and holds the scan back at its limit. |
 | `pkg/hash_pool.go` | Bounded worker pool that drains hash jobs onto entries. |
 | `pkg/entry_serialiser.go` | Serialises entries onto disk via vectorio. |
 
@@ -170,6 +170,11 @@ order isn't deterministic, every `PipelineEntry` carries a `SeqNum`
 that the reorder buffer (`pkg/reorder_buffer.go`) uses to restore
 sorted order before the write stage. The write stage drains into a
 `TempIndexWriter` that is atomically renamed at the end (metaphor 7).
+
+The buffer also limits memory. The comparison takes each `SeqNum` from it
+(`Reserve`), and waits there while 65,536 entries are on their way to the
+writer. So one long hash stops the scan instead of letting the rest of the
+repository pile up behind it.
 
 ### 5. Memo'd mmap loading
 

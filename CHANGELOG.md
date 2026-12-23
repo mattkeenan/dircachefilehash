@@ -4,6 +4,21 @@ Per-task record of changes to dircachefilehash, maintained through the CWF workf
 
 Pre-CWF history — organised by release version under Keep a Changelog / Semantic Versioning, plus the earlier rejected-design log — is preserved in [`docs/changelog-old.md`](docs/changelog-old.md).
 
+## Task 40: bound the update reorder buffer
+
+### Status: Complete (2026-12-23; about 1.4 active hours measured by CwF, estimate 3.2)
+### Impact: The peak memory of `dcfh update` no longer depends on where a changed large file sorts, and an interrupted `dcfh status` no longer passes for a complete one.
+
+### Changes
+- **Limit**: at most 65,536 entries wait behind a long hash; the scan stops until there is room. On 500k small files with a large one first, the peak of `update` went from 319 to 74 MiB, and its time from 11.1 to 11.6 s.
+- **Interrupted `status`**: returns an error and leaves `cache.idx` as it was. The finished hashes are kept for the next run, and no entry whose hash the interrupt cut short is kept.
+- **Failed walk**: a directory walk that fails near its end is no longer taken for a complete one.
+- **Page drops**: index pages that late writes bring back into memory are released again.
+
+### Notable
+- Large files more than 65,536 entries apart are no longer hashed at the same time. With six of them spread over the tree, `update` went from 8.3 to 14.0 s. Making the limit a setting is in the backlog.
+- The index format is unchanged.
+
 ## Task 39: update the ci linter for go 127
 
 ### Status: Complete (2026-12-23; about 0.6 active hours measured by CwF, estimate 0.7)

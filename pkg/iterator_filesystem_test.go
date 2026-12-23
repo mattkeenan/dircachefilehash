@@ -2,9 +2,13 @@ package dircachefilehash
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestFilesystemScanIterator_BasicScanning(t *testing.T) {
@@ -303,6 +307,93 @@ func TestFilesystemScanIterator_ResourceCleanup(t *testing.T) {
 	}
 
 	// Iterator is now synchronous - no pending jobs to track
+}
+
+// failingWalker sends the files in names, closes the channel, and only then
+// returns errInjected, as every walker does when it fails part-way.
+type failingWalker struct{ names []string }
+
+func (w failingWalker) Walk(_ context.Context, _ []string, sr *ScanRun, resultChan chan<- *scannedPath) error {
+	for _, name := range w.names {
+		info, err := os.Stat(filepath.Join(sr.Store.RootDir, name))
+		if err != nil {
+			close(resultChan)
+			return err
+		}
+		resultChan <- &scannedPath{RelPath: name, Info: info, StatInfo: info.Sys().(*syscall.Stat_t)}
+	}
+	close(resultChan)
+	time.Sleep(20 * time.Millisecond)
+	return errInjected
+}
+
+func (failingWalker) Close() error { return nil }
+
+// TC-21: a walk that fails is not mistaken for one that has seen every file.
+func TestFilesystemScanIterator_FailedWalk(t *testing.T) {
+	ms := seedMainRepo(t)
+	defer func() { _ = ms.Close() }()
+	sr := ms.scanRun()
+	sr.Walker = failingWalker{[]string{"a.txt"}}
+	iterator := NewFilesystemScanIterator(t.Context(), sr, nil, "test-failed")
+	defer func() { _ = iterator.Close() }()
+
+	entries := 0
+	for {
+		entry, err := iterator.Next()
+		if err != nil {
+			if !errors.Is(err, errInjected) {
+				t.Errorf("error %v, want the walker's", err)
+			}
+			break
+		}
+		if entry == nil {
+			t.Error("the failed walk was reported as complete")
+			break
+		}
+		entries++
+	}
+	if entries != 1 {
+		t.Errorf("%d entries, want 1", entries)
+	}
+}
+
+// stuckWalker closes the channel, and returns only when it is released.
+type stuckWalker struct{ release chan struct{} }
+
+func (w stuckWalker) Walk(_ context.Context, _ []string, _ *ScanRun, resultChan chan<- *scannedPath) error {
+	close(resultChan)
+	<-w.release
+	return nil
+}
+
+func (stuckWalker) Close() error { return nil }
+
+// A cancel ends the wait for a walk that does not return, and is not
+// mistaken for the end of the scan.
+func TestFilesystemScanIterator_CancelledWhileWalkEnds(t *testing.T) {
+	ms := seedMainRepo(t)
+	defer func() { _ = ms.Close() }()
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		sr := ms.scanRun()
+		sr.Walker = stuckWalker{release}
+		ctx, cancel := context.WithCancel(t.Context())
+		iterator := NewFilesystemScanIterator(ctx, sr, nil, "test-stuck")
+		defer func() { _ = iterator.Close() }()
+
+		got := make(chan error, 1)
+		go func() {
+			_, err := iterator.Next()
+			got <- err
+		}()
+		synctest.Wait() // Next has seen the channel close, and waits for the walk
+		cancel()
+		if err := <-got; !errors.Is(err, context.Canceled) {
+			t.Errorf("Next returned %v, want context.Canceled", err)
+		}
+	})
 }
 
 // Helper functions for testing

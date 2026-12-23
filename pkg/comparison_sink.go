@@ -1,6 +1,7 @@
 package dircachefilehash
 
 import (
+	"context"
 	"fmt"
 	"strings"
 )
@@ -38,23 +39,29 @@ const (
 // MetaStore.Close — unlike a DiffRefs result, whose paths are cloned as
 // they are recorded.
 type scanWriteSink struct {
+	ctx        context.Context
+	reorder    *reorderBuffer
 	hashLookup *skiplistWrapper
 	policy     scanWritePolicy
 	hashCh     chan<- *PipelineEntry
 	bypassCh   chan<- *PipelineEntry
 	collector  *changeCollector
-	seqNum     uint64
 }
 
 // newScanWriteSink creates the unified update/cache-refresh sink. The
 // caller must close hashCh and bypassCh only after Close() returns.
 //
+// Every entry takes its place in reorder before it is sent, so the sink
+// waits there while the buffer is full; ctx ends that wait and the sends.
+//
 // collector is the optional post-run change-set recorder. It must be
 // supplied ONLY for the canonical update pass (main.idx); the
 // cache-refresh delta pass passes nil, otherwise its second scan would
 // double-record the change-set. nil disables recording entirely.
-func newScanWriteSink(hashLookup *skiplistWrapper, policy scanWritePolicy, hashCh, bypassCh chan<- *PipelineEntry, collector *changeCollector) *scanWriteSink {
+func newScanWriteSink(ctx context.Context, reorder *reorderBuffer, hashLookup *skiplistWrapper, policy scanWritePolicy, hashCh, bypassCh chan<- *PipelineEntry, collector *changeCollector) *scanWriteSink {
 	return &scanWriteSink{
+		ctx:        ctx,
+		reorder:    reorder,
 		hashLookup: hashLookup,
 		policy:     policy,
 		hashCh:     hashCh,
@@ -94,7 +101,7 @@ func (s *scanWriteSink) OnMatch(left, right BinaryEntryInterface) error {
 
 	if !needsHash(left, right) {
 		if s.policy == scanWriteCanonical {
-			s.emit(left, OpUnchanged, false)
+			return s.emit(left, OpUnchanged, false)
 		}
 		return nil
 	}
@@ -117,8 +124,7 @@ func (s *scanWriteSink) OnLeftOnly(entry BinaryEntryInterface) error {
 		// but the change-set still wants them — recorded above.
 		return nil
 	}
-	s.emit(entry, OpDeleted, false)
-	return nil
+	return s.emit(entry, OpDeleted, false)
 }
 
 // OnRightOnly handles entries only in the scan (new files). Both policies
@@ -139,13 +145,11 @@ func (s *scanWriteSink) emitHashed(scanned BinaryEntryInterface, op PipelineOp) 
 		}
 		if cached := s.hashLookup.FindAsInterface(path); cached != nil {
 			if !needsHash(cached, scanned) {
-				s.emit(cached, op, false)
-				return nil
+				return s.emit(cached, op, false)
 			}
 		}
 	}
-	s.emit(scanned, op, true)
-	return nil
+	return s.emit(scanned, op, true)
 }
 
 // Close signals that no more entries will arrive. Closes both output channels.
@@ -155,9 +159,29 @@ func (s *scanWriteSink) Close() error {
 	return nil
 }
 
-// emit creates a PipelineEntry and sends it to the appropriate channel.
-func (s *scanWriteSink) emit(entry BinaryEntryInterface, op PipelineOp, hash bool) {
-	emitPipelineEntry(entry, op, hash, &s.seqNum, s.hashCh, s.bypassCh)
+// emit reserves a place for the entry, waiting for one if need be, and
+// sends it to the appropriate channel.
+func (s *scanWriteSink) emit(entry BinaryEntryInterface, op PipelineOp, hash bool) error {
+	seq, err := s.reorder.Reserve(s.ctx)
+	if err != nil {
+		return err
+	}
+	pe := &PipelineEntry{
+		Entry:     entry,
+		SeqNum:    seq,
+		Operation: op,
+		NeedsHash: hash,
+	}
+	ch := s.bypassCh
+	if hash {
+		ch = s.hashCh
+	}
+	select {
+	case ch <- pe:
+		return nil
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	}
 }
 
 // diffComparisonSink implements ComparisonSink for the generic Diff engine.
@@ -308,23 +332,6 @@ func (s *diffComparisonSink) recordDeleted(entry BinaryEntryInterface) error {
 }
 
 func (s *diffComparisonSink) Close() error { return nil }
-
-// emitPipelineEntry is the shared implementation used by both comparison sinks.
-func emitPipelineEntry(entry BinaryEntryInterface, op PipelineOp, hash bool, seqNum *uint64, hashCh, bypassCh chan<- *PipelineEntry) {
-	pe := &PipelineEntry{
-		Entry:     entry,
-		SeqNum:    *seqNum,
-		Operation: op,
-		NeedsHash: hash,
-	}
-	*seqNum++
-
-	if hash {
-		hashCh <- pe
-	} else {
-		bypassCh <- pe
-	}
-}
 
 // sinkCallbackAdapter wraps a ComparisonSink as a HwangLinCallback so it can
 // be used with the existing hwangLin function without modifying it.

@@ -125,13 +125,6 @@ func TestSignalHandlingTiming(t *testing.T) {
 			processTimeout:  5 * time.Second,
 		},
 		{
-			name:            "status with signal",
-			args:            []string{"--debug=scan,scanning,hash,load", "-vvv", "status"},
-			signalDelay:     25 * time.Millisecond,
-			maxShutdownTime: 100 * time.Millisecond,
-			processTimeout:  5 * time.Second,
-		},
-		{
 			name:            "update with concurrent hash jobs",
 			args:            []string{"--debug=scan,scanning,hash,load", "-vvv", "update", "--hash-workers=8"},
 			signalDelay:     80 * time.Millisecond, // Signal during heavy hash job submission
@@ -142,52 +135,6 @@ func TestSignalHandlingTiming(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			// For status test, create additional files to ensure it takes longer
-			if strings.Contains(tc.name, "status") {
-				// First run an update to ensure main.idx exists
-				updateCmd := exec.Command(dcfhPath, "update", "-vvv", "--debug=scan,scanning,hash,load,write")
-				updateCmd.Dir = repoDir
-				var updateOutput bytes.Buffer
-				updateCmd.Stdout = &updateOutput
-				updateCmd.Stderr = &updateOutput
-				if err := updateCmd.Run(); err != nil {
-					t.Fatalf("Failed to run update before status test: %v\nOutput: %s", err, updateOutput.String())
-				}
-				t.Logf("Update output: %s", updateOutput.String())
-
-				t.Logf("Creating additional files for status test...")
-				for i := 50; i < 500; i++ {
-					filePath := filepath.Join(repoDir, fmt.Sprintf("file%d.txt", i))
-					// Create files with varied sizes
-					var size int
-					switch i % 7 {
-					case 0:
-						size = 128 // Very small
-					case 1:
-						size = 1024 // 1KB
-					case 2:
-						size = 4096 // 4KB
-					case 3:
-						size = 16384 // 16KB
-					case 4:
-						size = 65536 // 64KB
-					case 5:
-						size = 131072 // 128KB
-					case 6:
-						size = 262144 // 256KB
-					}
-
-					content := make([]byte, size)
-					for j := range content {
-						content[j] = byte((i*7 + j) % 256)
-					}
-					if err := os.WriteFile(filePath, content, 0644); err != nil {
-						t.Fatalf("Failed to create additional test file: %v", err)
-					}
-				}
-				t.Logf("Created %d additional files for status test", 450)
-			}
-
 			tracker := &processTracker{
 				startTime: time.Now(),
 			}
@@ -349,100 +296,21 @@ func TestSignalHandlingTiming(t *testing.T) {
 				t.Logf("Stdout: %s", stdout.String())
 			}
 
-			// Verify index files for status and update commands
-			if strings.Contains(tc.name, "status") || strings.Contains(tc.name, "update") {
-				// Status command creates cache.idx, update command creates main.idx
-				var indexPath string
-				var indexName string
-				if strings.Contains(tc.name, "status") {
-					indexPath = filepath.Join(repoDir, ".dcfh", "cache.idx")
-					indexName = "cache.idx"
+			// Verify the index file
+			indexPath := filepath.Join(repoDir, ".dcfh", "main.idx")
+			if stat, err := os.Stat(indexPath); err == nil {
+				t.Logf("main.idx exists with size: %d bytes", stat.Size())
+
+				// Use strings command to verify index contents (avoid dcfhfind bug)
+				stringsCmd := exec.Command("strings", indexPath)
+				output, err := stringsCmd.CombinedOutput()
+				if err != nil {
+					t.Errorf("strings command failed to read main.idx: %v\nOutput: %s", err, output)
 				} else {
-					indexPath = filepath.Join(repoDir, ".dcfh", "main.idx")
-					indexName = "main.idx"
-				}
-
-				if stat, err := os.Stat(indexPath); err != nil {
-					// Only error if we expected the process to be interrupted and create the index
-					if tc.signalDelay > 0 && !tracker.signalSent.IsZero() && strings.Contains(tc.name, "status") {
-						// For interrupted status commands, cache.idx should still be created
-						t.Errorf("%s not found after interrupted %s: %v", indexName, tc.args[len(tc.args)-1], err)
-					} else if tc.signalDelay <= 0 {
-						// For non-interrupted commands, index should exist
-						t.Errorf("%s not found after %s completed: %v", indexName, tc.args[len(tc.args)-1], err)
-					}
-				} else {
-					t.Logf("%s exists with size: %d bytes", indexName, stat.Size())
-
-					// Use strings command to verify index contents (avoid dcfhfind bug)
-					stringsCmd := exec.Command("strings", indexPath)
-					output, err := stringsCmd.CombinedOutput()
-					if err != nil {
-						t.Errorf("strings command failed to read %s: %v\nOutput: %s", indexName, err, output)
-					} else {
-						// Parse strings output to find filenames
-						allLines := strings.Split(string(output), "\n")
-						var fileLines []string
-						for _, line := range allLines {
-							// Filter for lines that look like filenames (contain .txt)
-							if strings.Contains(line, ".txt") && !strings.Contains(line, "/") {
-								fileLines = append(fileLines, line)
-							}
-						}
-						t.Logf("%s contains %d file entries", indexName, len(fileLines))
-
-						// For status command with signal, we expect some entries but maybe not all 500
-						if strings.Contains(tc.name, "status") {
-							if tc.signalDelay > 0 {
-								// Interrupted status should have some entries but maybe not all
-								if len(fileLines) < 50 {
-									t.Errorf("cache.idx has too few entries for interrupted status: got %d, want at least 50", len(fileLines))
-								} else {
-									t.Logf("Interrupted status command saved %d entries before shutdown", len(fileLines))
-								}
-							} else {
-								// Non-interrupted status should have all 500 entries
-								if len(fileLines) < 500 {
-									t.Errorf("cache.idx has fewer entries than expected: got %d, want at least 500", len(fileLines))
-								}
-							}
-						}
-
-						// Verify some expected files are present
-						if strings.Contains(tc.name, "status") {
-							// For status command, cache.idx should contain files NOT in main.idx
-							// Files are sorted lexicographically, so file100.txt comes before file50.txt
-							// Check for files that come early in lexicographic order
-							foundFile100 := false
-							foundFile101 := false
-							for _, line := range fileLines {
-								if strings.Contains(line, "file100.txt") {
-									foundFile100 = true
-								}
-								if strings.Contains(line, "file101.txt") {
-									foundFile101 = true
-								}
-							}
-							// Additional files created after update should be in cache
-							if !foundFile100 || !foundFile101 {
-								t.Errorf("cache.idx missing additional files that should have been processed: file100.txt found=%v, file101.txt found=%v", foundFile100, foundFile101)
-							}
-						} else {
-							// For update command, main.idx should contain early files
-							foundFile0 := false
-							foundFile1 := false
-							for _, line := range fileLines {
-								if strings.Contains(line, "file0.txt") {
-									foundFile0 = true
-								}
-								if strings.Contains(line, "file1.txt") {
-									foundFile1 = true
-								}
-							}
-							// Early files should always be present in main.idx
-							if !foundFile0 || !foundFile1 {
-								t.Errorf("main.idx missing early files that should have been processed: file0.txt found=%v, file1.txt found=%v", foundFile0, foundFile1)
-							}
+					// Early files should always be present in main.idx
+					for _, name := range []string{"file0.txt", "file1.txt"} {
+						if !strings.Contains(string(output), name) {
+							t.Errorf("main.idx is missing %s, which should have been processed", name)
 						}
 					}
 				}
@@ -756,5 +624,65 @@ func TestSignalHandlingConcurrent(t *testing.T) {
 		if err != nil && !strings.Contains(err.Error(), "signal: interrupt") {
 			t.Logf("Exit error: %v", err)
 		}
+	}
+}
+
+// TestStatusInterrupted (TC-12): an interrupted `dcfh status` fails and
+// leaves cache.idx as it was, instead of reporting part of the changes.
+func TestStatusInterrupted(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping signal handling test in short mode")
+	}
+	bin, repo := newCLIRepo(t)
+	if out, err := runDcfhIn(t, bin, repo, "status"); err != nil {
+		t.Fatalf("status: %v\n%s", err, out)
+	}
+	cacheFile := filepath.Join(repo, ".dcfh", "cache.idx")
+	before, err := os.ReadFile(cacheFile) //nolint:gosec // G304: test temp file
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Sparse, so it costs no disk space, but takes many seconds to hash.
+	big := filepath.Join(repo, "c.bin")
+	if err := os.WriteFile(big, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(big, 64<<30); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "status") //nolint:gosec // G204: test binary
+	cmd.Dir = repo
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// The pipeline is running once its temp file exists.
+	for {
+		temps, _ := filepath.Glob(filepath.Join(repo, ".dcfh", "cache-*.idx"))
+		if len(temps) > 0 || ctx.Err() != nil {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := cmd.Process.Signal(syscall.SIGINT); err != nil {
+		t.Errorf("signal: %v", err)
+	}
+	if err := cmd.Wait(); err == nil {
+		t.Errorf("the interrupted status reported success:\n%s", out.String())
+	}
+	if ctx.Err() != nil {
+		t.Errorf("status did not end by itself:\n%s", out.String())
+	}
+	after, err := os.ReadFile(cacheFile) //nolint:gosec // G304: test temp file
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(after, before) {
+		t.Error("cache.idx changed")
 	}
 }

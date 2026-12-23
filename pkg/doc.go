@@ -59,6 +59,8 @@
 //  4. The pipeline has four stages — comparison, hash, reorder, write —
 //     connected by channels. A sequence number on each [PipelineEntry]
 //     lets the reorder buffer restore sorted order after parallel hashing.
+//     The buffer gives out these numbers, and the comparison waits there
+//     while too many entries are under way, which bounds memory.
 //  5. Skiplist entries carry a context tag (Main / Cache / Scan); merge
 //     policy keys off it. Mixing contexts in one skiplist is intentional.
 //
