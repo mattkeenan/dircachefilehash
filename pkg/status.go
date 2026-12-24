@@ -93,18 +93,21 @@ func finaliseStatusCache(ms *MetaStore, cacheTempFileName string, ok bool) {
 		}
 		return
 	}
-	if _, err := os.Stat(cacheTempFileName); err != nil {
-		return
+	if err := promoteCacheIndex(ms, cacheTempFileName); err != nil && IsDebugEnabled("scan") {
+		fmt.Fprintf(os.Stderr, "[STATUS] Warning: %v\n", err)
 	}
-	if renameErr := fsRename(cacheTempFileName, ms.CacheFile); renameErr != nil {
-		if IsDebugEnabled("scan") {
-			fmt.Fprintf(os.Stderr, "[STATUS] Warning: failed to rename %s to cache.idx: %v\n", cacheTempFileName, renameErr)
-		}
-		return
+}
+
+// promoteCacheIndex atomically renames a complete temp index into cache.idx,
+// and removes the timestamped files that it supersedes.
+func promoteCacheIndex(ms *MetaStore, tempName string) error {
+	if err := fsRename(tempName, ms.CacheFile); err != nil {
+		return fmt.Errorf("failed to rename %s to cache.idx: %w", tempName, err)
 	}
 	if cleanupErr := ms.CleanupTimestampedCacheFiles(); cleanupErr != nil && IsDebugEnabled("scan") {
-		fmt.Fprintf(os.Stderr, "[STATUS] Warning: failed to cleanup timestamped cache files: %v\n", cleanupErr)
+		fmt.Fprintf(os.Stderr, "[CACHE] Warning: failed to cleanup timestamped cache files: %v\n", cleanupErr)
 	}
+	return nil
 }
 
 // collectCleanStatus gathers the verbose --v clean-status snapshot:

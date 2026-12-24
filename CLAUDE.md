@@ -336,7 +336,7 @@ no longer load-bearing once the channel pipeline shipped.
 
 **Scan workflow** (channel pipeline):
 1. **Walk**: Stream filesystem entries (sorted) via the Walker
-2. **Compare**: Hwang-Lin against the existing main+cache merge
+2. **Compare**: Hwang-Lin against `main.idx` alone; the cache only supplies hashes
 3. **Hash**: Pipeline workers fill in `BEScanEntry.Hash` lazily
 4. **Serialise**: `EntrySerialiser.Serialise` produces wire bytes
 5. **Write**: `TempIndexWriter.WriteSerialised` → atomic rename
@@ -365,7 +365,7 @@ no longer load-bearing once the channel pipeline shipped.
 ### Data Flow (v0.7 Channel Pipeline)
 
 1. **Scan**: Walk directory tree, streaming files as found (sorted order)
-2. **Compare**: Hwang-Lin against the existing main+cache merge
+2. **Compare**: Hwang-Lin against `main.idx` alone; the cache only supplies hashes
 3. **Pipeline Entry**: Construct heap `BEScanEntry` for new/modified files
 4. **Hash**: Workers fill `BEScanEntry.Hash` via `SetHash` (heap, no mmap)
 5. **Serialise**: `EntrySerialiser.Serialise` produces wire-format bytes

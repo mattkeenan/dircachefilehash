@@ -79,13 +79,18 @@ func (c *shellClient) ServerInfo(_ context.Context) (*ServerCaps, error) {
 // session-wide resource to release.
 func (c *shellClient) Close() error { return nil }
 
-// ScanMetadata runs `cd <root> && find <paths> -printf FMT 2>/dev/null |
-// LC_ALL=C sort` on the remote and parses the output. Ignore patterns
+// ScanMetadata runs `cd <root> && find . -printf FMT 2>/dev/null |
+// LC_ALL=C sort` on the remote and parses the output. It refuses a request
+// that names paths: find could take one for an expression, such as -delete,
+// and leaving them out silently would give a wrong answer. Ignore patterns
 // are applied client-side after parsing — shell can't meaningfully
 // compile regex ignores remotely, but the invoker already has the
 // IgnoreManager, so we just filter here.
 func (c *shellClient) ScanMetadata(ctx context.Context, req ScanRequest) (*ScanResponse, error) {
-	pipeline := buildFindPipeline(c.uri.Path, req.Paths)
+	if len(req.Paths) > 0 {
+		return nil, fmt.Errorf("shell mode scans the whole tree only, not %q", req.Paths)
+	}
+	pipeline := buildFindPipeline(c.uri.Path)
 	raw, err := c.runner(ctx, pipeline)
 	if err != nil {
 		return nil, err
@@ -135,22 +140,12 @@ func (c *shellClient) HashFiles(ctx context.Context, req HashRequest) (*HashResp
 // walking) so a partial scan succeeds — this matches the local walker's
 // tolerant behaviour and RemoteHandler.walkOne's os.ReadDir swallow.
 //
-// %p is the full path find sees; for a no-paths request we start at
-// "." and strip the "./" prefix in the parser. When explicit paths are
-// given, %p is already relative to the root (we're already cd'd there).
-func buildFindPipeline(root string, paths []string) string {
-	starts := paths
-	if len(starts) == 0 {
-		starts = []string{"."}
-	}
-	quoted := make([]string, len(starts))
-	for i, p := range starts {
-		quoted[i] = shellQuote(p)
-	}
+// %p is the full path find sees; we start at "." and strip the "./" prefix
+// in the parser.
+func buildFindPipeline(root string) string {
 	return fmt.Sprintf(
-		"cd %s && find %s -printf '%s' 2>/dev/null | LC_ALL=C sort",
+		"cd %s && find . -printf '%s' 2>/dev/null | LC_ALL=C sort",
 		shellQuote(root),
-		strings.Join(quoted, " "),
 		findPrintfFormat,
 	)
 }
@@ -248,10 +243,7 @@ func parseFindLine(line string) (FileMeta, bool, error) {
 		return FileMeta{}, false, fmt.Errorf("find line: want 10 fields, got %d: %q", len(fields), line)
 	}
 	path := fields[0]
-	// Starting point "." has no leading-slash equivalent; trim the
-	// "./" prefix find adds when we gave it ".". Explicit-path scans
-	// don't hit this branch because the user's rel paths don't start
-	// with "./".
+	// find names everything below its starting point "." with a "./" prefix.
 	switch {
 	case path == ".":
 		return FileMeta{}, false, nil

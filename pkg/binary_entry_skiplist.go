@@ -224,7 +224,7 @@ func (sle *BESkiplistEntry) EntryFlags() (uint32, error) {
 // Delegates to binaryEntry.RelativePath() which uses the entry's Size field to
 // determine path bounds. This is safe without additional bounds checking because
 // (non-obvious at first glance) every entry has already passed validateEntryChaining
-// during index loading, which enforces Size <= 4096 and validates alignment. The
+// during index loading, which enforces Size <= format.MaxEntrySize and validates alignment. The
 // Size field is therefore guaranteed to be reasonable before an entry reaches a skiplist.
 func (sle *BESkiplistEntry) RelativePath() (string, error) {
 	sle.RLock()

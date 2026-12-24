@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 	"unsafe"
+
+	"github.com/mattkeenan/dircachefilehash/pkg/format"
 )
 
 // getGoroutineID extracts goroutine ID from runtime stack
@@ -215,10 +217,9 @@ func validateEntryStructure(entry *binaryEntry, entryIndex uint32) error {
 			entry.Size, minSize, entryIndex)
 	}
 
-	maxReasonableSize := uint32(4096) // Reasonable maximum for path + padding
-	if entry.Size > maxReasonableSize {
+	if entry.Size > format.MaxEntrySize {
 		return fmt.Errorf("entry size %d unreasonably large (maximum %d) at index %d",
-			entry.Size, maxReasonableSize, entryIndex)
+			entry.Size, format.MaxEntrySize, entryIndex)
 	}
 
 	// 8-byte alignment validation

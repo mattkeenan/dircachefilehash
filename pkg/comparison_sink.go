@@ -3,6 +3,7 @@ package dircachefilehash
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -11,7 +12,8 @@ import (
 // `dcfh status` / fs-scan (cache.idx) — share most pipeline plumbing and
 // differ only in what to write per case:
 //
-//	scanWriteCanonical → write every on-disk entry, no deletions.
+//	scanWriteCanonical → write every on-disk entry, no deletions, and
+//	                     outside the paths of the run the old entries.
 //	                     Used for main.idx; the file IS the canonical
 //	                     view of all known files with their hashes.
 //
@@ -31,8 +33,8 @@ const (
 //
 // hashLookup is an optional pre-loaded skiplist consulted to skip
 // re-hashing when metadata indicates a change but a previous run already
-// hashed the new bytes (cache.idx serves as that lookup for the Delta
-// caller). Pass nil for the Canonical case.
+// hashed the new bytes (cache.idx serves as that lookup). nil means that no
+// hashes are known.
 //
 // record's path strings are not cloned: UpdateResult's Added/Modified/
 // Deleted/DeletedSizes alias the main/cache mappings and must not outlive
@@ -46,6 +48,11 @@ type scanWriteSink struct {
 	hashCh     chan<- *PipelineEntry
 	bypassCh   chan<- *PipelineEntry
 	collector  *changeCollector
+
+	// paths limits what the scan decides: outside them nothing was looked at,
+	// so a file that the scan does not name is not a deleted one, and the old
+	// entry stays. Empty means that everything was scanned.
+	paths []string
 }
 
 // newScanWriteSink creates the unified update/cache-refresh sink. The
@@ -54,10 +61,8 @@ type scanWriteSink struct {
 // Every entry takes its place in reorder before it is sent, so the sink
 // waits there while the buffer is full; ctx ends that wait and the sends.
 //
-// collector is the optional post-run change-set recorder. It must be
-// supplied ONLY for the canonical update pass (main.idx); the
-// cache-refresh delta pass passes nil, otherwise its second scan would
-// double-record the change-set. nil disables recording entirely.
+// collector is the optional post-run change-set recorder, for update only.
+// nil disables recording entirely.
 func newScanWriteSink(ctx context.Context, reorder *reorderBuffer, hashLookup *skiplistWrapper, policy scanWritePolicy, hashCh, bypassCh chan<- *PipelineEntry, collector *changeCollector) *scanWriteSink {
 	return &scanWriteSink{
 		ctx:        ctx,
@@ -91,12 +96,41 @@ func (s *scanWriteSink) record(op PipelineOp, entry BinaryEntryInterface) {
 	s.collector.add(op, path, size)
 }
 
+// insidePaths reports whether path is one of paths or lies below one. Without
+// paths, everything is inside.
+func insidePaths(paths []string, path string) bool {
+	return len(paths) == 0 || slices.ContainsFunc(paths, func(p string) bool {
+		return hasPathPrefix(path, p)
+	})
+}
+
+// inside reports whether the scan decides about entry.
+func (s *scanWriteSink) inside(entry BinaryEntryInterface) (bool, error) {
+	if len(s.paths) == 0 {
+		return true, nil
+	}
+	path, err := entry.RelativePath()
+	if err != nil {
+		return false, fmt.Errorf("failed to get entry path: %w", err)
+	}
+	return insidePaths(s.paths, path), nil
+}
+
 // OnMatch handles entries present in both the existing index and the scan.
 // No shouldIndex check needed — the scanner already filters by symlink mode
 // and ignore patterns before entries reach this sink.
 func (s *scanWriteSink) OnMatch(left, right BinaryEntryInterface) error {
+	// A left entry marked as deleted counts as not there.
 	if isDeleted, err := left.IsDeleted(); err == nil && isDeleted {
-		return nil
+		return s.OnRightOnly(right)
+	}
+	// Before needsHash, which is also true when a field cannot be read.
+	inside, err := s.inside(left)
+	if err != nil {
+		return err
+	}
+	if !inside {
+		return s.emit(left, OpUnchanged, false)
 	}
 
 	if !needsHash(left, right) {
@@ -109,14 +143,21 @@ func (s *scanWriteSink) OnMatch(left, right BinaryEntryInterface) error {
 	return s.emitHashed(right, OpModified)
 }
 
-// OnLeftOnly handles entries only in the existing index (deleted from disk).
-// Canonical drops them (main.idx omits deletions); Delta keeps them so the
-// cache reflects what was removed.
+// OnLeftOnly handles entries only in the existing index. Outside the paths they
+// stay. Inside, they are deleted from disk: Canonical drops them (main.idx
+// omits deletions); Delta keeps them so the cache reflects what was removed.
 func (s *scanWriteSink) OnLeftOnly(entry BinaryEntryInterface) error {
 	// An already-tombstoned left entry is not a new deletion — skip it
 	// for both the change-set and the emit (matches diffComparisonSink).
 	if isDeleted, err := entry.IsDeleted(); err == nil && isDeleted {
 		return nil
+	}
+	inside, err := s.inside(entry)
+	if err != nil {
+		return err
+	}
+	if !inside {
+		return s.emit(entry, OpUnchanged, false)
 	}
 	s.record(OpDeleted, entry)
 	if s.policy == scanWriteCanonical {
@@ -128,8 +169,11 @@ func (s *scanWriteSink) OnLeftOnly(entry BinaryEntryInterface) error {
 }
 
 // OnRightOnly handles entries only in the scan (new files). Both policies
-// write them; Delta consults the hash lookup first to skip re-hashing.
+// write them, except outside the paths.
 func (s *scanWriteSink) OnRightOnly(entry BinaryEntryInterface) error {
+	if inside, err := s.inside(entry); err != nil || !inside {
+		return err
+	}
 	s.record(OpNewFile, entry)
 	return s.emitHashed(entry, OpNewFile)
 }
@@ -144,7 +188,9 @@ func (s *scanWriteSink) emitHashed(scanned BinaryEntryInterface, op PipelineOp) 
 			return fmt.Errorf("failed to get scanned path: %w", err)
 		}
 		if cached := s.hashLookup.FindAsInterface(path); cached != nil {
-			if !needsHash(cached, scanned) {
+			// The file exists, so an entry marked as deleted is no source.
+			deleted, err := cached.IsDeleted()
+			if err == nil && !deleted && !needsHash(cached, scanned) {
 				return s.emit(cached, op, false)
 			}
 		}

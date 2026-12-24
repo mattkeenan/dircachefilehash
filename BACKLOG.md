@@ -449,15 +449,6 @@ Accepted residual from task 32 (design 7a(b)): a mapped .idx truncated in place 
 
 resolveOneSelector builds RefTypeScan via filepath.Join(metaDir, sel); Join cleans "..", so scan-x/../../../tmp/scan-y.idx passes the base-name re-check yet points outside MetaDir (pkg/filter_run.go). Argv-scoped, so low impact, but since task 32 RefTypeScan is a memoised arbitrary-path open and the resolved type crosses Repo via WithTreeRef. snapshot status --vs now uses a positive allow-list, but dcfhfind is still affected. One condition (filepath.Dir(joined) != metaDir) fixes it, or record explicitly that RefTypeScan carries no containment guarantee.
 
-## Task: Path-scoped update rewrites main.idx with only the in-scope entries
-
-### UID: 57_H_ak7LB-6rfHmTrV5Gw
-### Task-Type: bugfix
-### Priority: High
-### Identified in: Task 34.2 (f-implementation-exec baseline probe)
-
-On the baseline (be0aaecb), `dcfh update sub/` writes a `main.idx` that holds only entries under `sub/`. Out-of-scope entries such as `a.txt` are dropped, so the next full status reports them as added. Confirm whether this is intended. If it is a bug, merge the out-of-scope main entries through unchanged. `TestUpdateTotalsMatchStats/path-scoped` and `TestApplyRenameFaultWarns/path-scoped` encode the current behaviour and need updating with the fix.
-
 ## Task: Status swallows a failed cache.idx rename
 
 ### UID: 3KHZdcvSxZqnR5UmCBlojw
@@ -592,6 +583,12 @@ Fix: make the error visible before the reader can see the end of the scan, for e
 
 Found while planning Task 37, which does not fix it.
 
+Also found in Task 42, by reading only: errors below the start of the scan are dropped as well. `statAndFilter` and `enqueueDirChildren` in `pkg/scan.go` skip a path whose `Lstat` or `ReadDir` fails, whatever the error is. The files below a directory that cannot be read then count as deleted, and an update leaves them out of `main.idx`. Only "does not exist" should count as gone.
+
+Task 40 (`a4c2afba`) has fixed the first part of this entry: `getNextScannedFile` in `pkg/iterator_filesystem.go` now waits for the walker to return before it reports the end of the scan. What remains is the unreadable path or directory described above.
+
+Shell mode has the same fault, found in Task 42 by reading only: `buildFindPipeline` in `pkg/wire_client_shell.go` sends the errors of `find` to `/dev/null` and returns the exit status of `sort`. A `find` that fails, for example one without `-printf`, looks like an empty tree.
+
 ## Task: Files left without a hash are reported as success and never repaired
 
 ### UID: Mq7VI6gjUT1peZ0JrsFNww
@@ -637,35 +634,6 @@ Add both:
 
 To settle in the task: the default (off keeps today's behaviour); whether a directory reached through a followed symlink is held to the same rule; whether a skipped mount point is reported (verbose, or in `status`); and that `dcfh remote` and `dcfhfind` scan the same way.
 
-## Task: A recreated file is missing from main.idx after update
-
-### UID: IrGqFHnGqMeHZ5NYrPxaNQ
-### Task-Type: bugfix
-### Priority: High
-
-`update` leaves a file out of `main.idx` when an earlier `status` recorded it as deleted and it was then created again. Confirmed with a run on `9306db33`:
-
-1. `dcfh update` on a tree that holds `in/a.txt`.
-2. Remove `in/a.txt`, then `dcfh status`. The cache now marks it as deleted.
-3. Create `in/a.txt` again, then `dcfh update`.
-4. `dcfhfind main --print` does not list `in/a.txt`, and `dcfh status` shows it as untracked.
-
-Cause: `scanWriteSink.OnMatch` in `pkg/comparison_sink.go` returns without emitting anything when the old entry is marked as deleted. A match with such an entry should be handled as a new file, like `diffComparisonSink` does. `update` removes `cache.idx` at the end, so a second `update` should add the file; that was not tested.
-
-Second cause, found by reading the code and not yet confirmed with a run: `scanWriteSink.emitHashed` looks up a new file in the old cache without checking whether the entry there is marked as deleted. When a file comes back with unchanged metadata, change time included (an ignore pattern that is added and later removed, or a parent directory that is moved away and back), `status` writes it to the new cache as deleted again.
-
-## Task: update with paths drops all other files from main.idx
-
-### UID: zQc7v1EjtP1tr2sQwYnEgQ
-### Task-Type: bugfix
-### Priority: High
-
-`dcfh update <path>` writes a `main.idx` that holds only the files inside the path. Confirmed with a run on `9306db33`: after `dcfh update in`, `dcfhfind main --print` lists only `in/`, and `dcfh status` shows every other file as untracked. The second pass of the command writes the others to `cache.idx`, so their hashes are kept there or made again. If that pass is interrupted, the hashes that were only in the old `main.idx` are gone.
-
-Cause: the canonical sink (`scanWriteSink.OnLeftOnly` in `pkg/comparison_sink.go`) drops every entry that the scan did not see, and a scan of one path sees only that path. An entry outside the given paths should be copied to the new index.
-
-The "path-scoped" case in `pkg/update_stats_test.go` expects this behaviour and refers to baseline `be0aaecb`, so first decide whether it is intended. The help text says that `update [paths...]` updates the index with the current state, which suggests that it is not.
-
 ## Task: Make the reorder buffer limit configurable
 
 ### UID: EqO4aN6KK1T3zf5ErsESNQ
@@ -687,3 +655,76 @@ Task 40 fixed the limit at 65,536 entries (`reorderLimit` in `pkg/reorder_buffer
 ### Priority: Low
 
 `make fmt` runs `go fmt ./...`. The linter's `gofmt` formatter also simplifies code (`gofmt -s`), and so does the pre-commit hook since Task 41. So `make lint` can still report a file that `make fmt` has just formatted. `golangci-lint fmt` would use the linter's own configuration.
+
+## Task: update accepts path arguments that it cannot use
+
+### UID: JrU1x-sqeDknF76jgjK4GA
+### Task-Type: bugfix
+### Priority: Medium
+### Identified in: Task 42
+
+Seen on `f8e90aa6` while planning Task 42, which stops these cases from emptying `main.idx` but still accepts them:
+
+- `dcfh update nothere` reports success, although nothing has that name on disk or in the index.
+- A relative path is read from the repository's root, not from the current directory. `cd in; dcfh update a.txt` looks for `a.txt` at the root and reports success.
+
+Decide: read relative paths from the current directory, as git does, and refuse a path that names nothing on disk or in the index.
+
+## Task: An ssh scan finds files that a local scan skips
+
+### UID: 3n3TljbguIxB0dq4x2DH7Q
+### Task-Type: bugfix
+### Priority: Medium
+
+Found in Task 42 by reading the code, not tried:
+
+- `--ignore`: `wireWalker.Walk` sends the lines of the ignore file only. The `--ignore` expression is read by the local scan alone, so `dcfh update --ignore --name '*.tmp'` on an ssh repository still records the `.tmp` files.
+- `.dcfh`: neither `dcfh remote` nor shell mode skips a `.dcfh` directory in the remote tree. There is one when the remote tree is a local dcfh repository too.
+- `--symlinks`: neither side follows a symlink, whatever the option says. `ScanRequest.Symlinks` is sent, and marked as reserved.
+
+The first two can be filtered where the reply is read (`pkg/walker_wire.go`), which covers both kinds of remote side and older remote programs. For the third, say in the help text that it has no effect over ssh, or refuse it there.
+
+Two more, also by reading only. Both leave entries without a hash in `main.idx`:
+
+- Directories: both kinds of remote side send a record for each directory, with `Kind` set to `dir`. `wireWalker.Walk` does not look at `Kind`, so directories become index entries. A local scan records none.
+- Symlinks: `hashEntry` in `pkg/hash_pool.go` hashes the target of a symlink by reading the link below `ms.RootDir` on the local machine. For an ssh repository that is the ssh address, so it fails. The reply already carries the target in `LinkTarget`.
+
+Names that are not valid UTF-8, with `dcfh remote` only: the reply is JSON, and Go's encoder replaces each invalid byte with U+FFFD. The name is then recorded wrongly and cannot be hashed. Two such names can become the same one, or change their order, and Task 42 makes the command fail on such a reply. Shell mode passes the bytes on as they are. A cure needs a new field in the protocol, which older remote programs do not send.
+
+## Task: A very long file path makes main.idx unloadable
+
+### UID: h8dKO4dp-oUROShDLHEEww
+### Task-Type: bugfix
+### Priority: Medium
+
+Found in Task 42 by reading the code, not tried.
+
+The loader refuses an index that has an entry larger than 4096 bytes (`validateEntryChaining` in `pkg/index.go`, and `pkg/format/codec.go`). Nothing that writes an index checks this. A path of about 3950 bytes relative to the repository, which Linux allows, makes such an entry. The update reports success, and the next command cannot load `main.idx`. An update without a path then starts from an empty index, and the old record is gone.
+
+Task 42 refuses such a name when it comes from a remote side. A local scan still accepts it.
+
+Decide: raise the limit to what Linux allows, or skip or refuse the file with a message. Whichever it is, the writer should not write an entry that the loader refuses.
+
+## Task: A damaged cache.idx makes every status fail
+
+### UID: XK8Bw8u6nd47nP2fkkePxA
+### Task-Type: bugfix
+### Priority: Medium
+
+Found in the design review of Task 42 by reading the code. `TestCorruptCacheIndex` expects the present behaviour.
+
+`refreshFsScanCache` (`pkg/status.go`) returns an error when `cache.idx` does not load, and nothing removes the file. So `status` fails until an update without a path deletes it. An update with a path replaces `main.idx` and then fails, each time.
+
+For both commands the cache only supplies hashes, and the refresh writes a new one anyway. So it can start from an empty cache, with a warning. `diff` with `cache` on one side must still fail, as it was asked for that file.
+
+The plan of Task 42 settles this for `update`: with a path it takes a damaged cache as empty, warns, and writes a new one. What is left for this entry is `status`.
+
+## Task: Remove shouldIndex, which only tests call
+
+### UID: tKcdOeqXZRGvBWtRN_qNtw
+### Task-Type: chore
+### Priority: Low
+
+Found in the design review of Task 42. `shouldIndex` in `pkg/scan.go` is called by `pkg/scan_filter_test.go` alone. The scan and the comparison decide by other code, so it is a second version of the rule that nothing follows.
+
+`ignoreIsDeindex` is set from the configuration, and only `shouldIndex` reads it. Decide whether the setting should work again or go too. The comment on `scanWriteSink.OnMatch` mentions `shouldIndex`.

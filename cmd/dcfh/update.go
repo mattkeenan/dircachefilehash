@@ -29,15 +29,18 @@ entries are never re-stat'd or re-hashed:
   dcfh update --no-ignore-file                     — bypass .dcfh/ignore
 
 --print segments are accepted for symmetry with status/dupes but have
-no effect on update (the cache is always refreshed against on-disk
-truth).
+no effect on update.
 
-Push-down side effect: an entry skipped at scan-time is dropped from
-the rewritten main index (the merge never sees it). The cache index
-keeps its prior entry, so no data is lost — but a subsequent
-` + "`dcfh status`" + ` will report the file as added rather than
-modified. Use --no-ignore-file or omit --ignore to round-trip
-ignored entries through the index.
+Paths are read from the root of the repository, not from the current
+directory. With paths, only files inside them are updated: all other
+files keep their entries in the main index, whatever happened to them on
+disk. Nothing else is scanned either, so changes elsewhere are found by
+the next ` + "`dcfh status`" + `, which has to run before ` + "`dcfh dupes`" + `
+knows of them.
+
+An ignored file is dropped from the main index if it is inside the
+paths, or if there are none. Once it is no longer ignored,
+` + "`dcfh status`" + ` reports it as added.
 
 --interactive-tree opens a gdu-style full-screen tree of the change
 after the run, for ad-hoc browsing. It is TTY-only: ignored with
@@ -130,8 +133,7 @@ recovery (remove it by hand once recovered); the exit code stays 0.`,
 }
 
 // renderUpdateResult prints the outcome of an update. It returns false
-// when there are warnings: the tree would show change labels against a
-// main.idx that was not replaced.
+// when there are warnings: the tree would cover them.
 func renderUpdateResult(stdout, stderr io.Writer, format OutputFormat, repoRoot string, paths []string, result *dcfh.UpdateResult, elapsed time.Duration) (showTree bool) {
 	if format == OutputJSON {
 		message := "Successfully updated index"

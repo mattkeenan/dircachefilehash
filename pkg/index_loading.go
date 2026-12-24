@@ -123,32 +123,22 @@ func (ms *MetaStore) mainIterator(ctx context.Context, name string) (BinaryEntry
 	return NewBinaryEntrySkiplistIterator(ctx, buildSkiplistFromRefs(idx.Refs, MainContext), name), nil
 }
 
-// overlayCache merges the cache overlay over base. On a cache load error it
-// returns base unchanged with the error, so the caller decides whether the
-// cache is optional (update) or required (status, diff).
-func (ms *MetaStore) overlayCache(ctx context.Context, base BinaryEntryIterator, name string) (BinaryEntryIterator, error) {
-	cache, err := ms.loadCacheIndex()
-	if err != nil {
-		return base, err
-	}
-	if cache.IsEmpty() {
-		return base, nil
-	}
-	return newMergeIterator(base, NewBinaryEntrySkiplistIterator(ctx, cache, "cache"), name), nil
-}
-
-// mainCacheIterator streams the cache+main view, failing on a cache error.
+// mainCacheIterator streams main.idx with the cache laid over it, failing on
+// a cache error.
 func (ms *MetaStore) mainCacheIterator(ctx context.Context, name string) (BinaryEntryIterator, error) {
 	base, err := ms.mainIterator(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	it, err := ms.overlayCache(ctx, base, name)
+	cache, err := ms.loadCacheIndex()
 	if err != nil {
 		_ = base.Close()
 		return nil, fmt.Errorf("failed to load cache index: %w", err)
 	}
-	return it, nil
+	if cache.IsEmpty() {
+		return base, nil
+	}
+	return newMergeIterator(base, NewBinaryEntrySkiplistIterator(ctx, cache, "cache"), name), nil
 }
 
 // LoadMergedMainCacheIndex loads the main index and merges the cache index on

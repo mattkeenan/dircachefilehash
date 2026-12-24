@@ -13,7 +13,7 @@ import (
 // It enforces TWO tiers of bounds checking (do not weaken to a len(buf)-only
 // check — a repair tool must assume corruption):
 //  1. entry-level (in NewSafeEntry): the declared Size is read after a 4-byte
-//     check, then validated non-zero / >= struct minimum / <= 4096 /
+//     check, then validated non-zero / >= struct minimum / <= MaxEntrySize /
 //     offset+Size <= len(data), yielding maxOffset (the entry's declared end);
 //  2. field-level (validateFieldAccess): every field read/write is checked
 //     against maxOffset — the entry's own end, NOT merely len(data) — so an
@@ -79,7 +79,7 @@ func NewSafeEntry(data []byte, entryIdx int, offset int, version uint32) (*SafeE
 			entryIdx, size, layout.minSize, offset)
 	}
 
-	if size > 4096 { // Reasonable maximum
+	if size > MaxEntrySize {
 		return nil, fmt.Errorf("entry %d: size %d unreasonably large at offset %d", entryIdx, size, offset)
 	}
 

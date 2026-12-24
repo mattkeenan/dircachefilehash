@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
 )
 
 // changeCollector accumulates op-classified relative paths during an
@@ -50,21 +52,53 @@ func (c *changeCollector) add(op PipelineOp, path string, size int64) {
 // pipeline. It is the non-collecting, whole-repo entry point used
 // throughout the codebase and tests; path-scoped and/or change-set
 // collecting updates go through runUpdateCollecting (used by Apply).
-// A retained index (failed final rename) counts as success, per Task 23's
-// FR3 carve-out.
+// An update that only warns counts as success.
 func runUpdate(ctx context.Context, ms *MetaStore, sr *ScanRun, flags map[string]string) error {
 	_, err := runUpdateCollecting(ctx, ms, sr, flags, nil)
-	if _, ok := errors.AsType[*indexRetainedError](err); ok {
+	if _, ok := errors.AsType[*updateWarningError](err); ok {
 		return nil
 	}
 	return err
 }
 
-// runUpdateCollecting is runUpdate with an optional change collector
-// threaded to the canonical update pass only (never the cache-refresh
-// delta pass — see updateSpecificPaths). collector may be nil. It returns
-// the totals of the new main.idx; they are zero on any error.
+// normaliseUpdatePaths returns the arguments as clean paths relative to the
+// repository. An empty result means the whole repository.
+func normaliseUpdatePaths(root string, args []string) ([]string, error) {
+	base := root
+	if IsRemote(root) {
+		uri, err := ParseRepoURI(root)
+		if err != nil {
+			return nil, err
+		}
+		base = uri.Path
+	}
+	paths := make([]string, 0, len(args))
+	for _, arg := range args {
+		rel := arg
+		var err error
+		if filepath.IsAbs(arg) {
+			rel, err = filepath.Rel(base, arg)
+		}
+		// IsLocal must see the argument before Clean, which turns "" into ".".
+		if err != nil || !filepath.IsLocal(rel) {
+			return nil, fmt.Errorf("path %q is outside repository %q", arg, root)
+		}
+		paths = append(paths, filepath.Clean(rel))
+	}
+	if slices.Contains(paths, ".") {
+		return nil, nil
+	}
+	return paths, nil
+}
+
+// runUpdateCollecting is runUpdate with path arguments and an optional
+// change collector; collector may be nil. It returns the totals of the new
+// main.idx; they are zero on any error.
 func runUpdateCollecting(ctx context.Context, ms *MetaStore, sr *ScanRun, flags map[string]string, collector *changeCollector, paths ...string) (RepoStats, error) {
+	paths, err := normaliseUpdatePaths(ms.RootDir, paths)
+	if err != nil {
+		return RepoStats{}, err
+	}
 	ms.applyOverridesToScanRun(sr, flags)
 
 	if len(paths) == 0 {
@@ -78,17 +112,17 @@ func runUpdateCollecting(ctx context.Context, ms *MetaStore, sr *ScanRun, flags 
 // updateFullRepository updates the entire repository: everything goes into
 // the main index, and the cache index is removed.
 func (ms *MetaStore) updateFullRepository(ctx context.Context, sr *ScanRun, collector *changeCollector) (RepoStats, error) {
-	// Compare against main+cache so unchanged files are not re-hashed. An
-	// unloadable main falls back to an empty base; the cache is optional.
+	// The cache only supplies hashes; one that does not load supplies none.
+	cache, _ := ms.loadCacheIndex()
+	// An unloadable main falls back to an empty base.
 	left, err := ms.mainIterator(ctx, "existing")
 	if err != nil {
 		left = NewBinaryEntrySkiplistIterator(ctx, nil, "empty")
 	}
-	left, _ = ms.overlayCache(ctx, left, "existing")
 
 	// Pipeline: comparison → hash → reorder → write, with atomic rename on
 	// success. A retained index returns early too, keeping cache.idx.
-	totals, err := ms.performPipelineScan(ctx, sr, []string{}, left, collector)
+	totals, err := ms.performPipelineScan(ctx, sr, nil, left, cache, collector)
 	if err != nil {
 		return RepoStats{}, fmt.Errorf("pipeline scan failed: %w", err)
 	}
@@ -100,31 +134,82 @@ func (ms *MetaStore) updateFullRepository(ctx context.Context, sr *ScanRun, coll
 	return totals, nil
 }
 
-// updateSpecificPaths updates only specified paths: changed entries land in
-// the main index and the cache index is refreshed afterwards.
+// updateSpecificPaths updates only what is inside paths: main.idx keeps its
+// other entries, and so does the cache, which is written again without a scan.
 func (ms *MetaStore) updateSpecificPaths(ctx context.Context, sr *ScanRun, paths []string, collector *changeCollector) (RepoStats, error) {
-	// Compare against main+cache so unchanged files are not re-hashed; the
-	// cache is optional.
+	// Loaded before the scan, as replacing main.idx removes the timestamped
+	// files that belong to the cache.
+	cache, cacheErr := ms.loadCacheIndex()
 	left, err := ms.mainIterator(ctx, "existing")
 	if err != nil {
 		return RepoStats{}, fmt.Errorf("failed to load main index: %w", err)
 	}
-	left, _ = ms.overlayCache(ctx, left, "existing")
 
 	// Pipeline: comparison → hash → reorder → write, with atomic rename on
-	// success. The collector attaches to THIS canonical pass only. A
-	// retained index returns early, skipping the cache refresh.
-	totals, err := ms.performPipelineScan(ctx, sr, paths, left, collector)
+	// success. A retained index returns early, and the cache stays as it is.
+	totals, err := ms.performPipelineScan(ctx, sr, paths, left, cache, collector)
 	if err != nil {
 		return RepoStats{}, fmt.Errorf("update interrupted: %w", err)
 	}
-	// Refresh cache.idx so it reflects the new main index state. The
-	// collector is deliberately NOT passed here — this delta pass would
-	// otherwise re-record the same paths and corrupt the change-set.
-	if err := ms.refreshFsScanCache(ctx, sr); err != nil {
+	if err := ms.writeCacheOutside(ctx, cache, paths); err != nil {
 		return RepoStats{}, fmt.Errorf("failed to update cache: %w", err)
 	}
 
 	_ = ms.checkForOrphanedIndexFiles()
+	if cacheErr != nil {
+		return RepoStats{}, &updateWarningError{
+			Totals: totals,
+			Err:    fmt.Errorf("dropped the unreadable %s; the next status makes it again: %w", ms.CacheFile, cacheErr),
+		}
+	}
 	return totals, nil
+}
+
+// writeCacheOutside replaces cache.idx with the entries of cache that lie
+// outside paths. Inside them main.idx is what the scan just saw, so there is
+// no difference left to keep. On an error the new file is removed, as the next
+// load would lay it over cache.idx. cache may be nil.
+func (ms *MetaStore) writeCacheOutside(ctx context.Context, cache *skiplistWrapper, paths []string) (err error) {
+	serialiser := NewEntrySerialiser()
+	var entries [][]byte
+	it := NewBinaryEntrySkiplistIterator(ctx, cache, "cache")
+	for {
+		entry, err := it.Next()
+		if err != nil {
+			return err
+		}
+		if entry == nil {
+			break
+		}
+		path, err := entry.RelativePath()
+		if err != nil {
+			return fmt.Errorf("failed to get cached path: %w", err)
+		}
+		if insidePaths(paths, path) {
+			continue
+		}
+		data, err := serialiser.Serialise(entry)
+		if err != nil {
+			return fmt.Errorf("failed to serialise cached entry: %w", err)
+		}
+		entries = append(entries, data)
+	}
+
+	tempName := ms.GenerateTimestampedFileName("cache")
+	writer, err := NewTempIndexWriter(ms, tempName)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = os.Remove(tempName)
+		}
+	}()
+	if err := errors.Join(writer.WriteSerialised(entries), writer.Close()); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return promoteCacheIndex(ms, tempName)
 }

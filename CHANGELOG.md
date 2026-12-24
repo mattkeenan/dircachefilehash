@@ -4,6 +4,70 @@ Per-task record of changes to dircachefilehash, maintained through the CWF workf
 
 Pre-CWF history — organised by release version under Keep a Changelog / Semantic Versioning, plus the earlier rejected-design log — is preserved in [`docs/changelog-old.md`](docs/changelog-old.md).
 
+## Task 42: stop update dropping files from mainidx
+
+### Status: Complete (2026-12-24; about 1.3 active hours measured by CwF, estimate 1.2)
+### Impact: `dcfh update` no longer drops files from `main.idx` when it is given a path, or when a file comes back after a `status` recorded it as deleted.
+
+### Changes
+- **`update <path>`**: scans only the path, once. Entries outside it stay in `main.idx` unchanged, and `cache.idx` is carried over without a scan. Changes elsewhere show up with the next `status`.
+- **Files that come back**: a deletion mark in the cache no longer keeps an existing file out of `main.idx`, and is no longer a source for a hash.
+- **`--ignore`**: directories are judged by name and path only. Before, `--max-size` or an age could skip the root and empty `main.idx`.
+- **Paths**: an empty path, or one outside the repository, is refused.
+- **ssh**: one listing of the whole tree instead of two. A reply with names that are out of order, repeated or not valid is refused.
+- **Damaged `cache.idx`**: an update with a path drops it with a warning, instead of failing.
+
+### Notable
+- `dupes` and other readers of the cache know changes outside the path only as the last `status` saw them.
+- A symlink that `--ignore` names is looked up before it is skipped, which can wait on a dead mount. The ignore file is still asked first.
+
+### Retired Backlog Items
+#### Path-scoped update rewrites main.idx with only the in-scope entries
+
+<!-- UID: 57_H_ak7LB-6rfHmTrV5Gw -->
+
+On the baseline (be0aaecb), `dcfh update sub/` writes a `main.idx` that holds only entries under `sub/`. Out-of-scope entries such as `a.txt` are dropped, so the next full status reports them as added. Confirm whether this is intended. If it is a bug, merge the out-of-scope main entries through unchanged. `TestUpdateTotalsMatchStats/path-scoped` and `TestApplyRenameFaultWarns/path-scoped` encode the current behaviour and need updating with the fix.
+
+#### update with paths drops all other files from main.idx
+
+<!-- UID: zQc7v1EjtP1tr2sQwYnEgQ -->
+
+`dcfh update <path>` writes a `main.idx` that holds only the files inside the path. Confirmed with a run on `9306db33`: after `dcfh update in`, `dcfhfind main --print` lists only `in/`, and `dcfh status` shows every other file as untracked. The second pass of the command writes the others to `cache.idx`, so their hashes are kept there or made again. If that pass is interrupted, the hashes that were only in the old `main.idx` are gone.
+
+Cause: the canonical sink (`scanWriteSink.OnLeftOnly` in `pkg/comparison_sink.go`) drops every entry that the scan did not see, and a scan of one path sees only that path. An entry outside the given paths should be copied to the new index.
+
+The "path-scoped" case in `pkg/update_stats_test.go` expects this behaviour and refers to baseline `be0aaecb`, so first decide whether it is intended. The help text says that `update [paths...]` updates the index with the current state, which suggests that it is not.
+
+#### A recreated file is missing from main.idx after update
+
+<!-- UID: IrGqFHnGqMeHZ5NYrPxaNQ -->
+
+`update` leaves a file out of `main.idx` when an earlier `status` recorded it as deleted and it was then created again. Confirmed with a run on `9306db33`:
+
+1. `dcfh update` on a tree that holds `in/a.txt`.
+2. Remove `in/a.txt`, then `dcfh status`. The cache now marks it as deleted.
+3. Create `in/a.txt` again, then `dcfh update`.
+4. `dcfhfind main --print` does not list `in/a.txt`, and `dcfh status` shows it as untracked.
+
+Cause: `scanWriteSink.OnMatch` in `pkg/comparison_sink.go` returns without emitting anything when the old entry is marked as deleted. A match with such an entry should be handled as a new file, like `diffComparisonSink` does. `update` removes `cache.idx` at the end, so a second `update` should add the file; that was not tested.
+
+Second cause, found by reading the code and not yet confirmed with a run: `scanWriteSink.emitHashed` looks up a new file in the old cache without checking whether the entry there is marked as deleted. When a file comes back with unchanged metadata, change time included (an ignore pattern that is added and later removed, or a parent directory that is moved away and back), `status` writes it to the new cache as deleted again.
+
+#### update with a path still scans the whole repository
+
+<!-- UID: QEtUXE192Ozx9Cvy_Vvt0w -->
+
+After `dcfh update <path>` has replaced `main.idx`, `updateSpecificPaths` (`pkg/update.go`) calls `refreshFsScanCache`, which scans the whole repository and hashes every changed file that the cache does not hold. On a large tree the path saves little.
+
+One way out is to remove `cache.idx`, as an update without a path does. That loses the hashes already made for changes outside the path, and `dupes` no longer sees those changes until the next `status`. Another is to carry the cache's entries outside the path over to a new cache without a scan.
+
+A third way, from the design review of Task 42, needs one scan and no cleaning up. Task 42 makes the first pass scan the whole tree too, so both passes see the same files. Swap them: renew `cache.idx` first, then build the new `main.idx` from the old one and the view of cache over main (`mainCacheIterator`), as `OpenRef` does it for `status`. The rule for what a path covers stays the same.
+
+- gains: one scan instead of two, and nothing slow or remote is left to fail after `main.idx` has been replaced
+- costs: changes outside the path are hashed before `main.idx` is replaced, not after. `cache.idx` keeps entries that the new `main.idx` makes superfluous, until the next `status`. A damaged `cache.idx` stops the update
+
+Decided on 2026-12-24: Task 42 does this itself, by the second way above. An update with a path scans only the path, and carries the cache's entries outside it over without a scan. The third way is dropped. Retire this entry with Task 42.
+
 ## Task 41: remove javascript actions from ci
 
 ### Status: Complete (2026-12-24; about 1.3 active hours measured by CwF, estimate 1.4)

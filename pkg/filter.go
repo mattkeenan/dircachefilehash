@@ -1,6 +1,7 @@
 package dircachefilehash
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -539,6 +540,12 @@ type OrExpression struct{ Left, Right FilterExpr }
 
 func (e *OrExpression) Evaluate(entry FilterEntry, ctx *FilterContext) (bool, error) {
 	ok, err := e.Left.Evaluate(entry, ctx)
+	if errors.Is(err, errScanFilterUnavailable) {
+		// The left side cannot tell during a scan, but the right side may match.
+		if ok, rightErr := e.Right.Evaluate(entry, ctx); ok && rightErr == nil {
+			return true, nil
+		}
+	}
 	if err != nil {
 		return false, err
 	}

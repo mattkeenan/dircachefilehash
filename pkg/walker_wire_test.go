@@ -2,10 +2,14 @@ package dircachefilehash
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+
+	"github.com/mattkeenan/dircachefilehash/pkg/format"
 )
 
 // newInProcessWireRepo spins a RemoteHandler over an io.Pipe pair and
@@ -94,5 +98,71 @@ func TestWireRepoDiffAndApplyAgainstInProcessRemote(t *testing.T) {
 	if len(diff2.Added)+len(diff2.Modified)+len(diff2.Deleted) != 0 {
 		t.Errorf("second Diff should be clean; got added=%v modified=%v deleted=%v",
 			diff2.Added, diff2.Modified, diff2.Deleted)
+	}
+}
+
+// longestName is the length of the longest name that fits into an entry.
+func longestName() int {
+	n := 0
+	for BESizeFromPathLen(n+1) <= format.MaxEntrySize {
+		n++
+	}
+	return n
+}
+
+// Task 42, TC-16.
+func TestCheckScanReply(t *testing.T) {
+	longest := longestName()
+	const utf8Hint = "not valid UTF-8"
+	cases := []struct {
+		name  string
+		paths []string
+		bad   string // the refused entry; unused if ok
+		ok    bool
+	}{
+		{"empty name", []string{""}, "", false},
+		{"root", []string{"."}, ".", false},
+		{"parent", []string{".."}, "..", false},
+		{"above the root", []string{"../x"}, "../x", false},
+		{"absolute", []string{"/x"}, "/x", false},
+		{"parent inside", []string{"c.txt", "in/../c.txt"}, "in/../c.txt", false},
+		{"trailing slash", []string{"in/"}, "in/", false},
+		{"double slash", []string{"a//b"}, "a//b", false},
+		{"NUL byte", []string{"a\x00"}, "a\x00", false},
+		{"too long", []string{strings.Repeat("n", longest+1)}, strings.Repeat("n", longest+1), false},
+		{"repeated", []string{"a", "b", "b"}, "b", false},
+		{"out of order", []string{"b", "a"}, "a", false},
+		{"repeated U+FFFD", []string{"\uFFFD", "\uFFFD"}, "\uFFFD", false},
+
+		{"no files", nil, "", true},
+		{"longest", []string{strings.Repeat("n", longest)}, "", true},
+		{"index order", []string{"in.txt", "in/a.txt"}, "", true},
+		{"like an option", []string{"-delete"}, "", true},
+		{"line break", []string{"a\nb"}, "", true},
+		{"U+FFFD", []string{"\uFFFD"}, "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			files := make([]FileMeta, len(tc.paths))
+			for i, p := range tc.paths {
+				files[i].Path = p
+			}
+			err := checkScanReply(files)
+			if tc.ok {
+				if err != nil {
+					t.Errorf("refused: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("accepted")
+			}
+			if !strings.Contains(err.Error(), fmt.Sprintf("%q", tc.bad)) {
+				t.Errorf("%q does not quote the name", err)
+			}
+			if got, want := strings.Contains(err.Error(), utf8Hint), strings.Contains(tc.bad, "\uFFFD"); got != want {
+				t.Errorf("%q: mentions UTF-8: %v, want %v", err, got, want)
+			}
+		})
 	}
 }

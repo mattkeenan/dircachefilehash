@@ -19,7 +19,7 @@ func TestFilesystemScanIterator_BasicScanning(t *testing.T) {
 	ms := createTestMetaStore(t, tempDir)
 
 	// Create iterator (no hash manager needed - iterator is synchronous)
-	iterator := NewFilesystemScanIterator(context.Background(), ms.scanRun(), []string{tempDir}, "test-unified")
+	iterator := NewFilesystemScanIterator(context.Background(), ms.scanRun(), nil, "test-unified")
 	defer func() { _ = iterator.Close() }()
 
 	var entries []BinaryEntryInterface
@@ -75,7 +75,7 @@ func TestFilesystemScanIterator_EmptyDirectory(t *testing.T) {
 
 	ms := createTestMetaStore(t, tempDir)
 
-	iterator := NewFilesystemScanIterator(context.Background(), ms.scanRun(), []string{tempDir}, "test-empty")
+	iterator := NewFilesystemScanIterator(context.Background(), ms.scanRun(), nil, "test-empty")
 	defer func() { _ = iterator.Close() }()
 
 	// Should have no entries
@@ -121,7 +121,7 @@ func TestFilesystemScanIterator_ClosedIterator(t *testing.T) {
 
 	ms := createTestMetaStore(t, tempDir)
 
-	iterator := NewFilesystemScanIterator(context.Background(), ms.scanRun(), []string{tempDir}, "test-closed")
+	iterator := NewFilesystemScanIterator(context.Background(), ms.scanRun(), nil, "test-closed")
 
 	// Close the iterator immediately
 	_ = iterator.Close()
@@ -148,11 +148,10 @@ func TestFilesystemScanIterator_SpecificPaths(t *testing.T) {
 	ms := createTestMetaStore(t, tempDir)
 
 	// Create specific file to scan
-	testFile := filepath.Join(tempDir, "specific.txt")
-	writeTestFile(t, testFile, "specific content")
+	writeTestFile(t, filepath.Join(tempDir, "specific.txt"), "specific content")
 
 	// Create iterator for specific path
-	iterator := NewFilesystemScanIterator(context.Background(), ms.scanRun(), []string{testFile}, "test-specific")
+	iterator := NewFilesystemScanIterator(context.Background(), ms.scanRun(), []string{"specific.txt"}, "test-specific")
 	defer func() { _ = iterator.Close() }()
 
 	// Should find exactly one entry
@@ -170,11 +169,8 @@ func TestFilesystemScanIterator_SpecificPaths(t *testing.T) {
 		t.Fatalf("Error getting path: %v", err)
 	}
 
-	if !filepath.IsAbs(path) {
-		expectedRelPath := filepath.Join(filepath.Base(tempDir), "specific.txt")
-		if path != expectedRelPath && path != "specific.txt" {
-			t.Logf("Found path: %s (expected: %s or specific.txt)", path, expectedRelPath)
-		}
+	if path != "specific.txt" {
+		t.Errorf("found %q, want specific.txt", path)
 	}
 
 	// Should have no more entries
@@ -196,7 +192,7 @@ func TestFilesystemScanIterator_HashCompletion(t *testing.T) {
 
 	// Create hash manager with multiple workers for concurrent processing
 
-	iterator := NewFilesystemScanIterator(context.Background(), ms.scanRun(), []string{tempDir}, "test-hash")
+	iterator := NewFilesystemScanIterator(context.Background(), ms.scanRun(), nil, "test-hash")
 	defer func() { _ = iterator.Close() }()
 
 	var validHashes, emptyHashes int
@@ -243,7 +239,7 @@ func TestFilesystemScanIterator_ConcurrentAccess(t *testing.T) {
 
 	ms := createTestMetaStore(t, tempDir)
 
-	iterator := NewFilesystemScanIterator(context.Background(), ms.scanRun(), []string{tempDir}, "test-concurrent")
+	iterator := NewFilesystemScanIterator(context.Background(), ms.scanRun(), nil, "test-concurrent")
 	defer func() { _ = iterator.Close() }()
 
 	// Test basic concurrent safety by accessing iterator from main thread
@@ -282,7 +278,7 @@ func TestFilesystemScanIterator_ResourceCleanup(t *testing.T) {
 
 	ms := createTestMetaStore(t, tempDir)
 
-	iterator := NewFilesystemScanIterator(context.Background(), ms.scanRun(), []string{tempDir}, "test-cleanup")
+	iterator := NewFilesystemScanIterator(context.Background(), ms.scanRun(), nil, "test-cleanup")
 
 	// Process some entries
 	for i := 0; i < 3 && iterator.HasNext(); i++ {

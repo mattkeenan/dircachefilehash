@@ -142,19 +142,30 @@ func TestParseHashOutputRejectsNonHex(t *testing.T) {
 	}
 }
 
-func TestBuildFindPipelineQuotesPaths(t *testing.T) {
-	p := buildFindPipeline("/awk ward/root", []string{"a", "b c"})
-	// Must single-quote all three path-derived strings, not interpolate
-	// unescaped.
+func TestBuildFindPipelineQuotesRoot(t *testing.T) {
+	p := buildFindPipeline("/awk ward/root")
 	wantSubs := []string{
 		"cd '/awk ward/root'",
-		"find 'a' 'b c'",
+		"find . -printf",
 		"| LC_ALL=C sort",
-		"-printf '",
 	}
 	for _, s := range wantSubs {
 		if !strings.Contains(p, s) {
 			t.Errorf("pipeline missing %q: %s", s, p)
+		}
+	}
+}
+
+// Task 42, TC-15: find could take a path for an expression, so none reaches
+// it. The runner stands in for the remote, and must not be called.
+func TestShellScanRefusesPaths(t *testing.T) {
+	sc := &shellClient{uri: RepoURI{Path: "/root"}, runner: func(_ context.Context, pipeline string) ([]byte, error) {
+		t.Errorf("the runner was called: %s", pipeline)
+		return nil, nil
+	}}
+	for _, p := range []string{"-delete", "!", "(", "in"} {
+		if _, err := sc.ScanMetadata(t.Context(), ScanRequest{Paths: []string{p}}); err == nil {
+			t.Errorf("a request with path %q was accepted", p)
 		}
 	}
 }

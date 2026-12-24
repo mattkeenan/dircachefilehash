@@ -124,7 +124,7 @@ mode and lifetime:
 | Type | Access | Lifetime |
 |------|--------|----------|
 | **Main** (`main.idx`) | Read-only mmap | Persistent. |
-| **Cache** (`cache.idx`, `cache-{ts}.idx`) | Read-only mmap (post-write) | Persistent; rewritten as a side-effect of `status`. |
+| **Cache** (`cache.idx`, `cache-{ts}.idx`) | Read-only mmap (post-write) | Persistent; rewritten as a side-effect of `status`, and by copying after an `update` with paths. |
 | **Scan** (in v0.7) | Heap-allocated `BEScanEntry` | In-memory only; never hits disk. |
 | **Temp** (`*.tmp.{pid}.idx`) | Write-only via vectorio, no mmap | Created during a write, atomically renamed in place. |
 
@@ -223,6 +223,12 @@ fs-scan side requires hashing files whose metadata changed. Those
 hashes are too expensive to throw away, so they get written to
 `cache.idx`. A subsequent `status` finds the same entries in cache and
 skips re-hashing. The cache is *the* mechanism that makes dcfh fast.
+
+`update` compares the filesystem with `main.idx` alone, too, and takes only
+hashes from the cache: a deletion mark in it never stands in for an entry of
+`main.idx`. An update without paths then removes `cache.idx`. One with paths
+scans nothing outside them, so it writes `cache.idx` again by copying the
+entries outside, and leaves out those inside.
 
 The comment at `pkg/pipeline_status.go:9` says it explicitly: "the
 resulting cache file IS the status." Anyone who edits the status path

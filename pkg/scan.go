@@ -6,124 +6,52 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
 )
 
-// scanPath scans filesystem paths in sorted order and sends them via channel as they're found
+// scanPath walks the repository in path order and sends the files as they are
+// found. paths are clean and relative to the root, and limit the walk to what
+// lies inside them and the directories that lead there; empty means everything.
 func (ms *MetaStore) scanPath(ctx context.Context, sr *ScanRun, paths []string, resultChan chan<- *scannedPath) error {
 	defer VerboseEnter()()
 	defer close(resultChan)
 
-	// If empty paths, scan entire root directory
-	if len(paths) == 0 {
-		// Use "." to represent current directory relative to RootDir
-		paths = []string{"."}
-	}
 	if IsDebugEnabled("scan") {
-		VerboseLog(3, "scanPath: scanning paths %v", paths)
+		VerboseLog(3, "scanPath: scanning %q in %s", paths, ms.RootDir)
 	}
 
 	// Load ignore patterns if not already loaded
 	if err := ms.ignoreManager.LoadIgnorePatterns(); err != nil {
 		return fmt.Errorf("failed to load ignore patterns: %w", err)
 	}
-
-	// Convert to absolute paths and clean them
-	var absPaths []string
-	if IsDebugEnabled("scan") {
-		VerboseLog(3, "scanPath: ms.RootDir = %s", ms.RootDir)
-	}
-	for _, inputPath := range paths {
-		absPath := inputPath
-		if IsDebugEnabled("scan") {
-			VerboseLog(3, "scanPath: processing inputPath = %s, IsAbs = %t", inputPath, filepath.IsAbs(inputPath))
-		}
-		if !filepath.IsAbs(inputPath) {
-			absPath = filepath.Join(ms.RootDir, inputPath)
-			if IsDebugEnabled("scan") {
-				VerboseLog(3, "scanPath: joined to absPath = %s", absPath)
-			}
-		}
-		cleanPath := filepath.Clean(absPath)
-		if IsDebugEnabled("scan") {
-			VerboseLog(3, "scanPath: cleaned to = %s", cleanPath)
-		}
-		absPaths = append(absPaths, cleanPath)
-	}
-
-	// Sort paths and remove redundant ones (subdirectories/subfiles of other paths)
-	dedupedPaths := ms.deduplicatePaths(absPaths)
-	if IsDebugEnabled("scan") {
-		VerboseLog(3, "scanPath: deduplicated paths: %v", dedupedPaths)
-	}
-
-	// Scan each deduplicated path in sorted order, streaming results as found
-	for _, absPath := range dedupedPaths {
-		if IsDebugEnabled("scan") {
-			VerboseLog(3, "scanPath: scanning deduplicated path: %s", absPath)
-		}
-		if err := ms.scanPathRecursive(ctx, sr, absPath, resultChan); err != nil {
-			return fmt.Errorf("failed to scan path %s: %w", absPath, err)
-		}
-	}
-
-	return nil
+	return ms.scanPathRecursive(ctx, sr, paths, resultChan)
 }
 
-// deduplicatePaths sorts paths and removes any that are subdirectories/subfiles of others
-// Example: ["/home/user/docs", "/home/user/docs/file.txt", "/home/user/photos"]
-//
-//	-> ["/home/user/docs", "/home/user/photos"]
-//
-// This optimisation reduces redundant scanning since "/home/user/docs/file.txt"
-// will be found when we scan "/home/user/docs" anyway.
-func (ms *MetaStore) deduplicatePaths(paths []string) []string {
-	if len(paths) <= 1 {
-		return paths
+// enqueueNext queues what to look at in the directory currentPath: everything
+// if it is inside the paths, else only what leads to them. It does not list a
+// directory of the second kind: a listing can fail, and would make the paths
+// look gone.
+func (ms *MetaStore) enqueueNext(pathQueue []string, currentPath, relPath string, paths []string) []string {
+	if insidePaths(paths, relPath) {
+		return ms.enqueueDirChildren(pathQueue, currentPath)
 	}
-
-	// Sort paths - this ensures parent directories come before their children
-	sort.Strings(paths)
-
-	var deduplicated []string
-	for i, path := range paths {
-		isRedundant := false
-
-		// Check if this path is a subdirectory/subfile of any previous path
-		for j := range i {
-			prevPath := paths[j]
-
-			// Check if current path is under the previous path
-			if ms.isPathUnder(path, prevPath) {
-				isRedundant = true
-				break
+	var parts []string
+	for _, p := range paths {
+		rest := p
+		if relPath != "." {
+			var below bool
+			if rest, below = strings.CutPrefix(p, relPath+"/"); !below {
+				continue
 			}
 		}
-
-		if !isRedundant {
-			deduplicated = append(deduplicated, path)
-		}
+		name, _, _ := strings.Cut(rest, "/")
+		parts = append(parts, filepath.Join(currentPath, name))
 	}
-
-	return deduplicated
-}
-
-// isPathUnder checks if childPath is under parentPath
-func (ms *MetaStore) isPathUnder(childPath, parentPath string) bool {
-	// Make sure both paths are clean
-	childPath = filepath.Clean(childPath)
-	parentPath = filepath.Clean(parentPath)
-
-	// If paths are identical, child is not "under" parent
-	if childPath == parentPath {
-		return false
-	}
-
-	// Check if childPath starts with parentPath + separator
-	parentWithSep := parentPath + string(filepath.Separator)
-	return strings.HasPrefix(childPath, parentWithSep)
+	slices.Sort(parts)
+	return ms.insertSorted(pathQueue, slices.Compact(parts))
 }
 
 // shouldIndex determines if a file should be included in the index based on:
@@ -164,16 +92,15 @@ func (ms *MetaStore) shouldIndex(sr *ScanRun, relPath string) bool {
 	return true
 }
 
-// scanPathRecursive recursively scans a path and streams results as they're found
+// scanPathRecursive recursively scans the repository, limited to paths, and
+// streams results as they're found.
 // This provides significant performance benefits:
 // 1. No memory buildup - results are streamed immediately
 // 2. Hwang-Lin comparison can start before scanning is complete
 // 3. Maintains sorted order by processing paths alphabetically
-func (ms *MetaStore) scanPathRecursive(ctx context.Context, sr *ScanRun, rootPath string, resultChan chan<- *scannedPath) error {
-	if IsDebugEnabled("scan") {
-		VerboseLog(3, "scanPathRecursive: starting scan of rootPath: %s", rootPath)
-	}
-	pathQueue := []string{rootPath}
+func (ms *MetaStore) scanPathRecursive(ctx context.Context, sr *ScanRun, paths []string, resultChan chan<- *scannedPath) error {
+	// The root itself is not judged: no filter or symlink rule may skip it.
+	pathQueue := ms.enqueueNext(nil, filepath.Clean(ms.RootDir), ".", paths)
 	metaDir := ms.MetaDir
 
 	for len(pathQueue) > 0 {
@@ -192,20 +119,12 @@ func (ms *MetaStore) scanPathRecursive(ctx context.Context, sr *ScanRun, rootPat
 			continue
 		}
 
-		if info.Mode()&os.ModeSymlink != 0 {
-			resolved, skip := ms.resolveSymlinkForScan(sr, currentPath, info)
-			if skip {
-				continue
-			}
-			info = resolved
-		}
-
 		switch {
 		case info.IsDir():
 			if currentPath == metaDir {
 				continue
 			}
-			pathQueue = ms.enqueueDirChildren(pathQueue, currentPath)
+			pathQueue = ms.enqueueNext(pathQueue, currentPath, relPath, paths)
 		case info.Mode().IsRegular(), info.Mode()&os.ModeSymlink != 0:
 			if currentPath == ms.IndexFile || currentPath == ms.CacheFile {
 				continue
@@ -218,8 +137,9 @@ func (ms *MetaStore) scanPathRecursive(ctx context.Context, sr *ScanRun, rootPat
 }
 
 // statAndFilter lstat's path, computes the relative path, and applies
-// the ignore-manager filter. Returns (info, relPath, true) to
-// process, or a zero (nil, "", false) to skip entirely.
+// the ignore-manager filter, the symlink policy and --ignore. Returns
+// (info, relPath, true) to process, with the target's info for a followed
+// directory symlink, or a zero (nil, "", false) to skip entirely.
 func (ms *MetaStore) statAndFilter(sr *ScanRun, currentPath string) (os.FileInfo, string, bool) {
 	info, err := os.Lstat(currentPath)
 	if err != nil {
@@ -232,7 +152,19 @@ func (ms *MetaStore) statAndFilter(sr *ScanRun, currentPath string) (os.FileInfo
 	if ms.ignoreManager.ShouldIgnore(relPath) {
 		return nil, "", false
 	}
-	if sr.scanIgnoreDrops(relPath, info, "statAndFilter") {
+	if info.Mode()&os.ModeSymlink != 0 {
+		var skip bool
+		if info, skip = ms.resolveSymlinkForScan(sr, currentPath, info); skip {
+			return nil, "", false
+		}
+	}
+	// The size or age of a directory says nothing about the files in it, so
+	// --ignore judges a directory, or a link to one, by its name and path only.
+	filterInfo := info
+	if info.IsDir() {
+		filterInfo = nil
+	}
+	if sr.scanIgnoreDrops(relPath, filterInfo, "statAndFilter") {
 		return nil, "", false
 	}
 	return info, relPath, true

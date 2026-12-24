@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/mattkeenan/dircachefilehash/pkg/format"
 )
 
 // wireSession owns a lazily-dialled WireDriver for audit-mode repos.
@@ -87,14 +90,17 @@ func (s *wireSession) Close() error {
 // sorted []FileMeta response into the existing scannedPath channel so
 // the downstream Hwang-Lin pipeline is unaware of the wire layer.
 //
-// The session is per-Repo (held by wireRepo); per-call params (paths,
-// symlinks mode, ignore lines) come from sr at Walk time. RawLines is
-// reachable via sr.Store.ignoreManager.
+// The session is per-Repo (held by wireRepo); per-call params (symlinks mode,
+// ignore lines) come from sr at Walk time. RawLines is reachable via
+// sr.Store.ignoreManager.
 type wireWalker struct {
 	sess *wireSession
 }
 
-func (w *wireWalker) Walk(ctx context.Context, paths []string, sr *ScanRun, resultChan chan<- *scannedPath) error {
+// Walk asks for the whole tree whatever the paths, and the comparison takes
+// from it what lies inside them: dcfh remote fails on a path that does not
+// exist, which an update of a removed directory needs.
+func (w *wireWalker) Walk(ctx context.Context, _ []string, sr *ScanRun, resultChan chan<- *scannedPath) error {
 	defer close(resultChan)
 
 	client, err := w.sess.Client(ctx)
@@ -104,11 +110,13 @@ func (w *wireWalker) Walk(ctx context.Context, paths []string, sr *ScanRun, resu
 
 	ignores := sr.Store.ignoreManager.RawLines()
 	resp, err := client.ScanMetadata(ctx, ScanRequest{
-		Paths:    paths,
 		Symlinks: sr.SymlinkMode,
 		Ignores:  ignores,
 	})
 	if err != nil {
+		return err
+	}
+	if err := checkScanReply(resp.Files); err != nil {
 		return err
 	}
 
@@ -123,6 +131,36 @@ func (w *wireWalker) Walk(ctx context.Context, paths []string, sr *ScanRun, resu
 }
 
 func (w *wireWalker) Close() error { return nil }
+
+// checkScanReply refuses a reply that main.idx could not hold: every name must
+// be a clean path below the root that fits into an entry, and come after the
+// one before.
+func checkScanReply(files []FileMeta) error {
+	prev := ""
+	for _, f := range files {
+		name := f.Path
+		var wrong string
+		switch {
+		case !filepath.IsLocal(name) || filepath.Clean(name) != name || name == ".":
+			wrong = "not a clean path below the root"
+		case strings.ContainsRune(name, 0):
+			wrong = "holds a NUL byte"
+		case BESizeFromPathLen(len(name)) > format.MaxEntrySize:
+			wrong = "too long for an index entry"
+		case name <= prev:
+			wrong = "repeated or out of order"
+		default:
+			prev = name
+			continue
+		}
+		hint := ""
+		if strings.Contains(name, "\uFFFD") {
+			hint = " (the remote tree may hold names that are not valid UTF-8; ssh+shell:// can read them)"
+		}
+		return fmt.Errorf("bad scan reply from the remote side: entry %q: %s%s", name, wrong, hint)
+	}
+	return nil
+}
 
 // wireHasher hashes one file per call via a HashFiles wire round trip.
 // TODO: batch HashFiles requests — every hash-pool worker currently

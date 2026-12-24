@@ -1,8 +1,6 @@
 package dircachefilehash
 
 import (
-	"context"
-	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -143,28 +141,6 @@ func (sw *skiplistWrapper) ForEachContext(context string, callback func(*binaryE
 		}
 		return true // Continue iteration
 	})
-}
-
-// ForEachRef iterates through binaryEntryRef instances directly
-// This is useful for BinaryEntryInterface implementations that need the ref
-// ctx allows graceful interruption during iteration
-func (sw *skiplistWrapper) ForEachRef(ctx context.Context, callback func(binaryEntryRef, string) bool) error {
-	for current := sw.skiplist.First(); current != nil; current = current.Next() {
-		// Check for shutdown signal before processing each entry
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("iteration interrupted: %w", ctx.Err())
-		default:
-			// Continue processing
-		}
-
-		context := current.Context()
-		ref := current.Item()
-		if !callback(*ref, context) {
-			break
-		}
-	}
-	return nil
 }
 
 // Merge merges another skiplist into this skiplist

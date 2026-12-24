@@ -16,13 +16,17 @@ import (
 //	Stage 3 (Reorder)  → reassembles entries in path-sorted order
 //	Stage 4 (Write)    → serialises entries and writes to temp index file
 //
+// paths limits both the scan and what the comparison takes from it, so one
+// argument feeds the two: a limited scan next to a sink that knows no paths
+// would drop everything outside them. cache supplies hashes, and may be nil.
+//
 // It returns the totals of the entries written to tempPath; the caller
 // (performPipelineScan) promotes or discards the temp file.
 // collector, when non-nil, records op-classified changed paths during
 // the comparison stage for the post-run interactive-tree view. It is
 // safe without a lock: only the single comparison goroutine writes it,
 // and the caller reads it only after wg.Wait() returns.
-func runUpdatePipeline(ctx context.Context, ms *MetaStore, sr *ScanRun, leftIter, rightIter BinaryEntryIterator, tempPath string, collector *changeCollector) (RepoStats, error) {
+func runUpdatePipeline(ctx context.Context, ms *MetaStore, sr *ScanRun, leftIter BinaryEntryIterator, paths []string, cache *skiplistWrapper, tempPath string, collector *changeCollector) (RepoStats, error) {
 	// Channel buffer size: absorbs burst between stages without excessive memory
 	const bufSize = 100
 
@@ -55,8 +59,10 @@ func runUpdatePipeline(ctx context.Context, ms *MetaStore, sr *ScanRun, leftIter
 	// --- Stage 1: Compare (runs in this goroutine via hwangLin) ---
 	// We run comparison in a goroutine so the other stages can start concurrently.
 	wg.Go(func() {
-		sink := newScanWriteSink(ctx, rb, nil, scanWriteCanonical, hashCh, bypassCh, collector)
+		sink := newScanWriteSink(ctx, rb, cache, scanWriteCanonical, hashCh, bypassCh, collector)
+		sink.paths = paths
 		adapter := newSinkCallbackAdapter(sink)
+		rightIter := NewFilesystemScanIterator(ctx, sr, paths, "scan")
 		err := hwangLin(leftIter, rightIter, adapter, ctx)
 		if err != nil {
 			// If the error is from context cancellation, don't double-report
@@ -206,21 +212,17 @@ func runWriteStage(ctx context.Context, ms *MetaStore, tempPath string, retiredC
 	}
 }
 
-// indexRetainedError reports a complete new main index that could not
-// be renamed over main.idx. The update itself succeeded (Task 23 FR3
-// carve-out), so callers treat it as a warning; Totals describe the
-// retained file, which is kept at TempPath for recovery.
-type indexRetainedError struct {
-	TempPath string
-	Totals   RepoStats
-	Err      error
+// updateWarningError reports something the user should know about an update
+// that succeeded, so callers treat it as a warning. Totals describe the new
+// main index.
+type updateWarningError struct {
+	Totals RepoStats
+	Err    error
 }
 
-func (e *indexRetainedError) Error() string {
-	return fmt.Sprintf("main.idx not replaced; new index retained at %s: %v", e.TempPath, e.Err)
-}
+func (e *updateWarningError) Error() string { return e.Err.Error() }
 
-func (e *indexRetainedError) Unwrap() error { return e.Err }
+func (e *updateWarningError) Unwrap() error { return e.Err }
 
 // discardMainIndexTemp removes an incomplete main-index temp file after a
 // failed or cancelled run.
@@ -236,8 +238,10 @@ func discardMainIndexTemp(tempName string) {
 }
 
 // promoteMainIndex atomically renames a complete temp index into
-// main.idx. A failed rename returns *indexRetainedError carrying totals;
-// a temp that has vanished is a plain error, as there is nothing to keep.
+// main.idx. A failed rename returns *updateWarningError carrying totals: the
+// update itself succeeded (Task 23 FR3 carve-out), and the new index is kept
+// for recovery. A temp that has vanished is a plain error, as there is
+// nothing to keep.
 func promoteMainIndex(ms *MetaStore, tempName string, totals RepoStats) error {
 	stat, err := os.Stat(tempName)
 	if err != nil {
@@ -247,7 +251,10 @@ func promoteMainIndex(ms *MetaStore, tempName string, totals RepoStats) error {
 		VerboseLog(3, "[PIPELINE] Renaming %s (%d bytes) -> %s", tempName, stat.Size(), ms.IndexFile)
 	}
 	if renameErr := fsRename(tempName, ms.IndexFile); renameErr != nil {
-		return &indexRetainedError{TempPath: tempName, Totals: totals, Err: renameErr}
+		return &updateWarningError{
+			Totals: totals,
+			Err:    fmt.Errorf("main.idx not replaced; new index retained at %s: %w", tempName, renameErr),
+		}
 	}
 	if cleanupErr := ms.CleanupTimestampedCacheFiles(); cleanupErr != nil && IsDebugEnabled("scan") {
 		fmt.Fprintf(os.Stderr, "[PIPELINE] Warning: failed to cleanup timestamped cache files: %v\n", cleanupErr)
@@ -258,13 +265,13 @@ func promoteMainIndex(ms *MetaStore, tempName string, totals RepoStats) error {
 // performPipelineScan runs the four-stage update pipeline (compare → hash →
 // reorder → write), promotes the resulting temp index to main.idx, and
 // returns the totals of the entries written. On any error the totals are
-// zero; a retained index carries them in *indexRetainedError.
+// zero; a retained index carries them in *updateWarningError.
 //
 // The "only one scan at a time" guard (scanMutex / scanInProgress /
 // lastScanError) used to live here. It is now owned by the Repo impl
 // and acquired around the verb call (see localRepo.Apply); this
 // function performs the work, the caller serialises the calls.
-func (ms *MetaStore) performPipelineScan(ctx context.Context, sr *ScanRun, paths []string, left BinaryEntryIterator, collector *changeCollector) (RepoStats, error) {
+func (ms *MetaStore) performPipelineScan(ctx context.Context, sr *ScanRun, paths []string, left BinaryEntryIterator, cache *skiplistWrapper, collector *changeCollector) (RepoStats, error) {
 	defer VerboseEnter()()
 
 	// Generate timestamped main index filename
@@ -277,10 +284,8 @@ func (ms *MetaStore) performPipelineScan(ctx context.Context, sr *ScanRun, paths
 		}
 	}()
 
-	scanIterator := NewFilesystemScanIterator(ctx, sr, paths, "scan")
-
 	// Run the pipeline
-	totals, err := runUpdatePipeline(ctx, ms, sr, left, scanIterator, tempMainIndexFileName, collector)
+	totals, err := runUpdatePipeline(ctx, ms, sr, left, paths, cache, tempMainIndexFileName, collector)
 	if err != nil {
 		return RepoStats{}, err
 	}

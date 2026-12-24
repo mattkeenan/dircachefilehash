@@ -212,12 +212,8 @@ func referenceUpdate(ctx context.Context, ms *MetaStore, paths []string, c *chan
 		}
 		sl = NewSkiplistWrapper(16, "empty")
 	}
-	if cache, err := ms.loadCacheIndex(); err == nil && !cache.IsEmpty() {
-		if err := sl.Merge(cache, MergeTheirs); err != nil {
-			return RepoStats{}, err
-		}
-	}
-	return ms.performPipelineScan(ctx, ms.scanRun(), paths, NewBinaryEntrySkiplistIterator(ctx, sl, "existing"), c)
+	cache, _ := ms.loadCacheIndex()
+	return ms.performPipelineScan(ctx, ms.scanRun(), paths, NewBinaryEntrySkiplistIterator(ctx, sl, "existing"), cache, c)
 }
 
 func referenceRefresh(ctx context.Context, ms *MetaStore) error {
@@ -295,7 +291,7 @@ func TestStreamingUpdateMatchesSkiplist(t *testing.T) {
 					return o
 				}
 				got := run(func(ms *MetaStore, c *changeCollector) (RepoStats, error) {
-					// Update pass only: the reference has no refresh pass.
+					// The pipeline only: the reference does not write the cache.
 					left, err := ms.mainIterator(ctx, "existing")
 					if err != nil {
 						if len(paths) > 0 {
@@ -303,8 +299,8 @@ func TestStreamingUpdateMatchesSkiplist(t *testing.T) {
 						}
 						left = NewBinaryEntrySkiplistIterator(ctx, nil, "empty")
 					}
-					left, _ = ms.overlayCache(ctx, left, "existing")
-					return ms.performPipelineScan(ctx, ms.scanRun(), paths, left, c)
+					cache, _ := ms.loadCacheIndex()
+					return ms.performPipelineScan(ctx, ms.scanRun(), paths, left, cache, c)
 				})
 				want := run(func(ms *MetaStore, c *changeCollector) (RepoStats, error) {
 					return referenceUpdate(ctx, ms, paths, c)
@@ -322,7 +318,7 @@ func TestStreamingUpdateMatchesSkiplist(t *testing.T) {
 					t.Error("main.idx entry region differs from reference")
 				}
 
-				// The full verb (with the path-scoped refresh pass) must succeed.
+				// The full verb (which writes the cache too) must succeed.
 				restoreMeta(t, meta, snap)
 				withMS(t, root, func(ms *MetaStore) {
 					if _, err := runUpdateCollecting(ctx, ms, ms.scanRun(), map[string]string{}, nil, paths...); err != nil {
@@ -500,14 +496,13 @@ func TestCorruptMainIndex(t *testing.T) {
 				coll := newCollector()
 				stats, err := runUpdateCollecting(ctx, ms, ms.scanRun(), nil, coll)
 				if err != nil {
-					t.Fatalf("full update must fall back to empty main + cache: %v", err)
+					t.Fatalf("full update must fall back to an empty main: %v", err)
 				}
-				// Everything is new against an empty base, except c.txt,
-				// which the cache supplies.
+				// Everything is new against an empty base.
 				if want := (RepoStats{3, 20}); stats != want {
 					t.Errorf("stats %+v, want %+v", stats, want)
 				}
-				if !slices.Equal(cloneCollector(coll).added, []string{"a.txt", "sub/b.txt"}) {
+				if !slices.Equal(cloneCollector(coll).added, []string{"a.txt", "c.txt", "sub/b.txt"}) {
 					t.Errorf("added %v", coll.added)
 				}
 				noTemps(t, ms)
@@ -531,10 +526,19 @@ func TestCorruptCacheIndex(t *testing.T) {
 			for _, paths := range [][]string{nil, {"sub"}} {
 				restoreMeta(t, meta, snap)
 				withMS(t, root, func(ms *MetaStore) {
-					if _, err := runUpdateCollecting(ctx, ms, ms.scanRun(), nil, nil, paths...); err != nil &&
-						!strings.Contains(err.Error(), "failed to update cache") {
-						t.Errorf("update %v must ignore a corrupt cache.idx: %v", paths, err)
+					_, err := runUpdateCollecting(ctx, ms, ms.scanRun(), nil, nil, paths...)
+					want := []string{"a.txt", "sub/b.txt"}
+					if paths == nil {
+						if err != nil {
+							t.Errorf("update must ignore a corrupt cache.idx: %v", err)
+						}
+					} else {
+						want = want[1:] // main.idx is empty before
+						if _, ok := errors.AsType[*updateWarningError](err); !ok {
+							t.Errorf("update %v: error %v, want a warning", paths, err)
+						}
 					}
+					checkIndex(t, root, ms.IndexFile, want)
 				})
 			}
 

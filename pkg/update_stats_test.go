@@ -59,12 +59,11 @@ func TestUpdateTotalsMatchStats(t *testing.T) {
 				t.Fatalf("refresh cache: %v", err)
 			}
 		}, nil, RepoStats{2, 6}},
-		// Baseline (be0aaecb) keeps only the in-scope entries in main.idx
-		// after a path-scoped update, so a.txt is not counted.
+		// a.txt is outside the path, and keeps its entry.
 		{"path-scoped", func(t *testing.T, ms *MetaStore) {
 			seed(t, ms)
 			writeFile(t, ms.RootDir, "sub/b.txt", "bbbbbbbbbb")
-		}, []string{"sub"}, RepoStats{2, 16}},
+		}, []string{"sub"}, RepoStats{3, 18}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -101,7 +100,8 @@ func TestApplyRenameFaultWarns(t *testing.T) {
 	}{
 		// a.txt (6) + rewritten sub/b.txt (7) + new c.txt (8).
 		{"full", nil, RepoStats{3, 21}},
-		// Path-scoped keeps only in-scope entries: sub/b.txt as rewritten.
+		// Only sub/b.txt as rewritten: main.idx is empty, and a.txt is only in
+		// the cache.
 		{"path-scoped", []string{"sub"}, RepoStats{1, 7}},
 	}
 	for _, tc := range cases {
@@ -160,7 +160,7 @@ func TestApplyVanishedTempFails(t *testing.T) {
 	if err == nil {
 		t.Fatal("vanished temp must fail the update")
 	}
-	if _, ok := errors.AsType[*indexRetainedError](err); ok {
+	if _, ok := errors.AsType[*updateWarningError](err); ok {
 		t.Errorf("vanished temp must be a hard error, not a retained index: %v", err)
 	}
 

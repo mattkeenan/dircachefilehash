@@ -12,6 +12,11 @@ import "context"
 // normally or due to context cancellation; streaming errors are reported
 // by closing the channel and returning from Walk.
 //
+// paths limits the walk to what lies inside them; empty means everything. They
+// must be clean and relative to the root, as normaliseUpdatePaths makes them:
+// others are not checked, and can loop or leave the root. A walker may send
+// more than was asked for, never less, so the consumer has to select.
+//
 // sr carries the per-call instruments and scratch state (symlink mode,
 // scan-time --ignore predicate, etc.). Walkers read what they need
 // from sr; the per-repo identity lives in sr.Store.

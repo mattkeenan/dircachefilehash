@@ -24,7 +24,8 @@ type FilesystemScanIterator struct {
 }
 
 // NewFilesystemScanIterator creates a new iterator that scans
-// the specified paths using BinaryEntryInterface. sr carries the
+// paths using BinaryEntryInterface. What paths must look like, and that more
+// than them can come back, is described at Walker. sr carries the
 // walker, ignore predicate, and territory back-reference (sr.Store).
 func NewFilesystemScanIterator(ctx context.Context, sr *ScanRun, paths []string, name string) *FilesystemScanIterator {
 	if sr == nil || sr.Store == nil {

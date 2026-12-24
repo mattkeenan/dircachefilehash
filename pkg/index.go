@@ -1049,10 +1049,9 @@ func (ms *MetaStore) validateEntryChaining(entry *binaryEntry, offset int, entry
 			entry.Size, minSize, offset, entryIndex)
 	}
 
-	maxReasonableSize := uint32(4096) // Reasonable maximum for path + padding
-	if entry.Size > maxReasonableSize {
+	if entry.Size > format.MaxEntrySize {
 		return fmt.Errorf("entry size %d unreasonably large (maximum %d) at offset %d (entry index %d)",
-			entry.Size, maxReasonableSize, offset, entryIndex)
+			entry.Size, format.MaxEntrySize, offset, entryIndex)
 	}
 
 	// Validate that the entry doesn't extend beyond available data

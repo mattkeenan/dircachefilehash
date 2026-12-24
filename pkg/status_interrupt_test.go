@@ -95,52 +95,6 @@ func TestInterruptedStatusKeepsHashes(t *testing.T) {
 	}
 }
 
-// TC-13: an update with paths that is interrupted while it refreshes the
-// cache has replaced main.idx, and the next status puts the rest right.
-func TestPathUpdateInterruptedInRefresh(t *testing.T) {
-	root := t.TempDir()
-	writeFile(t, root, "d/a.txt", "alpha")
-	writeFile(t, root, "out.txt", "outside")
-	mustUpdate(t, root)
-	writeFile(t, root, "d/b.txt", "bravo")
-	meta := NewMetaStore(root, root).MetaDir
-	snap := snapMeta(t, meta)
-
-	update := func(ctx context.Context) (err error) {
-		withMS(t, root, func(ms *MetaStore) {
-			_, err = runUpdateCollecting(ctx, ms, ms.scanRun(), nil, nil, "d")
-		})
-		return err
-	}
-	if err := update(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	wantRes, wantCache := statusOf(t, root)
-
-	restoreMeta(t, meta, snap)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	// The first pass leaves out.txt alone, so its hash marks the second.
-	withHashPreReadHook(t, func(rel string) {
-		if rel == "out.txt" {
-			cancel()
-		}
-	})
-	if err := update(ctx); !errors.Is(err, context.Canceled) {
-		t.Fatalf("error %v, want context.Canceled", err)
-	}
-	withMS(t, root, func(ms *MetaStore) {
-		checkIndex(t, root, ms.IndexFile, []string{"d/a.txt", "d/b.txt"})
-	})
-	gotRes, gotCache := statusOf(t, root)
-	if !reflect.DeepEqual(gotRes, wantRes) {
-		t.Errorf("status %+v, without the interrupt %+v", gotRes, wantRes)
-	}
-	if gotCache != wantCache {
-		t.Error("cache.idx differs from a run without the interrupt")
-	}
-}
-
 // TC-21: when the walk fails, status fails too, and what it keeps does not
 // call the files that the walk never reached deleted.
 func TestStatusFailedWalk(t *testing.T) {

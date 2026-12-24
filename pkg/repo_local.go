@@ -312,7 +312,7 @@ func (r *repoCore) Apply(ctx context.Context, req ApplyRequest) (*UpdateResult, 
 	// via Stats() here was the whole fresh-update RSS peak (Task 33).
 	totals, err := runUpdateCollecting(ctx, r.ms, r.scanRun(), flags, collector, req.Paths...)
 	var warnings []string
-	if re := (*indexRetainedError)(nil); errors.As(err, &re) {
+	if re := (*updateWarningError)(nil); errors.As(err, &re) {
 		totals, warnings, err = re.Totals, []string{re.Error()}, nil
 	}
 	if err != nil {

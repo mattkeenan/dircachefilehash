@@ -63,7 +63,7 @@ func TranscodeLegacyIndex(legacyData []byte) ([]byte, error) {
 		if size < uint32(lay.minSize) { //nolint:gosec // G115: struct size, bounded non-negative
 			return nil, fmt.Errorf("transcode: entry %d size %d below legacy minimum %d", i, size, lay.minSize)
 		}
-		if size > 4096 {
+		if size > MaxEntrySize {
 			return nil, fmt.Errorf("transcode: entry %d size %d unreasonably large", i, size)
 		}
 		if offset+int(size) > len(entryRegion) {
@@ -105,7 +105,7 @@ func transcodeEntry(src []byte, lay entryLayout) []byte {
 	v4Size := BESizeFromPathLen(pathLen)
 	out := make([]byte, v4Size)
 	dst := (*Entry)(unsafe.Pointer(&out[0]))
-	dst.Size = RecordSize(v4Size) //nolint:gosec // G115: v4Size = BESizeFromPathLen(pathLen); pathLen bounded by the validated legacy entry Size (≤ 4096)
+	dst.Size = RecordSize(v4Size) //nolint:gosec // G115: v4Size = BESizeFromPathLen(pathLen); pathLen bounded by the validated legacy entry Size (≤ MaxEntrySize)
 	dst.CTimeWall = *(*WallTime)(unsafe.Pointer(&src[lay.cTimeWall]))
 	dst.MTimeWall = *(*WallTime)(unsafe.Pointer(&src[lay.mTimeWall]))
 	dst.Dev = DevID(*(*uint32)(unsafe.Pointer(&src[lay.dev]))) // uint32 → uint64 (the widen)

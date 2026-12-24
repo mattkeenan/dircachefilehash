@@ -15,6 +15,10 @@ var (
 	_ = [1]struct{}{}[unsafe.Sizeof(Entry{}.Path)-8]
 )
 
+// MaxEntrySize is the largest Entry.Size, path and padding included, that a
+// reader accepts.
+const MaxEntrySize = 4096
+
 // Entry represents a file entry in mmap'd memory (zero-copy).
 // All fields are in host byte order for direct access.
 // Time fields use the custom wall-time encoding (see core time_encoding.go).
@@ -85,7 +89,7 @@ func (be *Entry) validateLayout() {
 	}
 
 	// Verify size is reasonable
-	if be.Size < uint32(unsafe.Sizeof(*be)) || be.Size > 4096 {
+	if be.Size < uint32(unsafe.Sizeof(*be)) || be.Size > MaxEntrySize {
 		panic(fmt.Sprintf("Entry size %d is unreasonable", be.Size))
 	}
 }
@@ -133,7 +137,7 @@ func (be *Entry) RelativePath() string {
 // (Sizeof(Entry), per the EntrySerialiser writer) has a single owner — previously
 // this duplicated the offset math and started 12 bytes early at &be.Path[0]
 // (task 24). Safe only because the sole caller, ValidateEntry, guards
-// Size ∈ [minSize, 4096] — a strict subset of RelativePath's [minEntrySize, 65535]
+// Size ∈ [minSize, MaxEntrySize] — a strict subset of RelativePath's [minEntrySize, 65535]
 // panic guard. Audit any new caller added outside those guards.
 func (be *Entry) calculatePathLength() int {
 	return len(be.RelativePath())
@@ -160,8 +164,8 @@ func (be *Entry) ValidateEntry() error {
 		return fmt.Errorf("entry size %d too small, minimum %d", be.Size, minSize)
 	}
 
-	if be.Size > 4096 { // Reasonable maximum
-		return fmt.Errorf("entry size %d too large, maximum 4096", be.Size)
+	if be.Size > MaxEntrySize {
+		return fmt.Errorf("entry size %d too large, maximum %d", be.Size, MaxEntrySize)
 	}
 
 	// Validate path length
