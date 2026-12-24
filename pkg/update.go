@@ -167,7 +167,8 @@ func (ms *MetaStore) updateSpecificPaths(ctx context.Context, sr *ScanRun, paths
 
 // writeCacheOutside replaces cache.idx with the entries of cache that lie
 // outside paths. Inside them main.idx is what the scan just saw, so there is
-// no difference left to keep. On an error the new file is removed, as the next
+// no difference left to keep; where the scan could not look, the next status
+// that can finds it again. On an error the new file is removed, as the next
 // load would lay it over cache.idx. cache may be nil.
 func (ms *MetaStore) writeCacheOutside(ctx context.Context, cache *skiplistWrapper, paths []string) (err error) {
 	serialiser := NewEntrySerialiser()

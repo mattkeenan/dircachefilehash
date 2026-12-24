@@ -42,6 +42,13 @@ An ignored file is dropped from the main index if it is inside the
 paths, or if there are none. Once it is no longer ignored,
 ` + "`dcfh status`" + ` reports it as added.
 
+What cannot be read, such as a directory of another user, keeps its
+entries in the main index, and update prints a warning for each such
+place; the exit code stays 0. Name the place in .dcfh/ignore to drop its
+entries and the warning. If the root of the repository cannot be read,
+update fails and changes nothing. The empty mount point of a disk that
+is not mounted can be read, so the files of the disk count as deleted.
+
 --interactive-tree opens a gdu-style full-screen tree of the change
 after the run, for ad-hoc browsing. It is TTY-only: ignored with
 --json or when stdout is piped. The viewer is read-only.
@@ -114,9 +121,7 @@ recovery (remove it by hand once recovered); the exit code stays 0.`,
 			return fmt.Errorf("failed to update index: %w", err)
 		}
 
-		if !renderUpdateResult(os.Stdout, os.Stderr, format, repoRoot, paths, result, time.Since(start)) {
-			showTree = false
-		}
+		renderUpdateResult(os.Stdout, os.Stderr, format, repoRoot, paths, result, time.Since(start))
 
 		// Post-run interactive tree (TTY-only). The change labels come
 		// from the enriched UpdateResult (design KD3) — the pre-update
@@ -128,13 +133,14 @@ recovery (remove it by hand once recovered); the exit code stays 0.`,
 			Deleted:      result.Deleted,
 			DeletedSizes: result.DeletedSizes,
 		}, showTree)
+		printWarnings(os.Stderr, format, result.Warnings)
 		return nil
 	},
 }
 
-// renderUpdateResult prints the outcome of an update. It returns false
-// when there are warnings: the tree would cover them.
-func renderUpdateResult(stdout, stderr io.Writer, format OutputFormat, repoRoot string, paths []string, result *dcfh.UpdateResult, elapsed time.Duration) (showTree bool) {
+// renderUpdateResult prints the outcome of an update, with its warnings only
+// in JSON output. For the others see printWarnings.
+func renderUpdateResult(stdout, stderr io.Writer, format OutputFormat, repoRoot string, paths []string, result *dcfh.UpdateResult, elapsed time.Duration) {
 	if format == OutputJSON {
 		message := "Successfully updated index"
 		if len(result.Warnings) > 0 {
@@ -151,9 +157,6 @@ func renderUpdateResult(stdout, stderr io.Writer, format OutputFormat, repoRoot 
 			Warnings:     result.Warnings,
 		})
 	} else {
-		for _, w := range result.Warnings {
-			_, _ = fmt.Fprintf(stderr, "Warning: %s\n", dcfh.SanitiseLabel(w))
-		}
 		if len(paths) > 0 {
 			_, _ = fmt.Fprintf(stdout, "Updated %d specified paths\n", len(paths))
 		} else {
@@ -164,7 +167,6 @@ func renderUpdateResult(stdout, stderr io.Writer, format OutputFormat, repoRoot 
 			_, _ = fmt.Fprintf(stdout, "✓ Indexed %d files, total size: %d bytes\n", result.FileCount, result.TotalSize)
 		}
 	}
-	return len(result.Warnings) == 0
 }
 
 func init() {

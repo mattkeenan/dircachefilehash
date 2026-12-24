@@ -15,7 +15,11 @@ import "context"
 // paths limits the walk to what lies inside them; empty means everything. They
 // must be clean and relative to the root, as normaliseUpdatePaths makes them:
 // others are not checked, and can loop or leave the root. A walker may send
-// more than was asked for, never less, so the consumer has to select.
+// more than was asked for, so the consumer has to select. The consumer takes a
+// path that is missing for deleted, which is right for what the ignore and
+// symlink rules leave out. Where the walker could not look, it has to add the
+// place to sr.unread, before it closes resultChan or sends any path that sorts
+// after something the place covers.
 //
 // sr carries the per-call instruments and scratch state (symlink mode,
 // scan-time --ignore predicate, etc.). Walkers read what they need

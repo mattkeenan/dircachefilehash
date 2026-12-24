@@ -15,39 +15,29 @@ func TestRenderUpdateResult(t *testing.T) {
 	clean := &dcfh.UpdateResult{FileCount: 3, TotalSize: 21}
 	warned := &dcfh.UpdateResult{FileCount: 3, TotalSize: 21, Warnings: []string{warning}}
 
-	render := func(format OutputFormat, res *dcfh.UpdateResult) (string, string, bool) {
+	render := func(format OutputFormat, res *dcfh.UpdateResult) (string, string) {
 		var stdout, stderr bytes.Buffer
-		show := renderUpdateResult(&stdout, &stderr, format, "/r", nil, res, 1500*time.Millisecond)
-		return stdout.String(), stderr.String(), show
+		renderUpdateResult(&stdout, &stderr, format, "/r", nil, res, 1500*time.Millisecond)
+		return stdout.String(), stderr.String()
 	}
 
-	t.Run("human/clean", func(t *testing.T) {
-		out, errOut, show := render(OutputHuman, clean)
-		if out != "Updated index\n" || errOut != "" || !show {
-			t.Errorf("got stdout %q stderr %q showTree %v", out, errOut, show)
-		}
-	})
-	t.Run("human/warning", func(t *testing.T) {
-		out, errOut, show := render(OutputHuman, warned)
-		want := "Warning: " + dcfh.SanitiseLabel(warning) + "\n"
-		if errOut != want || out != "Updated index\n" || show {
-			t.Errorf("got stdout %q stderr %q showTree %v", out, errOut, show)
-		}
-		if strings.Contains(errOut, "\x1b") {
-			t.Error("warning not sanitised")
-		}
-	})
+	for name, res := range map[string]*dcfh.UpdateResult{"human/clean": clean, "human/warning": warned} {
+		t.Run(name, func(t *testing.T) {
+			if out, errOut := render(OutputHuman, res); out != "Updated index\n" || errOut != "" {
+				t.Errorf("got stdout %q stderr %q", out, errOut)
+			}
+		})
+	}
 	for _, tc := range []struct {
 		name    string
 		res     *dcfh.UpdateResult
 		message string
-		show    bool
 	}{
-		{"json/clean", clean, "Successfully updated index", true},
-		{"json/warning", warned, "Updated with warnings", false},
+		{"json/clean", clean, "Successfully updated index"},
+		{"json/warning", warned, "Updated with warnings"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out, errOut, show := render(OutputJSON, tc.res)
+			out, errOut := render(OutputJSON, tc.res)
 			var got UpdateOutput
 			if err := json.Unmarshal([]byte(out), &got); err != nil {
 				t.Fatalf("decode %q: %v", out, err)
@@ -60,8 +50,8 @@ func TestRenderUpdateResult(t *testing.T) {
 			if tc.res.Warnings == nil && strings.Contains(out, "warnings") {
 				t.Error("clean output must omit warnings")
 			}
-			if errOut != "" || show != tc.show {
-				t.Errorf("stderr %q showTree %v", errOut, show)
+			if errOut != "" {
+				t.Errorf("stderr %q", errOut)
 			}
 		})
 	}

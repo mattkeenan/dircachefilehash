@@ -40,6 +40,10 @@ type StatusResult struct {
 	// right ref, where a deleted path has no entry. Unlike an UpdateResult,
 	// a StatusResult from Diff may outlive MetaStore.Close.
 	DeletedSizes map[string]int64 `json:"deleted_sizes,omitempty"`
+
+	// Warnings are non-fatal problems, as in UpdateResult: what the scan could
+	// not read, and so left out.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // refreshFsScanCache runs the cache-refreshing scan pipeline that used to

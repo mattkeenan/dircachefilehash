@@ -568,27 +568,6 @@ For the CwF repository. (1) CHANGELOG 324 implies v2.1 tasks still close, but Se
 
 (4) Seal::phase_closed counts a g- phase as closed only if it has its own passing review seal. When testing changes nothing under review, the testing-exec changeset is empty and no seal can be made, so workflow-manager control says "Finished but not yet committed" for good, although cwf-checkpoint-commit closed the phase.
 
-## Task: A failed filesystem scan can be mistaken for an empty tree
-
-### UID: B2zncaxt_na-alnrACpvZQ
-### Task-Type: bugfix
-### Priority: High
-### Identified in: Task 37
-
-`FilesystemScanIterator.startScan` stores the walker's error after `Walk` has returned, but every walker closes the result channel before it returns. The reader can see the closed channel first, find no error, and treat the failed scan as a finished one. If the scan failed at the start, the tree looks empty.
-
-Measured with a walker that always fails: the error was lost 7 times in 2,000 under the race detector, which also reports the data race, and 0 times in 200,000 without it. By reading the code, an update that hit it would write `main.idx` without the files the scan did not reach, and report success.
-
-Fix: make the error visible before the reader can see the end of the scan, for example by letting the iterator close the channel after it stores the error.
-
-Found while planning Task 37, which does not fix it.
-
-Also found in Task 42, by reading only: errors below the start of the scan are dropped as well. `statAndFilter` and `enqueueDirChildren` in `pkg/scan.go` skip a path whose `Lstat` or `ReadDir` fails, whatever the error is. The files below a directory that cannot be read then count as deleted, and an update leaves them out of `main.idx`. Only "does not exist" should count as gone.
-
-Task 40 (`a4c2afba`) has fixed the first part of this entry: `getNextScannedFile` in `pkg/iterator_filesystem.go` now waits for the walker to return before it reports the end of the scan. What remains is the unreadable path or directory described above.
-
-Shell mode has the same fault, found in Task 42 by reading only: `buildFindPipeline` in `pkg/wire_client_shell.go` sends the errors of `find` to `/dev/null` and returns the exit status of `sort`. A `find` that fails, for example one without `-printf`, looks like an empty tree.
-
 ## Task: Files left without a hash are reported as success and never repaired
 
 ### UID: Mq7VI6gjUT1peZ0JrsFNww
@@ -728,3 +707,25 @@ The plan of Task 42 settles this for `update`: with a path it takes a damaged ca
 Found in the design review of Task 42. `shouldIndex` in `pkg/scan.go` is called by `pkg/scan_filter_test.go` alone. The scan and the comparison decide by other code, so it is a second version of the rule that nothing follows.
 
 `ignoreIsDeindex` is set from the configuration, and only `shouldIndex` reads it. Decide whether the setting should work again or go too. The comment on `scanWriteSink.OnMatch` mentions `shouldIndex`.
+
+## Task: Shell mode hashes a file named - from stdin
+
+### UID: ZYE-pxCIOzkUAXdVP2Y7Dw
+### Task-Type: bugfix
+### Priority: Low
+
+Found by a reviewer of Task 43, who tried it with coreutils but not with dcfh:
+
+- `ssh+shell://` hashes with `sha256sum -- '-'` if a file at the root of the repository is named `-`. The tool takes that for stdin, also after `--`. The entry then gets the hash of empty input, whatever the file holds.
+
+Give the names to the tool with `./` before them, and cut it off again in `parseHashOutput` (`pkg/wire_client_shell.go`). The hash of a file that is recorded wrongly stays until its metadata changes.
+
+## Task: dcfh init cannot create a repository for an ssh address
+
+### UID: hIoaQpLqArxuVMLu8p4Nng
+### Task-Type: bugfix
+### Priority: Medium
+
+Seen in Task 43 with the built tool: `dcfh init --external --meta-dir m ssh://host/path` fails with "failed to access directory <current directory>/ssh:/host/path". `cmd/dcfh/init.go` puts the argument through `filepath.Abs` before `CreateRepo`, which does accept ssh addresses.
+
+The only way found was to create a repository for a local directory, and then to set `root` in its `config` to the ssh address by hand.

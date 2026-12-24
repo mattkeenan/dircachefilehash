@@ -3,9 +3,11 @@ package dircachefilehash
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -99,8 +101,9 @@ type wireWalker struct {
 
 // Walk asks for the whole tree whatever the paths, and the comparison takes
 // from it what lies inside them: dcfh remote fails on a path that does not
-// exist, which an update of a removed directory needs.
-func (w *wireWalker) Walk(ctx context.Context, _ []string, sr *ScanRun, resultChan chan<- *scannedPath) error {
+// exist, which an update of a removed directory needs. The paths only choose
+// which unread places matter.
+func (w *wireWalker) Walk(ctx context.Context, paths []string, sr *ScanRun, resultChan chan<- *scannedPath) error {
 	defer close(resultChan)
 
 	client, err := w.sess.Client(ctx)
@@ -110,13 +113,25 @@ func (w *wireWalker) Walk(ctx context.Context, _ []string, sr *ScanRun, resultCh
 
 	ignores := sr.Store.ignoreManager.RawLines()
 	resp, err := client.ScanMetadata(ctx, ScanRequest{
-		Symlinks: sr.SymlinkMode,
-		Ignores:  ignores,
+		Symlinks:   sr.SymlinkMode,
+		Ignores:    ignores,
+		WantUnread: true,
 	})
 	if err != nil {
 		return err
 	}
+	if resp.Unread == nil {
+		if sr.needUnreadList {
+			return errors.New("the remote dcfh does not say what it could not read; upgrade it to update this repository")
+		}
+		sr.noUnreadList = true
+	}
 	if err := checkScanReply(resp.Files); err != nil {
+		return err
+	}
+	// All of them before the first file is sent, so the comparison never
+	// judges an entry too early.
+	if err := addReplyUnread(&sr.unread, resp, paths); err != nil {
 		return err
 	}
 
@@ -138,26 +153,60 @@ func (w *wireWalker) Close() error { return nil }
 func checkScanReply(files []FileMeta) error {
 	prev := ""
 	for _, f := range files {
-		name := f.Path
-		var wrong string
-		switch {
-		case !filepath.IsLocal(name) || filepath.Clean(name) != name || name == ".":
-			wrong = "not a clean path below the root"
-		case strings.ContainsRune(name, 0):
-			wrong = "holds a NUL byte"
-		case BESizeFromPathLen(len(name)) > format.MaxEntrySize:
-			wrong = "too long for an index entry"
-		case name <= prev:
-			wrong = "repeated or out of order"
-		default:
-			prev = name
+		if err := checkReplyName(f.Path); err != nil {
+			return err
+		}
+		if f.Path <= prev {
+			return badReplyName(f.Path, "repeated or out of order")
+		}
+		prev = f.Path
+	}
+	return nil
+}
+
+// checkReplyName refuses a name that no path in the index can have.
+func checkReplyName(name string) error {
+	switch {
+	case !filepath.IsLocal(name) || filepath.Clean(name) != name || name == ".":
+		return badReplyName(name, "not a clean path below the root")
+	case strings.ContainsRune(name, 0):
+		return badReplyName(name, "holds a NUL byte")
+	case BESizeFromPathLen(len(name)) > format.MaxEntrySize:
+		return badReplyName(name, "too long for an index entry")
+	}
+	return nil
+}
+
+func badReplyName(name, wrong string) error {
+	hint := ""
+	if strings.ContainsRune(name, '\uFFFD') {
+		hint = " (the remote tree may hold names that are not valid UTF-8; ssh+shell:// can read them)"
+	}
+	return fmt.Errorf("bad scan reply from the remote side: entry %q: %s%s", name, wrong, hint)
+}
+
+// addReplyUnread checks the unread places of a reply, whose files
+// checkScanReply has passed, and adds those that matter to an update of paths.
+// A directory that is listed too was itself seen; anything else that is listed
+// cannot be unread.
+func addReplyUnread(unread *unreadPlaces, resp *ScanResponse, paths []string) error {
+	for _, place := range resp.Unread {
+		if err := checkReplyName(place); err != nil {
+			return err
+		}
+		i, listed := slices.BinarySearchFunc(resp.Files, place, func(f FileMeta, name string) int {
+			return strings.Compare(f.Path, name)
+		})
+		if listed && resp.Files[i].Kind != FileKindDir {
+			return badReplyName(place, "listed as a file, and as unread")
+		}
+		leadsTo := func(p string) bool { return hasPathPrefix(p, place) }
+		if !insidePaths(paths, place) && !slices.ContainsFunc(paths, leadsTo) {
 			continue
 		}
-		hint := ""
-		if strings.Contains(name, "\uFFFD") {
-			hint = " (the remote tree may hold names that are not valid UTF-8; ssh+shell:// can read them)"
+		if err := unread.add(place, listed); err != nil {
+			return err
 		}
-		return fmt.Errorf("bad scan reply from the remote side: entry %q: %s%s", name, wrong, hint)
 	}
 	return nil
 }

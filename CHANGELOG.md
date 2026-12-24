@@ -4,6 +4,44 @@ Per-task record of changes to dircachefilehash, maintained through the CWF workf
 
 Pre-CWF history — organised by release version under Keep a Changelog / Semantic Versioning, plus the earlier rejected-design log — is preserved in [`docs/changelog-old.md`](docs/changelog-old.md).
 
+## Task 43: stop a failed scan counting as deleted files
+
+### Status: Complete (2026-12-24; about 1.1 active hours measured by CwF, estimate 1.4)
+### Impact: Files that a scan could not look at no longer count as deleted: `dcfh update` keeps their entries in `main.idx` and warns, where it dropped them without a word.
+
+### Changes
+- **Unreadable places**: `update` keeps every entry below them. `status`, `diff` and `snapshot status` report nothing about them. Each place gives a warning, on stderr or in the `warnings` list of the JSON output, and the exit code stays 0.
+- **Unreadable root**: the command fails, and `main.idx` does not change. Before, `update` emptied it and exited with 0.
+- **ssh**: the same holds for `dcfh remote` and shell mode. An `update` through an older remote `dcfh`, which cannot say what it missed, fails and asks for an upgrade; `status` warns.
+- **Shell mode**: names with tabs work. An error of `find` that names no place fails the command instead of being hidden.
+- **`--symlinks`**: link chains are judged by where the kernel goes. `internal,strict` no longer follows a link that leaves the root through another link.
+- **`--interactive-tree`**: the viewer opens in spite of warnings, which are printed after it closes.
+
+### Notable
+- The empty mount point of a disk that is not mounted can be read, so what was below it still counts as deleted.
+- Tried over a stand-in for `ssh` on the same machine, not over a real connection, and not with csh or fish as login shell.
+
+### Retired Backlog Items
+#### A failed filesystem scan can be mistaken for an empty tree
+
+<!-- UID: B2zncaxt_na-alnrACpvZQ -->
+
+`FilesystemScanIterator.startScan` stores the walker's error after `Walk` has returned, but every walker closes the result channel before it returns. The reader can see the closed channel first, find no error, and treat the failed scan as a finished one. If the scan failed at the start, the tree looks empty.
+
+Measured with a walker that always fails: the error was lost 7 times in 2,000 under the race detector, which also reports the data race, and 0 times in 200,000 without it. By reading the code, an update that hit it would write `main.idx` without the files the scan did not reach, and report success.
+
+Fix: make the error visible before the reader can see the end of the scan, for example by letting the iterator close the channel after it stores the error.
+
+Found while planning Task 37, which does not fix it.
+
+Also found in Task 42, by reading only: errors below the start of the scan are dropped as well. `statAndFilter` and `enqueueDirChildren` in `pkg/scan.go` skip a path whose `Lstat` or `ReadDir` fails, whatever the error is. The files below a directory that cannot be read then count as deleted, and an update leaves them out of `main.idx`. Only "does not exist" should count as gone.
+
+Task 40 (`a4c2afba`) has fixed the first part of this entry: `getNextScannedFile` in `pkg/iterator_filesystem.go` now waits for the walker to return before it reports the end of the scan. What remains is the unreadable path or directory described above.
+
+Shell mode has the same fault, found in Task 42 by reading only: `buildFindPipeline` in `pkg/wire_client_shell.go` sends the errors of `find` to `/dev/null` and returns the exit status of `sort`. A `find` that fails, for example one without `-printf`, looks like an empty tree.
+
+<!-- Note: The lost error of the walker was fixed in Task 40. This task fixed the rest: errors below the root of the scan, and a root that cannot be read. -->
+
 ## Task 42: stop update dropping files from mainidx
 
 ### Status: Complete (2026-12-24; about 1.3 active hours measured by CwF, estimate 1.2)

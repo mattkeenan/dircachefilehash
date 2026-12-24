@@ -259,10 +259,12 @@ func (r *repoCore) DiffRefs(ctx context.Context, req DiffRefsRequest) (*StatusRe
 		return nil, err
 	}
 	defer cleanup()
-	result, err := Diff(ctx, r.ms, r.scanRun(), leftRef, rightRef, pred)
+	sr := r.scanRun()
+	result, err := Diff(ctx, r.ms, sr, leftRef, rightRef, pred)
 	if err != nil {
 		return nil, err
 	}
+	result.Warnings = sr.warnings()
 	if verbose, exists := flags["v"]; exists && verbose != "" {
 		if level, atoiErr := strconv.Atoi(verbose); atoiErr == nil && level > 0 {
 			result.CleanStatus = collectCleanStatus(r.ms)
@@ -310,10 +312,11 @@ func (r *repoCore) Apply(ctx context.Context, req ApplyRequest) (*UpdateResult, 
 
 	// The totals come from the write stage: reloading the new main.idx
 	// via Stats() here was the whole fresh-update RSS peak (Task 33).
-	totals, err := runUpdateCollecting(ctx, r.ms, r.scanRun(), flags, collector, req.Paths...)
-	var warnings []string
+	sr := r.scanRun()
+	totals, err := runUpdateCollecting(ctx, r.ms, sr, flags, collector, req.Paths...)
+	warnings := sr.warnings()
 	if re := (*updateWarningError)(nil); errors.As(err, &re) {
-		totals, warnings, err = re.Totals, []string{re.Error()}, nil
+		totals, warnings, err = re.Totals, append([]string{re.Error()}, warnings...), nil
 	}
 	if err != nil {
 		r.lastScanError = err

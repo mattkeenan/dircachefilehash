@@ -1,23 +1,22 @@
 package dircachefilehash
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
-
-	"github.com/go-git/go-git/v5/plumbing/format/gitignore"
+	"syscall"
 )
 
 // shellClient is the ssh+shell WireDriver: every RPC spawns a fresh ssh
 // subprocess running a POSIX-shell pipeline on the remote. ScanMetadata
-// invokes `find -printf` + `sort`; HashFiles invokes `<algo>sum`. No
+// invokes `find -printf`; HashFiles invokes `<algo>sum`. No
 // dcfh binary is required on the far side, so this mode works against
 // locked-down hosts at the cost of one ssh-spawn per call.
 //
@@ -79,8 +78,9 @@ func (c *shellClient) ServerInfo(_ context.Context) (*ServerCaps, error) {
 // session-wide resource to release.
 func (c *shellClient) Close() error { return nil }
 
-// ScanMetadata runs `cd <root> && find . -printf FMT 2>/dev/null |
-// LC_ALL=C sort` on the remote and parses the output. It refuses a request
+// ScanMetadata runs the command of buildFindPipeline on the remote and parses
+// the output. The scan fails if find does: it then missed something that it
+// did not name in its output, only on stderr. It refuses a request
 // that names paths: find could take one for an expression, such as -delete,
 // and leaving them out silently would give a wrong answer. Ignore patterns
 // are applied client-side after parsing — shell can't meaningfully
@@ -95,18 +95,21 @@ func (c *shellClient) ScanMetadata(ctx context.Context, req ScanRequest) (*ScanR
 	if err != nil {
 		return nil, err
 	}
-	files, err := parseFindOutput(raw)
+	files, unread, err := parseFindOutput(raw)
 	if err != nil {
 		return nil, fmt.Errorf("parse find output: %w", err)
+	}
+	// Before the filter: an ignore pattern can match ".".
+	if slices.Contains(unread, ".") {
+		return nil, rootError(c.uri.Path, syscall.EACCES)
 	}
 	ignorers, err := compileIgnorePatterns(req.Ignores)
 	if err != nil {
 		return nil, fmt.Errorf("compile ignores: %w", err)
 	}
-	if ignorers != nil {
-		files = filterIgnored(files, ignorers)
-	}
-	return &ScanResponse{Files: files}, nil
+	files = slices.DeleteFunc(files, func(m FileMeta) bool { return pathIgnored(m.Path, ignorers) })
+	unread = slices.DeleteFunc(unread, func(place string) bool { return pathIgnored(place, ignorers) })
+	return &ScanResponse{Files: files, Unread: unread}, nil
 }
 
 // HashFiles runs `cd <root> && <algo>sum -- <paths>` on the remote and
@@ -136,22 +139,27 @@ func (c *shellClient) HashFiles(ctx context.Context, req HashRequest) (*HashResp
 }
 
 // buildFindPipeline assembles the remote shell command for ScanMetadata.
-// The `2>/dev/null` suppresses per-file permission errors (find keeps
-// walking) so a partial scan succeeds — this matches the local walker's
-// tolerant behaviour and RemoteHandler.walkOne's os.ReadDir swallow.
+// find prints a record for every path, and a second one for a directory that
+// it may not list or enter, which it then leaves alone. That way such a
+// directory is no error, and the exit code tells whether there was any other.
+// A file that disappears during the scan is none either.
+//
+// "-not" and not "!", which csh expands even in quotes. The parentheses are
+// quoted for every shell.
 //
 // %p is the full path find sees; we start at "." and strip the "./" prefix
 // in the parser.
 func buildFindPipeline(root string) string {
 	return fmt.Sprintf(
-		"cd %s && find . -printf '%s' 2>/dev/null | LC_ALL=C sort",
+		"cd %s && find . -ignore_readdir_race -printf '%s' -type d '(' -not -readable -o -not -executable ')' -printf '%s' -prune",
 		shellQuote(root),
 		findPrintfFormat,
+		findUnreadFormat,
 	)
 }
 
-// findPrintfFormat is the GNU find -printf template. Ten tab-separated
-// fields, newline-terminated:
+// findPrintfFormat is the GNU find -printf template. Ten fields, each ended by
+// a NUL byte, which neither a name nor a link target can hold:
 //
 //	%p  path (relative to cd root)
 //	%y  type letter (f|d|l|...)
@@ -164,9 +172,14 @@ func buildFindPipeline(root string) string {
 //	%D  device number
 //	%l  link target (empty for non-symlinks)
 //
-// Paths containing embedded tab or newline are not representable — they
-// are a known shell-mode limitation, documented in docs/ssh-shell-mode.md.
-const findPrintfFormat = "%p\t%y\t%s\t%m\t%U\t%G\t%T@\t%C@\t%D\t%l\n"
+// findUnreadFormat is the record of a directory that find could not look into,
+// with a word for the type that %y never gives.
+const (
+	findFieldCount   = 10
+	findPrintfFormat = `%p\0%y\0%s\0%m\0%U\0%G\0%T@\0%C@\0%D\0%l\0`
+	findUnreadType   = "unread"
+	findUnreadFormat = `%p\0` + findUnreadType + `\0\0\0\0\0\0\0\0\0`
+)
 
 // buildHashPipeline assembles the remote shell command for HashFiles.
 // sha*sum is called with the relative paths after a chdir to root so
@@ -205,52 +218,49 @@ func shellQuote(s string) string {
 
 var shellQuoter = strings.NewReplacer(`'`, `'\''`, `\`, `'\\'`, `!`, `'\!'`)
 
-// parseFindOutput decodes the 10-field tab-separated output of
-// findPrintfFormat into a sorted FileMeta slice. Unknown file types
+// parseFindOutput decodes the records of findPrintfFormat into a FileMeta
+// slice sorted by path, and those of findUnreadFormat into the list of what
+// find could not look at, which is never nil and can hold ".". Unknown file types
 // (block/char/socket/pipe) are silently skipped — matches the local
-// walker's coverage. Re-sorts to guarantee lexicographic order even
-// if the remote `sort` behaved unexpectedly.
-func parseFindOutput(raw []byte) ([]FileMeta, error) {
-	out := make([]FileMeta, 0, 256)
-	sc := bufio.NewScanner(bytes.NewReader(raw))
-	// Large max token so long-path or symlink-target lines don't trip
-	// bufio's default 64 KiB ceiling.
-	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
-	for sc.Scan() {
-		meta, ok, err := parseFindLine(sc.Text())
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			continue
-		}
-		out = append(out, meta)
+// walker's coverage.
+func parseFindOutput(raw []byte) (files []FileMeta, unread []string, err error) {
+	// find always prints at least the record of ".".
+	body, ok := strings.CutSuffix(string(raw), "\x00")
+	fields := strings.Split(body, "\x00")
+	if !ok || len(fields)%findFieldCount != 0 {
+		return nil, nil, fmt.Errorf("want records of %d fields, got %d fields in %d bytes", findFieldCount, len(fields), len(raw))
 	}
-	if err := sc.Err(); err != nil {
-		return nil, err
+	files, unread = make([]FileMeta, 0, len(fields)/findFieldCount), []string{}
+	for record := range slices.Chunk(fields, findFieldCount) {
+		path := strings.TrimPrefix(record[0], "./")
+		isUnread := record[1] == findUnreadType
+		switch {
+		case record[0] == "." && !isUnread:
+		case strings.Contains(path, "\n"):
+			// It would go into the command for hashing, and csh ends a quoted
+			// word there.
+			return nil, nil, fmt.Errorf("the name %q holds a newline, which shell mode does not support", path)
+		case isUnread:
+			unread = append(unread, path)
+		default:
+			meta, ok, err := parseFindRecord(path, record)
+			if err != nil {
+				return nil, nil, fmt.Errorf("%q: %w", path, err)
+			}
+			if ok {
+				files = append(files, meta)
+			}
+		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
-	return out, nil
+	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+	return files, unread, nil
 }
 
-// parseFindLine decodes a single find-printf record. Returns ok=false
-// for entries that should be dropped silently (the starting "." record
-// and unsupported file types); a non-nil error indicates the record
-// shape is unexpected and the whole response should be rejected.
-func parseFindLine(line string) (FileMeta, bool, error) {
-	fields := strings.Split(line, "\t")
-	if len(fields) != 10 {
-		return FileMeta{}, false, fmt.Errorf("find line: want 10 fields, got %d: %q", len(fields), line)
-	}
-	path := fields[0]
-	// find names everything below its starting point "." with a "./" prefix.
-	switch {
-	case path == ".":
-		return FileMeta{}, false, nil
-	case strings.HasPrefix(path, "./"):
-		path = path[2:]
-	}
-
+// parseFindRecord decodes the record of the file at path. Returns ok=false
+// for unsupported file types, which are dropped silently; a non-nil error
+// indicates the record shape is unexpected and the whole response should be
+// rejected.
+func parseFindRecord(path string, fields []string) (FileMeta, bool, error) {
 	kind, ok := findKindFromLetter(fields[1])
 	if !ok {
 		return FileMeta{}, false, nil
@@ -361,37 +371,33 @@ func parseFindEpochNs(s string) (int64, error) {
 	return sec*1_000_000_000 + ns, nil
 }
 
-// filterIgnored drops FileMeta entries whose Path matches any ignorer,
-// mirroring RemoteHandler.ScanMetadata's server-side behaviour for the
-// wire variant. Order is preserved.
-func filterIgnored(in []FileMeta, ignorers gitignore.Matcher) []FileMeta {
-	out := in[:0]
-	for _, m := range in {
-		if pathIgnored(m.Path, ignorers) {
-			continue
-		}
-		out = append(out, m)
-	}
-	return out
-}
+var hashNameUnescaper = strings.NewReplacer(`\\`, `\`, `\r`, "\r")
 
 // parseHashOutput decodes `sha*sum` output into PathDigest entries in
 // request order. Output lines are "<hex>  <path>" (two spaces, possibly
 // with a leading "*" binary-mode marker on the path). Request paths with
 // no matching output line get Err — they failed remotely. Order matches
 // req.Paths.
+//
+// A line that starts with a backslash has an escaped name. Undone are the
+// escapes of a backslash and of a carriage return, which some versions of
+// coreutils escape and others do not; a name with a newline never gets here.
 func parseHashOutput(raw []byte, requested []string) []PathDigest {
 	lookup := make(map[string]string, len(requested))
 	for line := range bytes.SplitSeq(raw, []byte{'\n'}) {
 		if len(line) == 0 {
 			continue
 		}
+		line, escaped := bytes.CutPrefix(line, []byte{'\\'})
 		hashBytes, pathBytes, ok := bytes.Cut(line, []byte("  "))
 		if !ok {
 			continue
 		}
 		hashHex := string(hashBytes)
 		path := strings.TrimPrefix(string(pathBytes), "*")
+		if escaped {
+			path = hashNameUnescaper.Replace(path)
+		}
 		// Validate hex to reject malformed lines (coreutils can't emit
 		// these, but tampered output shouldn't silently poison the map).
 		if _, err := hex.DecodeString(hashHex); err != nil {

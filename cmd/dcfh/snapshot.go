@@ -366,7 +366,10 @@ Examples:
 
 --vs accepts main, cache, cache+main, fs-scan (alias filesystem) or
 snapshot:<id-or-tag>; arbitrary index paths are not accepted here (use
-dcfh diff).`,
+dcfh diff).
+
+With --vs filesystem, what the scan cannot read is left out of the
+report, with a warning for each such place; see 'dcfh status --help'.`,
 	Args: cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		ctx := cmd.Context()
@@ -416,6 +419,7 @@ dcfh diff).`,
 		}
 
 		renderDiffHuman(os.Stdout, displayLabel(left), displayLabel(right), result)
+		printWarnings(os.Stderr, getOutputFormat(), result.Warnings)
 		return nil
 	},
 }

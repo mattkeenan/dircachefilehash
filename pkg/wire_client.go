@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -84,11 +85,18 @@ func (c *WireClient) ServerInfo(ctx context.Context) (*ServerCaps, error) {
 }
 
 // ScanMetadata asks the remote to walk its filesystem under the scan
-// root and return sorted file metadata.
+// root and return sorted file metadata. JSON puts U+FFFD for bytes that are not
+// UTF-8, so an unread place with that character may have another name on the
+// remote side, and would protect the wrong files. It fails the scan.
 func (c *WireClient) ScanMetadata(ctx context.Context, req ScanRequest) (*ScanResponse, error) {
 	var resp ScanResponse
 	if err := c.call(ctx, WireKindScanMetadata, req, &resp); err != nil {
 		return nil, err
+	}
+	for _, place := range resp.Unread {
+		if strings.ContainsRune(place, '\uFFFD') {
+			return nil, badReplyName(place, "unread, but may not be the real name")
+		}
 	}
 	return &resp, nil
 }

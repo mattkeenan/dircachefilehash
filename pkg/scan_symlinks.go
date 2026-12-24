@@ -63,65 +63,70 @@ func parseSymlinkMode(mode string) (baseMode string, strict bool) {
 
 // checkSymlinkChain walks a symlink chain and reports whether all hops
 // are internal (target inside RootDir) or all external. In non-strict
-// mode only the final target is checked.
+// mode only the final target is checked. Every step is resolved as the kernel
+// does it, and compared with the resolved root.
 func (ms *MetaStore) checkSymlinkChain(symlinkPath string, strict bool) (allInternal, allExternal bool, err error) {
-	allInternal = true
-	allExternal = true
-
-	currentPath := symlinkPath
-	visited := make(map[string]bool)
-
-	for {
-		if visited[currentPath] {
-			return false, false, fmt.Errorf("symlink loop detected at %s", currentPath)
+	root, err := filepath.EvalSymlinks(ms.RootDir)
+	if err != nil {
+		return false, false, err
+	}
+	if !strict {
+		finalTarget, err := filepath.EvalSymlinks(symlinkPath)
+		if err != nil {
+			return false, false, err
 		}
+		isInternal := ms.isPathContained(finalTarget, root)
+		return isInternal, !isInternal, nil
+	}
+
+	currentPath, err := whereIs(symlinkPath)
+	if err != nil {
+		return false, false, err
+	}
+	allInternal, allExternal = true, true
+	visited := make(map[string]bool)
+	for !visited[currentPath] {
 		visited[currentPath] = true
 
 		info, err := os.Lstat(currentPath)
 		if err != nil {
 			return false, false, err
 		}
-
 		if info.Mode()&os.ModeSymlink == 0 {
-			break
+			return allInternal, allExternal, nil
 		}
-
 		target, err := os.Readlink(currentPath)
 		if err != nil {
 			return false, false, err
 		}
-
 		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(currentPath), target)
+			target = filepath.Dir(currentPath) + "/" + target
 		}
-
-		isInternal := ms.isPathContained(target, ms.RootDir)
-
-		if strict {
-			if isInternal {
-				allExternal = false
-			} else {
-				allInternal = false
-			}
-
-			if !allInternal && !allExternal {
-				return false, false, nil
-			}
-		}
-
-		currentPath = target
-	}
-
-	if !strict {
-		finalTarget, err := filepath.EvalSymlinks(symlinkPath)
-		if err != nil {
+		if currentPath, err = whereIs(target); err != nil {
 			return false, false, err
 		}
-		isInternal := ms.isPathContained(finalTarget, ms.RootDir)
-		return isInternal, !isInternal, nil
+		if ms.isPathContained(currentPath, root) {
+			allExternal = false
+		} else {
+			allInternal = false
+		}
+		if !allInternal && !allExternal {
+			return false, false, nil
+		}
 	}
+	return false, false, fmt.Errorf("symlink loop detected at %s", currentPath)
+}
 
-	return allInternal, allExternal, nil
+// whereIs returns path with everything resolved but its last element, as the
+// kernel would. filepath.Dir and Join must not see path before that: they
+// remove "s/.." as text, but s can be a symlink.
+func whereIs(path string) (string, error) {
+	dir, name := filepath.Split(strings.TrimRight(path, "/"))
+	if name == "" || name == "." || name == ".." {
+		return filepath.EvalSymlinks(path)
+	}
+	dir, err := filepath.EvalSymlinks(dir)
+	return filepath.Join(dir, name), err
 }
 
 // shouldFollowSymlink applies the configured --symlinks mode to a single
@@ -154,32 +159,34 @@ func (ms *MetaStore) shouldFollowSymlink(sr *ScanRun, symlinkPath string) bool {
 // entry. For directory symlinks it returns the target's FileInfo so
 // the scanner recurses in; for file symlinks it returns the original
 // lstat info unchanged. Returns skip=true for symlinks that should be
-// dropped (broken target, policy rejection, etc.).
-func (ms *MetaStore) resolveSymlinkForScan(sr *ScanRun, currentPath string, info os.FileInfo) (os.FileInfo, bool) {
+// dropped (broken target, policy rejection, etc.), and an error if the
+// target or the way to it cannot be looked at.
+func (ms *MetaStore) resolveSymlinkForScan(sr *ScanRun, currentPath string, info os.FileInfo) (_ os.FileInfo, skip bool, err error) {
 	targetInfo, err := os.Stat(currentPath)
 	if err != nil {
-		return nil, true
+		if isGone(err) {
+			return nil, true, nil
+		}
+		return nil, false, err
 	}
 	if !targetInfo.IsDir() {
-		return info, false
+		return info, false, nil
 	}
-	if ms.shouldFollowDirSymlink(sr, currentPath) {
-		return targetInfo, false
-	}
-	return nil, true
+	follow, err := ms.shouldFollowDirSymlink(sr, currentPath)
+	return targetInfo, !follow, err
 }
 
 // shouldFollowDirSymlink applies the symlink-mode policy (none /
 // internal / external / all) to a directory symlink. Debug logs
 // describe every decision.
-func (ms *MetaStore) shouldFollowDirSymlink(sr *ScanRun, currentPath string) bool {
+func (ms *MetaStore) shouldFollowDirSymlink(sr *ScanRun, currentPath string) (bool, error) {
 	baseMode, strict := parseSymlinkMode(sr.SymlinkMode)
 	switch baseMode {
 	case "none":
 		if IsDebugEnabled("symlinks") {
 			fmt.Fprintf(os.Stderr, "[SYMLINK] Skipping directory symlink (mode=none): %s\n", currentPath)
 		}
-		return false
+		return false, nil
 	case "internal":
 		return ms.checkDirSymlinkChain(currentPath, strict, true)
 	case "external":
@@ -189,25 +196,25 @@ func (ms *MetaStore) shouldFollowDirSymlink(sr *ScanRun, currentPath string) boo
 			finalTarget, _ := filepath.EvalSymlinks(currentPath)
 			fmt.Fprintf(os.Stderr, "[SYMLINK] Following directory symlink (mode=all): %s -> %s\n", currentPath, finalTarget)
 		}
-		return true
+		return true, nil
 	default:
 		if IsDebugEnabled("symlinks") {
 			fmt.Fprintf(os.Stderr, "[SYMLINK] Unknown mode '%s', defaulting to 'all'\n", baseMode)
 		}
-		return true
+		return true, nil
 	}
 }
 
 // checkDirSymlinkChain drives the internal/external symlink-chain
 // check. internal=true requires all links in the chain to point
 // inside ms.RootDir; internal=false requires all external.
-func (ms *MetaStore) checkDirSymlinkChain(currentPath string, strict, internal bool) bool {
+func (ms *MetaStore) checkDirSymlinkChain(currentPath string, strict, internal bool) (bool, error) {
 	allInternal, allExternal, err := ms.checkSymlinkChain(currentPath, strict)
 	if err != nil {
 		if IsDebugEnabled("symlinks") {
 			fmt.Fprintf(os.Stderr, "[SYMLINK] Error checking symlink chain: %s - %v\n", currentPath, err)
 		}
-		return false
+		return false, err
 	}
 	ok := allInternal
 	label := "internal"
@@ -221,12 +228,12 @@ func (ms *MetaStore) checkDirSymlinkChain(currentPath string, strict, internal b
 			fmt.Fprintf(os.Stderr, "[SYMLINK] Skipping directory symlink (not %s): %s -> %s (root: %s, strict: %v)\n",
 				label, currentPath, finalTarget, ms.RootDir, strict)
 		}
-		return false
+		return false, nil
 	}
 	if IsDebugEnabled("symlinks") {
 		finalTarget, _ := filepath.EvalSymlinks(currentPath)
 		fmt.Fprintf(os.Stderr, "[SYMLINK] Following %s directory symlink: %s -> %s (root: %s, strict: %v)\n",
 			label, currentPath, finalTarget, ms.RootDir, strict)
 	}
-	return true
+	return true, nil
 }

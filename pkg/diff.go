@@ -54,6 +54,13 @@ func Diff(ctx context.Context, ms *MetaStore, sr *ScanRun, leftRef, rightRef Ind
 	leftIter, rightIter := iters[0], iters[1]
 
 	sink := newDiffComparisonSink(filter)
+	// The fs-scan side is the cache laid over main.idx. Against main.idx that
+	// says enough; against anything else, unread places would be compared by
+	// entries that nobody has looked at.
+	if (leftRef.Type == RefTypeFsScan || rightRef.Type == RefTypeFsScan) &&
+		leftRef.Type != RefTypeMain && rightRef.Type != RefTypeMain {
+		sink.unread = &sr.unread
+	}
 	adapter := newSinkCallbackAdapter(sink)
 	if err := hwangLin(leftIter, rightIter, adapter, ctx); err != nil {
 		return nil, fmt.Errorf("diff: %w", err)

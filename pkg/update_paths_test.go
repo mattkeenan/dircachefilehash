@@ -175,6 +175,8 @@ type recordingDriver struct {
 	scans  []ScanRequest
 	hashed []string
 	edit   func([]FileMeta) []FileMeta
+
+	editReply func(*ScanResponse)
 }
 
 func (d *recordingDriver) ScanMetadata(ctx context.Context, req ScanRequest) (*ScanResponse, error) {
@@ -184,6 +186,9 @@ func (d *recordingDriver) ScanMetadata(ctx context.Context, req ScanRequest) (*S
 	d.scans = append(d.scans, req)
 	if err == nil && d.edit != nil {
 		resp.Files = d.edit(resp.Files)
+	}
+	if err == nil && d.editReply != nil {
+		d.editReply(resp)
 	}
 	return resp, err
 }

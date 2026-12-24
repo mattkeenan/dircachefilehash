@@ -86,7 +86,10 @@ var RemoteDcfhVersion = "dev"
 // filters and ignore patterns, and returns FileMeta entries sorted by
 // relative path. Symlinks are recorded without being followed (audit
 // stance: never traverse into untrusted targets); the Symlinks field
-// is reserved for future mode-matching with the invoker's --symlinks.
+// is reserved for future mode-matching with the invoker's --symlinks. The
+// root is the exception: it may be a symlink to a directory. What cannot be
+// looked at is named in the reply, or fails the scan for a caller that does not
+// know about that list; an unreadable root always does.
 func (h *RemoteHandler) ScanMetadata(ctx context.Context, req ScanRequest) (*ScanResponse, error) {
 	ignorers, err := compileIgnorePatterns(req.Ignores)
 	if err != nil {
@@ -97,17 +100,30 @@ func (h *RemoteHandler) ScanMetadata(ctx context.Context, req ScanRequest) (*Sca
 		return nil, err
 	}
 
+	if err := checkRoot(h.root); err != nil {
+		return nil, err
+	}
+
 	var out []FileMeta
+	var unread unreadPlaces
 	for _, rootAbs := range roots {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if err := h.walkOne(ctx, rootAbs, ignorers, &out); err != nil {
+		// A path that the caller names has to exist. The walk would pass over it.
+		if _, err := os.Lstat(rootAbs); err != nil {
+			return nil, err
+		}
+		if err := h.walkOne(ctx, rootAbs, ignorers, &unread, &out); err != nil {
 			return nil, err
 		}
 	}
+	places := append([]string{}, unread.places()...) // never nil, see ScanResponse
+	if len(places) > 0 && !req.WantUnread {
+		return nil, fmt.Errorf("could not read %q; upgrade the calling dcfh to go on without it", places[0])
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
-	return &ScanResponse{Files: out}, nil
+	return &ScanResponse{Files: out, Unread: places}, nil
 }
 
 // HashFiles hashes each path in req.Paths with req.Algo. Paths that fail
@@ -250,45 +266,42 @@ func hasPathPrefix(p, prefix string) bool {
 // walkOne performs a depth-first walk of abs, emitting a FileMeta for
 // each surviving entry. Sorts directory children so emitted entries are
 // already lexicographically ordered within each directory (final global
-// sort in ScanMetadata handles cross-root ordering).
-func (h *RemoteHandler) walkOne(ctx context.Context, abs string, ignorers gitignore.Matcher, out *[]FileMeta) error {
-	info, err := os.Lstat(abs)
-	if err != nil {
-		return fmt.Errorf("lstat %s: %w", abs, err)
-	}
+// sort in ScanMetadata handles cross-root ordering). What it cannot look
+// at goes into unread, judged as the local walk does.
+func (h *RemoteHandler) walkOne(ctx context.Context, abs string, ignorers gitignore.Matcher, unread *unreadPlaces, out *[]FileMeta) error {
 	rel, err := filepath.Rel(h.root, abs)
 	if err != nil {
 		return err
 	}
 	rel = filepath.ToSlash(rel)
-	if rel == "." {
-		// Root itself — don't emit; descend.
-	} else {
+	if rel != "." { // the root is not emitted, and checkRoot has looked at it
 		if pathIgnored(rel, ignorers) {
 			return nil
 		}
-		meta, ok := makeFileMeta(rel, abs, info)
-		if ok {
+		info, err := os.Lstat(abs)
+		if err != nil {
+			return unread.lstatFailed(abs, rel, err)
+		}
+		if meta, ok := makeFileMeta(rel, abs, info); ok {
 			*out = append(*out, meta)
 		}
-	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return nil
+		if !info.IsDir() {
+			return nil
+		}
 	}
 
 	entries, readErr := os.ReadDir(abs)
 	if readErr != nil {
-		// Tolerate unreadable subdirs mid-scan: the dir itself is
-		// already recorded in FileMeta; skipping contents is the
-		// closest dcfh gets to a "best-effort" scan.
-		return nil //nolint:nilerr
+		if err := unread.listingFailed(h.root, rel, readErr); err != nil {
+			return err
+		}
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	for _, e := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := h.walkOne(ctx, filepath.Join(abs, e.Name()), ignorers, out); err != nil {
+		if err := h.walkOne(ctx, filepath.Join(abs, e.Name()), ignorers, unread, out); err != nil {
 			return err
 		}
 	}

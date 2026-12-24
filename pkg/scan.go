@@ -34,9 +34,10 @@ func (ms *MetaStore) scanPath(ctx context.Context, sr *ScanRun, paths []string, 
 // if it is inside the paths, else only what leads to them. It does not list a
 // directory of the second kind: a listing can fail, and would make the paths
 // look gone.
-func (ms *MetaStore) enqueueNext(pathQueue []string, currentPath, relPath string, paths []string) []string {
+func (ms *MetaStore) enqueueNext(sr *ScanRun, pathQueue []string, currentPath, relPath string, paths []string) ([]string, error) {
 	if insidePaths(paths, relPath) {
-		return ms.enqueueDirChildren(pathQueue, currentPath)
+		entries, err := os.ReadDir(currentPath)
+		return ms.enqueueDirChildren(sr, pathQueue, currentPath, relPath, entries, err)
 	}
 	var parts []string
 	for _, p := range paths {
@@ -51,7 +52,7 @@ func (ms *MetaStore) enqueueNext(pathQueue []string, currentPath, relPath string
 		parts = append(parts, filepath.Join(currentPath, name))
 	}
 	slices.Sort(parts)
-	return ms.insertSorted(pathQueue, slices.Compact(parts))
+	return ms.insertSorted(pathQueue, slices.Compact(parts)), nil
 }
 
 // shouldIndex determines if a file should be included in the index based on:
@@ -99,8 +100,14 @@ func (ms *MetaStore) shouldIndex(sr *ScanRun, relPath string) bool {
 // 2. Hwang-Lin comparison can start before scanning is complete
 // 3. Maintains sorted order by processing paths alphabetically
 func (ms *MetaStore) scanPathRecursive(ctx context.Context, sr *ScanRun, paths []string, resultChan chan<- *scannedPath) error {
+	if err := checkRoot(ms.RootDir); err != nil {
+		return err
+	}
 	// The root itself is not judged: no filter or symlink rule may skip it.
-	pathQueue := ms.enqueueNext(nil, filepath.Clean(ms.RootDir), ".", paths)
+	pathQueue, err := ms.enqueueNext(sr, nil, filepath.Clean(ms.RootDir), ".", paths)
+	if err != nil {
+		return err
+	}
 	metaDir := ms.MetaDir
 
 	for len(pathQueue) > 0 {
@@ -114,7 +121,10 @@ func (ms *MetaStore) scanPathRecursive(ctx context.Context, sr *ScanRun, paths [
 		currentPath := pathQueue[0]
 		pathQueue = pathQueue[1:]
 
-		info, relPath, ok := ms.statAndFilter(sr, currentPath)
+		info, relPath, ok, err := ms.statAndFilter(sr, currentPath)
+		if err != nil {
+			return err
+		}
 		if !ok {
 			continue
 		}
@@ -124,7 +134,9 @@ func (ms *MetaStore) scanPathRecursive(ctx context.Context, sr *ScanRun, paths [
 			if currentPath == metaDir {
 				continue
 			}
-			pathQueue = ms.enqueueNext(pathQueue, currentPath, relPath, paths)
+			if pathQueue, err = ms.enqueueNext(sr, pathQueue, currentPath, relPath, paths); err != nil {
+				return err
+			}
 		case info.Mode().IsRegular(), info.Mode()&os.ModeSymlink != 0:
 			if currentPath == ms.IndexFile || currentPath == ms.CacheFile {
 				continue
@@ -138,24 +150,35 @@ func (ms *MetaStore) scanPathRecursive(ctx context.Context, sr *ScanRun, paths [
 
 // statAndFilter lstat's path, computes the relative path, and applies
 // the ignore-manager filter, the symlink policy and --ignore. Returns
-// (info, relPath, true) to process, with the target's info for a followed
-// directory symlink, or a zero (nil, "", false) to skip entirely.
-func (ms *MetaStore) statAndFilter(sr *ScanRun, currentPath string) (os.FileInfo, string, bool) {
-	info, err := os.Lstat(currentPath)
+// (info, relPath, true, nil) to process, with the target's info for a followed
+// directory symlink, or ok=false to skip entirely. What it cannot look at goes
+// into sr.unread, unless the ignore rules name it. An error ends the scan.
+func (ms *MetaStore) statAndFilter(sr *ScanRun, currentPath string) (info os.FileInfo, relPath string, ok bool, err error) {
+	relPath, err = filepath.Rel(ms.RootDir, currentPath)
 	if err != nil {
-		return nil, "", false
-	}
-	relPath, err := filepath.Rel(ms.RootDir, currentPath)
-	if err != nil {
-		return nil, "", false
+		return nil, "", false, err
 	}
 	if ms.ignoreManager.ShouldIgnore(relPath) {
-		return nil, "", false
+		return nil, "", false, nil
+	}
+	info, err = os.Lstat(currentPath)
+	if err != nil {
+		if sr.scanIgnoreDrops(relPath, nil, "statAndFilter") {
+			return nil, "", false, nil
+		}
+		return nil, "", false, sr.unread.lstatFailed(currentPath, relPath, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		var skip bool
-		if info, skip = ms.resolveSymlinkForScan(sr, currentPath, info); skip {
-			return nil, "", false
+		info, skip, err = ms.resolveSymlinkForScan(sr, currentPath, info)
+		if err != nil {
+			if sr.scanIgnoreDrops(relPath, nil, "statAndFilter") {
+				return nil, "", false, nil
+			}
+			return nil, "", false, sr.unread.add(relPath, placeNotSeen)
+		}
+		if skip {
+			return nil, "", false, nil
 		}
 	}
 	// The size or age of a directory says nothing about the files in it, so
@@ -165,9 +188,9 @@ func (ms *MetaStore) statAndFilter(sr *ScanRun, currentPath string) (os.FileInfo
 		filterInfo = nil
 	}
 	if sr.scanIgnoreDrops(relPath, filterInfo, "statAndFilter") {
-		return nil, "", false
+		return nil, "", false, nil
 	}
-	return info, relPath, true
+	return info, relPath, true, nil
 }
 
 // scanFilterEntry adapts (relPath, optional os.FileInfo) into a
@@ -251,19 +274,21 @@ func (e *scanFilterEntry) statSys() (*syscall.Stat_t, bool) {
 	return sys, true
 }
 
-// enqueueDirChildren reads the given directory's entries, sorts them,
-// and merges the new paths into the sorted pathQueue.
-func (ms *MetaStore) enqueueDirChildren(pathQueue []string, currentPath string) []string {
-	entries, err := os.ReadDir(currentPath)
-	if err != nil {
-		return pathQueue
+// enqueueDirChildren takes what os.ReadDir gave for the directory currentPath,
+// and merges the paths into the sorted pathQueue. A listing that failed can
+// still hold names: they are looked at, and the rest is unread.
+func (ms *MetaStore) enqueueDirChildren(sr *ScanRun, pathQueue []string, currentPath, relPath string, entries []os.DirEntry, listErr error) ([]string, error) {
+	if listErr != nil {
+		if err := sr.unread.listingFailed(ms.RootDir, relPath, listErr); err != nil {
+			return nil, err
+		}
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	newPaths := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		newPaths = append(newPaths, filepath.Join(currentPath, entry.Name()))
 	}
-	return ms.insertSorted(pathQueue, newPaths)
+	return ms.insertSorted(pathQueue, newPaths), nil
 }
 
 // makeScannedPath builds the *scannedPath sent downstream. Debug

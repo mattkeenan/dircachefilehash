@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -15,15 +16,23 @@ import (
 // (e.g. a blocking FIFO open) fails rather than stalling the suite.
 func runDcfhIn(t *testing.T, bin, dir string, args ...string) (string, error) {
 	t.Helper()
+	var out bytes.Buffer
+	err := runDcfhTo(t, &out, &out, bin, dir, args...)
+	return out.String(), err
+}
+
+// runDcfhTo is runDcfhIn with a choice of where the output goes.
+func runDcfhTo(t *testing.T, stdout, stderr *bytes.Buffer, bin, dir string, args ...string) error {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...) //nolint:gosec // G204: test binary
-	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
+	cmd.Dir, cmd.Stdout, cmd.Stderr = dir, stdout, stderr
+	err := cmd.Run()
 	if ctx.Err() != nil {
-		t.Fatalf("dcfh %v timed out:\n%s", args, out)
+		t.Fatalf("dcfh %v timed out:\n%s%s", args, stdout, stderr)
 	}
-	return string(out), err
+	return err
 }
 
 // TestDiffMainVsIndexFile is the KD12 crash case: on the baseline,

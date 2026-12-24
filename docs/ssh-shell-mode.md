@@ -14,10 +14,11 @@ you can't upload binaries.
 
 ## Remote requirements
 
-- **GNU find** with `-printf` support. BSD/macOS find does not work.
+- **GNU find** with `-printf`, `-readable`, `-executable` and
+  `-ignore_readdir_race`. BSD/macOS find does not work.
 - **coreutils** (`sha1sum`, `sha256sum`, `sha512sum`).
 - A POSIX shell (`/bin/sh`); the remote login shell runs the pipeline via
-  `sh -c`, so anything that supports `cd && find | sort` is sufficient.
+  `sh -c`, so anything that supports `cd && find` is sufficient.
 
 ## Invoker recommendations
 
@@ -38,10 +39,19 @@ nothing else is needed.
 
 ## Limitations
 
-- **Paths containing tab or newline characters are not representable.** The
-  wire format is tab-separated, newline-delimited; records with embedded
-  separators would corrupt parsing. This is a known shell-mode-only
-  constraint — use `ssh://` (wire mode) if you need to audit such paths.
+- **A file name with a newline fails the command.** Such a name cannot be
+  passed safely to the hash tools through every login shell. This is a known
+  shell-mode-only constraint — use `ssh://` (wire mode) if you need to audit
+  such paths.
+- **Directories that cannot be read are left as they are.** A directory that
+  the remote user may not list or enter keeps its entries in the index, is not
+  reported as deleted, and gives a warning. Name it in the ignore file to drop
+  it.
+- **Any other error of `find` fails the command**, and its message is shown:
+  dcfh cannot tell what was missed. An example is a file server that refuses
+  what the permissions allow, or a directory that is removed during the scan.
+  `find` goes through ignored directories too, so the ignore file does not
+  help against such an error.
 - **No hash cache.** The shell variant is inherently stateless on the remote
   side (each RPC is a fresh ssh invocation). For repeated scans of a large
   tree, prefer `ssh://` with `--remote-cache` if that's available.

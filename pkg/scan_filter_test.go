@@ -24,10 +24,10 @@ func TestScanIgnoreStatAndFilter(t *testing.T) {
 
 	// Without ScanIgnore set, both files survive statAndFilter.
 	sr := ms.scanRun()
-	if _, _, ok := ms.statAndFilter(sr, keep); !ok {
+	if _, _, ok, _ := ms.statAndFilter(sr, keep); !ok {
 		t.Errorf("keep should pass with nil ScanIgnore")
 	}
-	if _, _, ok := ms.statAndFilter(sr, drop); !ok {
+	if _, _, ok, _ := ms.statAndFilter(sr, drop); !ok {
 		t.Errorf("drop should pass with nil ScanIgnore")
 	}
 
@@ -38,10 +38,10 @@ func TestScanIgnoreStatAndFilter(t *testing.T) {
 	}
 	sr.ScanIgnore = expr
 
-	if _, _, ok := ms.statAndFilter(sr, keep); !ok {
+	if _, _, ok, _ := ms.statAndFilter(sr, keep); !ok {
 		t.Errorf("keep should still pass with ScanIgnore = *.tmp")
 	}
-	if _, _, ok := ms.statAndFilter(sr, drop); ok {
+	if _, _, ok, _ := ms.statAndFilter(sr, drop); ok {
 		t.Errorf("drop should be filtered by ScanIgnore = *.tmp")
 	}
 }

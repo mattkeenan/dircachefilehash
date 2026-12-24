@@ -81,6 +81,7 @@ elided for brevity.
 | `pkg/algorithm_hash_manager.go` | Cookie-based hash submission + completion ordering. |
 | `pkg/metastore.go` | The `MetaStore` struct definition, constructors, and high-level helpers (`CreateMetaStore`). |
 | `pkg/scan.go` | Filesystem walk + symlink traversal + scan-supporting types (`scannedPath`, `hashJobStart`). |
+| `pkg/unread.go` | `unreadPlaces`: what a scan could not look at, and the judgement of its errors. |
 
 ### Layer 4 — Core operations
 
@@ -229,6 +230,11 @@ hashes from the cache: a deletion mark in it never stands in for an entry of
 `main.idx`. An update without paths then removes `cache.idx`. One with paths
 scans nothing outside them, so it writes `cache.idx` again by copying the
 entries outside, and leaves out those inside.
+
+A path that is missing from the scan counts as deleted, unless the scan could
+not look there (`pkg/unread.go`). Then `update` keeps the entry of `main.idx`,
+and `status` writes `cache.idx` without an entry for that path, which means
+"as in `main.idx`".
 
 The comment at `pkg/pipeline_status.go:9` says it explicitly: "the
 resulting cache file IS the status." Anyone who edits the status path

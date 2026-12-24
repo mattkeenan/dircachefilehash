@@ -60,16 +60,18 @@ func TestParseFindEpochNs(t *testing.T) {
 func TestParseFindOutput(t *testing.T) {
 	// Fabricated find -printf output: one dir + one regular + one symlink.
 	// Order is scrambled to verify the parser re-sorts.
-	// Fields: path \t y \t size \t perm \t uid \t gid \t mtime \t ctime \t dev \t link
-	raw := strings.Join([]string{
+	// Fields: path, y, size, perm, uid, gid, mtime, ctime, dev, link. Written
+	// with tabs here, and ended by a NUL byte each in the output.
+	raw := strings.ReplaceAll(strings.Join([]string{
 		"./b.txt\tf\t5\t644\t1000\t1000\t1704729600.0\t1704729600.0\t2049\t",
 		"./a\td\t4096\t755\t1000\t1000\t1704729600.0\t1704729600.0\t2049\t",
 		"./a/link\tl\t7\t777\t1000\t1000\t1704729600.0\t1704729600.0\t2049\t/etc/passwd",
 		".\td\t4096\t755\t1000\t1000\t1704729600.0\t1704729600.0\t2049\t",
 		"./sock\ts\t0\t660\t1000\t1000\t1704729600.0\t1704729600.0\t2049\t", // dropped
-	}, "\n") + "\n"
+		"./a\tunread\t\t\t\t\t\t\t\t",
+	}, "\t")+"\t", "\t", "\x00")
 
-	files, err := parseFindOutput([]byte(raw))
+	files, unread, err := parseFindOutput([]byte(raw))
 	if err != nil {
 		t.Fatalf("parseFindOutput: %v", err)
 	}
@@ -81,6 +83,10 @@ func TestParseFindOutput(t *testing.T) {
 	wantPaths := []string{"a", "a/link", "b.txt"}
 	if !reflect.DeepEqual(paths, wantPaths) {
 		t.Errorf("paths = %v, want %v (sort + skip-root + skip-socket)", paths, wantPaths)
+	}
+
+	if !slices.Equal(unread, []string{"a"}) {
+		t.Errorf("unread = %q, want a", unread)
 	}
 
 	// Spot check the symlink record preserves its target.
@@ -102,12 +108,29 @@ func TestParseFindOutput(t *testing.T) {
 	}
 }
 
-func TestParseFindLineRejectsMalformed(t *testing.T) {
-	// Fewer than 10 fields must error — a truncated response shouldn't
-	// silently produce partial results.
-	if _, _, err := parseFindLine("onlyone"); err == nil {
-		t.Error("parseFindLine: expected error for 1 field")
+func TestParseFindOutputRejectsMalformed(t *testing.T) {
+	// A truncated response shouldn't silently produce partial results.
+	root := findRecord(".", "d", "")
+	if _, _, err := parseFindOutput([]byte(root)); err != nil {
+		t.Fatalf("a complete response: %v", err)
 	}
+	for what, raw := range map[string]string{
+		"no output":     "",
+		"one field":     "onlyone\x00",
+		"no last NUL":   strings.TrimSuffix(root, "\x00"),
+		"half a record": root + "./a\x00f\x00",
+		"a bad size":    root + strings.Replace(findRecord("./a", "f", ""), "\x005\x00", "\x00five\x00", 1),
+	} {
+		if files, _, err := parseFindOutput([]byte(raw)); err == nil {
+			t.Errorf("%s: accepted, with %d files", what, len(files))
+		}
+	}
+}
+
+// findRecord is what find prints for one path. The numbers of an unread one are
+// empty in real output, and not looked at.
+func findRecord(path, kind, target string) string {
+	return strings.Join([]string{path, kind, "5", "644", "1", "1", "1704729600.0", "1704729600.0", "2049", target}, "\x00") + "\x00"
 }
 
 func TestParseHashOutput(t *testing.T) {
@@ -146,13 +169,16 @@ func TestBuildFindPipelineQuotesRoot(t *testing.T) {
 	p := buildFindPipeline("/awk ward/root")
 	wantSubs := []string{
 		"cd '/awk ward/root'",
-		"find . -printf",
-		"| LC_ALL=C sort",
+		"&& find . -ignore_readdir_race -printf",
+		"-type d '(' -not -readable -o -not -executable ')' -printf",
 	}
 	for _, s := range wantSubs {
 		if !strings.Contains(p, s) {
 			t.Errorf("pipeline missing %q: %s", s, p)
 		}
+	}
+	if strings.ContainsAny(p, "|!>") {
+		t.Errorf("the exit code and the messages of find are lost, or csh expands it: %s", p)
 	}
 }
 

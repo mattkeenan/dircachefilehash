@@ -43,6 +43,13 @@ The scan refreshes the cache against on-disk truth regardless of
 filters; --ignore is the one exception, since it can short-circuit
 the scan walker.
 
+What cannot be read, such as a directory of another user, is not
+reported as deleted: status prints a warning for each such place, and the
+exit code stays 0. Name the place in .dcfh/ignore to silence it. If the
+root of the repository cannot be read, status fails. The empty mount
+point of a disk that is not mounted can be read, so the files of the disk
+count as deleted.
+
 --interactive-tree opens a gdu-style full-screen tree of the result
 after the run, for ad-hoc browsing. It is TTY-only: ignored with
 --json or when stdout is piped, and never modifies the index.`,

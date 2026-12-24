@@ -50,6 +50,25 @@ func launchInteractiveTree(ctx context.Context, repo dcfh.Repo, title string, cs
 	}
 }
 
+// maxWarningLines is how many warnings printWarnings shows in full.
+const maxWarningLines = 10
+
+// printWarnings writes warnings to stderr, and only counts those after the
+// first few. JSON output has them all, so nothing is written for it. Call it
+// after the viewer has closed, which would cover the lines.
+func printWarnings(stderr io.Writer, format OutputFormat, warnings []string) {
+	if format == OutputJSON {
+		return
+	}
+	shown := warnings[:min(len(warnings), maxWarningLines)]
+	for _, w := range shown {
+		_, _ = fmt.Fprintf(stderr, "Warning: %s\n", dcfh.SanitiseLabel(w))
+	}
+	if left := len(warnings) - len(shown); left > 0 {
+		_, _ = fmt.Fprintf(stderr, "Warning: %d more; --json lists them all\n", left)
+	}
+}
+
 // diffEnvelope selects the JSON shape runDiffLike emits.
 type diffEnvelope int
 
@@ -72,8 +91,8 @@ type diffLikeRequest struct {
 	metaDir      string
 }
 
-// runDiffLike opens the repo, runs the diff, renders the report and then,
-// best-effort, the interactive tree. It owns the repo's lifetime so the
+// runDiffLike opens the repo, runs the diff, renders the report, then,
+// best-effort, the interactive tree, and last the warnings. It owns the repo's lifetime so the
 // tree always launches before repo.Close(): the TUI holds index-derived
 // labels for its whole session, and inverting the order would fault after
 // entering the alternate screen and leave the terminal raw.
@@ -122,6 +141,7 @@ func runDiffLike(ctx context.Context, req diffLikeRequest) error {
 		// status's tree is byte-identical to before: merged-index source,
 		// tombstones supply deleted sizes.
 		launchInteractiveTree(ctx, repo, "status", cs, interactiveTreeWanted(req.treeWanted))
+		printWarnings(os.Stderr, getOutputFormat(), result.Warnings)
 		return nil
 	}
 	var opts []dcfh.TreeOption
@@ -134,6 +154,7 @@ func runDiffLike(ctx context.Context, req diffLikeRequest) error {
 	cs.DeletedSizes = result.DeletedSizes
 	title := displayLabel(req.left) + " -> " + displayLabel(req.right)
 	launchInteractiveTree(ctx, repo, title, cs, interactiveTreeWanted(req.treeWanted), opts...)
+	printWarnings(os.Stderr, getOutputFormat(), result.Warnings)
 	return nil
 }
 
@@ -166,6 +187,7 @@ func renderStatusLike(ctx context.Context, repo dcfh.Repo, req diffLikeRequest, 
 				Since:         sinceStr,
 			},
 			IndexInfo: IndexInfo{FileCount: info.EntryCount},
+			Warnings:  result.Warnings,
 		})
 		return nil
 	}
@@ -197,6 +219,7 @@ type StatusOutput struct {
 	Deleted    []string      `json:"deleted"`
 	Summary    StatusSummary `json:"summary"`
 	IndexInfo  IndexInfo     `json:"index_info"`
+	Warnings   []string      `json:"warnings,omitempty"`
 }
 
 type StatusSummary struct {
@@ -447,7 +470,7 @@ func renderDiffHuman(w io.Writer, leftLabel, rightLabel string, sr *dcfh.StatusR
 // and `dcfh snapshot status`. Keeps the two paths from drifting on field
 // names, ordering, or summary shape.
 func outputDiffJSON(left, right string, sr *dcfh.StatusResult) {
-	outputJSON(map[string]any{
+	out := map[string]any{
 		"left":     left,
 		"right":    right,
 		"modified": sr.Modified,
@@ -462,7 +485,11 @@ func outputDiffJSON(left, right string, sr *dcfh.StatusResult) {
 			DeletedBytes:  sr.DeletedBytes,
 			HasChanges:    sr.HasChanges(),
 		},
-	})
+	}
+	if len(sr.Warnings) > 0 {
+		out["warnings"] = sr.Warnings
+	}
+	outputJSON(out)
 }
 
 // statusFraming derives the status-style framing values (working-dir relative

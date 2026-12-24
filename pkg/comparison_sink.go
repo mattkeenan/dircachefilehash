@@ -53,6 +53,10 @@ type scanWriteSink struct {
 	// so a file that the scan does not name is not a deleted one, and the old
 	// entry stays. Empty means that everything was scanned.
 	paths []string
+
+	// unread is what the scan could not look at. A file there that the scan does
+	// not name is not a deleted one either.
+	unread *unreadPlaces
 }
 
 // newScanWriteSink creates the unified update/cache-refresh sink. The
@@ -143,21 +147,30 @@ func (s *scanWriteSink) OnMatch(left, right BinaryEntryInterface) error {
 	return s.emitHashed(right, OpModified)
 }
 
-// OnLeftOnly handles entries only in the existing index. Outside the paths they
-// stay. Inside, they are deleted from disk: Canonical drops them (main.idx
-// omits deletions); Delta keeps them so the cache reflects what was removed.
+// OnLeftOnly handles entries only in the existing index. Outside the paths, and
+// where the scan could not look, they stay as they are. All others are deleted
+// from disk: Canonical drops them (main.idx omits deletions); Delta keeps them
+// so the cache reflects what was removed.
 func (s *scanWriteSink) OnLeftOnly(entry BinaryEntryInterface) error {
 	// An already-tombstoned left entry is not a new deletion — skip it
 	// for both the change-set and the emit (matches diffComparisonSink).
 	if isDeleted, err := entry.IsDeleted(); err == nil && isDeleted {
 		return nil
 	}
-	inside, err := s.inside(entry)
+	path, err := entry.RelativePath()
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to get entry path: %w", err)
 	}
-	if !inside {
+	if !insidePaths(s.paths, path) {
 		return s.emit(entry, OpUnchanged, false)
+	}
+	// The scan could not look there: main.idx keeps the entry, and nothing in
+	// cache.idx means "as in main.idx".
+	if s.unread.covers(path) {
+		if s.policy == scanWriteCanonical {
+			return s.emit(entry, OpUnchanged, false)
+		}
+		return nil
 	}
 	s.record(OpDeleted, entry)
 	if s.policy == scanWriteCanonical {
@@ -248,10 +261,14 @@ func (s *scanWriteSink) emit(entry BinaryEntryInterface, op PipelineOp, hash boo
 // — that's the post-change shape users filter on. Failed predicate
 // evaluations are silently dropped (treated as non-match) to keep status
 // useful in the face of e.g. a transient mmap error on one entry.
+//
+// unread, when non-nil, names what the fs-scan side could not look at. That
+// side answers there with the entry of main.idx, so nothing below is compared.
 type diffComparisonSink struct {
 	result *StatusResult
 	filter FilterExpr
 	ctx    *FilterContext
+	unread *unreadPlaces
 }
 
 func newDiffComparisonSink(filter FilterExpr) *diffComparisonSink {
@@ -266,9 +283,13 @@ func newDiffComparisonSink(filter FilterExpr) *diffComparisonSink {
 	}
 }
 
-// keep returns true when entry passes the filter (or no filter is set).
+// keep returns true when entry was looked at, and passes the filter (or no
+// filter is set).
 // Errors collapse to "skip this entry" — see the type comment for why.
 func (s *diffComparisonSink) keep(entry BinaryEntryInterface) bool {
+	if path, err := entry.RelativePath(); err == nil && s.unread.covers(path) {
+		return false
+	}
 	if s.filter == nil {
 		return true
 	}

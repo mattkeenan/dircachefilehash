@@ -61,6 +61,7 @@ func runUpdatePipeline(ctx context.Context, ms *MetaStore, sr *ScanRun, leftIter
 	wg.Go(func() {
 		sink := newScanWriteSink(ctx, rb, cache, scanWriteCanonical, hashCh, bypassCh, collector)
 		sink.paths = paths
+		sink.unread = &sr.unread
 		adapter := newSinkCallbackAdapter(sink)
 		rightIter := NewFilesystemScanIterator(ctx, sr, paths, "scan")
 		err := hwangLin(leftIter, rightIter, adapter, ctx)
@@ -273,6 +274,8 @@ func promoteMainIndex(ms *MetaStore, tempName string, totals RepoStats) error {
 // function performs the work, the caller serialises the calls.
 func (ms *MetaStore) performPipelineScan(ctx context.Context, sr *ScanRun, paths []string, left BinaryEntryIterator, cache *skiplistWrapper, collector *changeCollector) (RepoStats, error) {
 	defer VerboseEnter()()
+
+	sr.needUnreadList = true
 
 	// Generate timestamped main index filename
 	tempMainIndexFileName := ms.GenerateTimestampedFileName("main")

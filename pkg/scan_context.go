@@ -1,6 +1,9 @@
 package dircachefilehash
 
-import "os"
+import (
+	"fmt"
+	"os"
+)
 
 // ScanRun bundles the per-invocation instruments and scratch state used
 // by territory-reading verbs (Diff, Apply, Groups). The Repo impl
@@ -16,7 +19,7 @@ import "os"
 // call. Scratch fields (filterEnt/filterCtx) are reused across the
 // scan-walker hot path so a million-file scan stays allocation-free,
 // but they assume a single goroutine drives the scan stage of any one
-// call.
+// call. Only unread is shared between goroutines, and it guards itself.
 //
 // Fields the metaphor would call "scan-synchronisation" (mutex,
 // in-progress flag, last error) are *not* here — those are per-Repo
@@ -39,11 +42,32 @@ type ScanRun struct {
 	// is authoritative; this is a push-down optimisation only.
 	ScanIgnore FilterExpr
 
+	// unread is what the walk could not look at: the comparison must not take
+	// it for deleted.
+	unread unreadPlaces
+
+	// needUnreadList makes a walk fail if the remote side does not say what it
+	// could not read. noUnreadList notes that it did not say.
+	needUnreadList bool
+	noUnreadList   bool
+
 	// scratch storage reused per chokepoint hit so a million-file scan
 	// doesn't allocate a million adapters and contexts. Single-goroutine
 	// only (see Lifetime note above).
 	filterEnt scanFilterEntry
 	filterCtx FilterContext
+}
+
+// warnings names what the scan could not look at, one warning for each place.
+func (sr *ScanRun) warnings() []string {
+	var out []string
+	if sr.noUnreadList {
+		out = append(out, "the remote dcfh does not say what it could not read: such files count as deleted here. Upgrade it")
+	}
+	for _, place := range sr.unread.places() {
+		out = append(out, fmt.Sprintf("could not read %q: what is there counts as unchanged", place))
+	}
+	return out
 }
 
 // scanRun returns a fresh ScanRun pointing at ms with default-local

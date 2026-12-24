@@ -108,6 +108,10 @@ type ScanRequest struct {
 	Symlinks string    `json:"symlinks,omitempty"` // matches --symlinks modes
 	Ignores  []string  `json:"ignores,omitempty"`  // .dcfhignore-style patterns
 	Cache    CacheMode `json:"cache,omitempty"`
+
+	// WantUnread says that the caller understands ScanResponse.Unread. Without
+	// it the scan fails if there is anything that it could not read.
+	WantUnread bool `json:"want_unread,omitempty"`
 }
 
 // ScanResponse carries the sorted FileMeta slice. Sort order is
@@ -119,6 +123,12 @@ type ScanRequest struct {
 // so neither side has to buffer the whole response in memory.
 type ScanResponse struct {
 	Files []FileMeta `json:"files"`
+
+	// Unread names what the scan could not look at, in the form of
+	// FileMeta.Path. What is below such a path may exist without being in
+	// Files. Empty says that nothing was missed, and nil, from an older remote
+	// side, that nobody knows.
+	Unread []string `json:"unread,omitzero"`
 }
 
 // HashRequest asks the remote to hash the listed paths (relative to the

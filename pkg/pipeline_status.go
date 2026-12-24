@@ -50,6 +50,7 @@ func RunStatusPipeline(callerCtx context.Context, ms *MetaStore, sr *ScanRun, ca
 	// Delta (cache-refresh) pass: never collect change-set labels here —
 	// that is the canonical update pass's job (see comparison_sink.go).
 	sink := newScanWriteSink(ctx, rb, cacheSkiplist, scanWriteDelta, hashCh, bypassCh, nil)
+	sink.unread = &sr.unread
 
 	// --- Stage 1: Compare (main.idx vs filesystem) ---
 	wg.Go(func() {
