@@ -4,6 +4,53 @@ Per-task record of changes to dircachefilehash, maintained through the CWF workf
 
 Pre-CWF history — organised by release version under Keep a Changelog / Semantic Versioning, plus the earlier rejected-design log — is preserved in [`docs/changelog-old.md`](docs/changelog-old.md).
 
+## Task 41: remove javascript actions from ci
+
+### Status: Complete (2026-12-24; about 1.3 active hours measured by CwF, estimate 1.4)
+### Impact: CI no longer runs JavaScript actions, so no npm package that this project chose runs beside its code. The pre-commit hook and CI now run the same checks, each from its own list.
+
+### Changes
+- **CI**: the three actions are shell steps. The linter's download is checked against a SHA-256 in the workflow, the job token can only read, nothing is cached between runs, and each job stops after 15 minutes. The `lint` job is now called `checks`, and also runs the vulnerability scan and the race tests.
+- **Shared checks**: `lint-config`, `fix-check`, `lint`, `vulncheck` and `test-race` are `make` targets. The last line of `.githooks/pre-commit` and one line of `ci.yml` say which of them each runs.
+- **Hook**: any change to a Go file, `go.mod` or `go.sum` runs its whole list, on the whole project. It refuses a partly staged Go file instead of committing the unstaged part. The gopls step and `--all` are gone.
+- **README**: how to turn the hook on, and the tools it needs.
+
+### Notable
+- A new linter version now means two changes in `ci.yml`: the version and its checksum.
+- The hook takes about 21 s for a Go commit, as before.
+- The new workflow first runs on GitHub at the next push.
+
+### Retired Backlog Items
+#### CI runs the tests without the race detector
+
+<!-- UID: cqKPtmBLsj8KCn2Kq-1DhQ -->
+
+CI runs `make test`, which is `go test ./...`. Only `.githooks/pre-commit` uses the race detector (`go test -race -short ./...`). The viewer tests fixed in Task 37 failed only under the race detector, so CI would not have shown it, and a commit made without the hook gets no race test at all.
+
+A possible fix is one more step in the `test` job of `.github/workflows/ci.yml` with the hook's command. It takes well under a minute on a developer's machine.
+
+#### Pre-commit lint misses staged Go code when the tree is dirty
+
+<!-- UID: 8FPC32hCuYTeRJeZD9NG5Q -->
+
+.githooks/pre-commit runs golangci-lint run --new. With any unstaged or untracked file present, --new looks only at those changes, so staged Go code is reported as "0 issues" and committed unlinted. Seen with golangci-lint 2.15.0: a staged file with an ignored error passes while another tracked file is modified, and is caught (gosec G104) when it is untracked. Predates Task 35. Likely fix: --new-from-rev=HEAD; check it in a clean tree, a dirty tree and one with untracked files.
+
+<!-- Note: The hook now lints the whole project with `make lint`, instead of narrowing the run with `--new-from-rev`. -->
+
+#### Pre-commit commits unstaged hunks of partly staged Go files
+
+<!-- UID: ge64QpiJf10o4xEYFFQsZg -->
+
+In staged mode .githooks/pre-commit runs git add on every staged Go file that gofmt reformats or that differs from the index, so hunks left out with git add -p are committed without a message. Predates Task 35, which only made CwF check the re-staged content. Likely fix: before gofmt, refuse if a staged Go file also has unstaged changes. Best done with "Pre-commit lint misses staged Go code when the tree is dirty", which is in the same hook.
+
+#### pre-commit --all fails at gopls on the non-Linux fsdedupe files
+
+<!-- UID: 8fbBzcbkgQjJGL3L-vCdZg -->
+
+`.githooks/pre-commit --all` stops at the gopls step with 37 errors such as "unknown field Mtim in struct literal of type syscall.Stat_t [darwin]". The cause is `pkg/fsdedupe/fsdedupe_other.go` and its test (`//go:build !linux`): naming them on the gopls command line makes it load a darwin view of `pkg`, which does not build there. Without those two files gopls reports nothing. Commits are not affected unless they stage one of the two. Reproduce: `git ls-files '*.go' | xargs gopls check -severity=error`. It fails the same way with go1.27.4 and go1.27.5. A possible fix is to pass gopls only the files that build on the current platform.
+
+<!-- Note: Settled by removing both the gopls step and `--all`; the files gopls loads are not filtered. -->
+
 ## Task 40: bound the update reorder buffer
 
 ### Status: Complete (2026-12-23; about 1.4 active hours measured by CwF, estimate 3.2)

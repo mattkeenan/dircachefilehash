@@ -98,10 +98,37 @@ install-dcfhfind: dcfhfind
 install-dcfhfix: dcfhfix
 	cp dcfhfix $(shell go env GOBIN)/dcfhfix
 
-# Run linting (requires golangci-lint)
+# Checks shared by .githooks/pre-commit and CI: each names the ones it wants.
+# A check only reports; it changes no tracked file. They need the generated
+# version constants: run `make generate` once in a fresh clone. ci.yml names
+# the versions of golangci-lint and govulncheck.
+
+# Run linting, formatting included (requires golangci-lint)
 .PHONY: lint
 lint:
 	golangci-lint run
+
+# Check the linter's own configuration (requires golangci-lint)
+.PHONY: lint-config
+lint-config:
+	golangci-lint config verify
+
+# Fail if go fix has a change to make
+.PHONY: fix-check
+fix-check:
+	go fix -diff ./...
+
+# Scan for known vulnerabilities (requires govulncheck)
+.PHONY: vulncheck
+vulncheck:
+	govulncheck ./...
+
+# Run the short tests under the race detector.
+# checkptr stays ON: the zero-copy accessors use unsafe.Add, which preserves
+# pointer provenance so checkptr can follow the arithmetic (task 10).
+.PHONY: test-race
+test-race:
+	go test -race -short ./...
 
 # Format code
 .PHONY: fmt
@@ -137,6 +164,10 @@ help:
 	@echo "  install-dcfhfind - Install only dcfhfind to GOBIN"
 	@echo "  install-dcfhfix - Install only dcfhfix to GOBIN"
 	@echo "  lint        - Run linting (requires golangci-lint)"
+	@echo "  lint-config - Check the linter's configuration (requires golangci-lint)"
+	@echo "  fix-check   - Fail if go fix has a change to make"
+	@echo "  vulncheck   - Scan for known vulnerabilities (requires govulncheck)"
+	@echo "  test-race   - Run the short tests under the race detector"
 	@echo "  fmt         - Format code"
 	@echo "  tidy        - Run go mod tidy"
 	@echo "  dev         - Format, tidy, and test"

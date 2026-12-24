@@ -162,7 +162,7 @@ Two distinct, complementary mechanisms guard this repo. They are not interchange
 
 ### 1. Static analysis: `gosec` via golangci-lint
 
-`gosec` runs as a linter inside `.golangci.yml` (not as a standalone binary), so it fires on every `golangci-lint` invocation — including the `.githooks/pre-commit` staged (`--new`) gate. It guards new code for all rules that are not explicitly excluded.
+`gosec` runs as a linter inside `.golangci.yml` (not as a standalone binary), so it fires on every `golangci-lint` invocation — including `make lint`, which `.githooks/pre-commit` and CI both run on the whole project. It guards the code for all rules that are not explicitly excluded.
 
 - **Rule excludes** (`linters.settings.gosec.excludes`) are architectural/intentional only: G103 (unsafe — the zero-copy/mmap design) and G401/G505 (SHA-1 — git-compatible content addressing). G115 (int-overflow conversion) and G304 (file-path-from-variable) are **no longer excluded**: G115 was re-enabled in task 3.3 once `Dev`/`Ino` widened to `uint64` (format v4), and G304's blanket exclude was converted to per-line `//nolint:gosec // G304` suppressions in task 6 (the triage audit), so the one untrusted-reachable open — `pkg/hash.go`, reached via the wire `RemoteHandler.hashOne` path — carries an explicit guard-citing rationale (`resolveRel`→`hasPathPrefix`) rather than being silently excluded. Note: gosec also emits **G703** ("path traversal via taint analysis") for `os.WriteFile` sites where the destination is taint-tracked (e.g. `pkg/recovery.go`, `pkg/snapshot.go`); these carry per-line G703 suppressions citing the base-name destination.
 - **Test-only false positives** are scoped via an `exclusions.rules` entry `{linters: [gosec], path: _test\.go}`.

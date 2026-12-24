@@ -96,7 +96,7 @@ linters:
 # 3 instances of the same issue (max-same-issues) and capping each linter
 # at 50 (max-issues-per-linter). For a security gate, silently dropping
 # findings is a real gap — a 4th instance of an insecure pattern could
-# pass `--new` review unseen. Lift both caps so gosec surfaces everything.
+# stay unseen. Lift both caps so gosec surfaces everything.
 issues:
   max-same-issues: 0
   max-issues-per-linter: 0

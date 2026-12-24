@@ -128,7 +128,7 @@ No prometheus/expvar/metrics hooks exist anywhere. Optional metrics (timings, th
 ### Task-Type: chore
 ### Priority: Low
 
-CI now resolves the toolchain from `go-version-file: go.mod` (single version, no matrix) after Task 19. A Go-version matrix across supported versions would catch toolchain-specific issues earlier. See also the consolidated CI-enhancements item below.
+CI uses the one Go version on the `toolchain` line of `go.mod` (no matrix). A Go-version matrix across supported versions would catch toolchain-specific issues earlier. See also the consolidated CI-enhancements item below.
 
 ## Task: Fix stale 'see CHANGELOG' reference in pkg/ignore.go
 
@@ -208,7 +208,7 @@ known live trigger.
 
 The tcell viewer (cmd/dcfh/internal/tui) treats every rune as one display column in drawText/truncation. Wide runes (CJK, some emoji) therefore under-count width and can misalign or overlap the size column / stats-pane divider. Cosmetic only — the sanitiser already guarantees no escape bytes reach the terminal. Fix: account for rune width (tcell vendors rivo/uniseg) in drawText and the rune-aware truncation.
 
-## Task: CI enhancements deferred in Task 19 (coverage, caching, actionlint)
+## Task: CI enhancements deferred in Task 19 (coverage, actionlint)
 
 ### UID: FiNAuoQYCjQeG_dbAe_rSQ
 ### Task-Type: chore
@@ -220,13 +220,9 @@ v0.7 tree" and deliberately deferred all CI feature additions. Candidate
 enhancements, none load-bearing for correctness:
 - **Coverage upload** — emit `go test -coverprofile` and publish (e.g. Codecov or
   a job-summary artefact).
-- **Cache key** — `actions/setup-go` already caches modules and builds, keyed on
-  `go.mod`. Set its `cache-dependency-path` input to `go.sum`, so that a change to
-  `go.sum` alone refreshes the cache too.
-- **Local `actionlint`** — add to the toolchain (and optionally the pre-commit
-  gate) so GitHub-Actions syntax errors (like the `golangci-lint-action` `version`
-  input rejecting a `v2.x` wildcard, caught by plan review in Task 19) surface
-  before a PR run rather than on GitHub.
+- **Local `actionlint`** — add to the toolchain (and optionally as one more shared
+  check in the `Makefile`) so GitHub-Actions syntax errors surface before a push
+  rather than on GitHub.
 
 Related: the Go-version-matrix item above ("Test with various Go versions") is the
 matrix half of the same theme; fold together if picked up. Scope is
@@ -581,33 +577,6 @@ For the CwF repository. (1) CHANGELOG 324 implies v2.1 tasks still close, but Se
 
 (4) Seal::phase_closed counts a g- phase as closed only if it has its own passing review seal. When testing changes nothing under review, the testing-exec changeset is empty and no seal can be made, so workflow-manager control says "Finished but not yet committed" for good, although cwf-checkpoint-commit closed the phase.
 
-## Task: Pre-commit lint misses staged Go code when the tree is dirty
-
-### UID: 8FPC32hCuYTeRJeZD9NG5Q
-### Task-Type: bugfix
-### Priority: Medium
-### Identified in: Task 35 (TC-5)
-
-.githooks/pre-commit runs golangci-lint run --new. With any unstaged or untracked file present, --new looks only at those changes, so staged Go code is reported as "0 issues" and committed unlinted. Seen with golangci-lint 2.15.0: a staged file with an ignored error passes while another tracked file is modified, and is caught (gosec G104) when it is untracked. Predates Task 35. Likely fix: --new-from-rev=HEAD; check it in a clean tree, a dirty tree and one with untracked files.
-
-## Task: Pre-commit commits unstaged hunks of partly staged Go files
-
-### UID: ge64QpiJf10o4xEYFFQsZg
-### Task-Type: bugfix
-### Priority: Medium
-### Identified in: Task 35 (f- review, best-practice)
-
-In staged mode .githooks/pre-commit runs git add on every staged Go file that gofmt reformats or that differs from the index, so hunks left out with git add -p are committed without a message. Predates Task 35, which only made CwF check the re-staged content. Likely fix: before gofmt, refuse if a staged Go file also has unstaged changes. Best done with "Pre-commit lint misses staged Go code when the tree is dirty", which is in the same hook.
-
-## Task: pre-commit --all fails at gopls on the non-Linux fsdedupe files
-
-### UID: 8fbBzcbkgQjJGL3L-vCdZg
-### Task-Type: bugfix
-### Priority: Low
-### Identified in: Task 36 (planning)
-
-`.githooks/pre-commit --all` stops at the gopls step with 37 errors such as "unknown field Mtim in struct literal of type syscall.Stat_t [darwin]". The cause is `pkg/fsdedupe/fsdedupe_other.go` and its test (`//go:build !linux`): naming them on the gopls command line makes it load a darwin view of `pkg`, which does not build there. Without those two files gopls reports nothing. Commits are not affected unless they stage one of the two. Reproduce: `git ls-files '*.go' | xargs gopls check -severity=error`. It fails the same way with go1.27.4 and go1.27.5. A possible fix is to pass gopls only the files that build on the current platform.
-
 ## Task: A failed filesystem scan can be mistaken for an empty tree
 
 ### UID: B2zncaxt_na-alnrACpvZQ
@@ -653,17 +622,6 @@ go-git v5.19.1 has two known vulnerabilities, GO-2026-6213 and GO-2026-6214. Bot
 The move removes the risk that a later change starts to use the vulnerable code, and takes the two entries out of the scan's output.
 
 Work: `go get github.com/go-git/go-git/v5@v5.19.2`, `go mod tidy`, then the full tests. `pkg/ignore.go` and its tests cover the part dcfh uses (gitignore patterns). Check that the update does not raise the minimum Go version.
-
-## Task: CI runs the tests without the race detector
-
-### UID: cqKPtmBLsj8KCn2Kq-1DhQ
-### Task-Type: chore
-### Priority: Medium
-### Identified in: Task 37 retrospective (j-retrospective.md)
-
-CI runs `make test`, which is `go test ./...`. Only `.githooks/pre-commit` uses the race detector (`go test -race -short ./...`). The viewer tests fixed in Task 37 failed only under the race detector, so CI would not have shown it, and a commit made without the hook gets no race test at all.
-
-A possible fix is one more step in the `test` job of `.github/workflows/ci.yml` with the hook's command. It takes well under a minute on a developer's machine.
 
 ## Task: Option to keep scans on one filesystem
 
@@ -721,3 +679,11 @@ Task 40 fixed the limit at 65,536 entries (`reorderLimit` in `pkg/reorder_buffer
 - Values: any whole number from 1 up. Zero, a negative or a non-numeric value is an error. There is no "unlimited".
 - The value reaches the buffer when it is created. No command-line flag.
 - The config help and documentation state the cost: about 0.5 kB for each waiting entry, so 65,536 entries are about 32 MiB and 1 million about 500 MiB. Changed files with very long paths take more.
+
+## Task: make fmt does not simplify code as the linter expects
+
+### UID: ZOIJT5dEbPCa8MHexCqG5A
+### Task-Type: hotfix
+### Priority: Low
+
+`make fmt` runs `go fmt ./...`. The linter's `gofmt` formatter also simplifies code (`gofmt -s`), and so does the pre-commit hook since Task 41. So `make lint` can still report a file that `make fmt` has just formatted. `golangci-lint fmt` would use the linter's own configuration.

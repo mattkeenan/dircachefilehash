@@ -172,8 +172,11 @@ Architecture and design documentation lives under [`docs/`](docs/):
 ## Contributing
 
 Contributions are welcome — pull requests, bug reports, and feature suggestions
-alike. Please ensure `go build ./...` and `go test ./...` pass before
-submitting.
+alike. Please ensure `make build` and `make test` pass before submitting.
+
+`git config core.hooksPath .githooks` turns on the pre-commit hook. It runs most
+of the checks that CI runs, and needs `golangci-lint` and `govulncheck` on the
+`PATH`, in the versions that [`ci.yml`](.github/workflows/ci.yml) names.
 
 ## License
 

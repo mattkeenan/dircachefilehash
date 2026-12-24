@@ -1,131 +1,38 @@
 #!/bin/bash
-# Pre-commit hook: format, fix, lint, and test Go code.
+# Pre-commit hook: repair, then check, a commit that touches Go or module files.
 #
-# Default: checks only staged Go files (fast commit-time gate). A commit of
-# go.mod or go.sum without Go files gets the vulnerability scan alone.
-# Pass --all or set DCFH_HOOK_ALL=1 to check every tracked Go file —
-# drops the golangci-lint --new filter, walks the whole repo for
-# gofmt/gopls, and leaves formatting fixes as unstaged working-tree
-# changes rather than re-staging them.
+# Repairs (gofmt, go fix) go into the commit for the staged Go files only. The
+# checks are make targets that CI runs too, and they cover the whole project.
+# To turn one on or off for commits, change the list on the last line.
 
 set -e
-# CwF's hook parts: keep this above the no-Go-files exits below, or they
-# stop running on commits without Go files.
+# CwF's hook parts: keep this above the exit below, or they stop running on
+# commits without Go files.
 .cwf/scripts/command-helpers/cwf-git-hook-dispatch pre-commit "$@"
 
-# Known vulnerabilities in the dependencies and the standard library.
-run_govulncheck() {
-    if ! command -v govulncheck &>/dev/null; then
-        echo "WARNING: govulncheck is not installed, vulnerability scan skipped. To scan: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./..."
-        return 0
-    fi
-    echo "Running govulncheck..."
-    local status=0
-    govulncheck ./... 2>&1 || status=$?
-    case $status in
-        0) ;;
-        3) echo "ERROR: govulncheck found vulnerabilities"; exit 1 ;;
-        *) echo "ERROR: govulncheck could not finish (exit $status); no result"; exit 1 ;;
-    esac
-}
-
-MODE_ALL="${DCFH_HOOK_ALL:-0}"
-for arg in "$@"; do
-    if [ "$arg" = "--all" ]; then
-        MODE_ALL=1
-    fi
-done
-
-if [ "$MODE_ALL" = "1" ]; then
-    echo "Running pre-commit checks (--all: every tracked Go file)..."
-    STAGED_GO_FILES=$(git ls-files '*.go')
-    if [ -z "$STAGED_GO_FILES" ]; then
-        echo "No tracked Go files, nothing to check."
-        exit 0
-    fi
-else
-    echo "Running pre-commit checks..."
-    STAGED_GO_FILES=$(git diff --cached --name-only --diff-filter=ACM -- '*.go')
-    if [ -z "$STAGED_GO_FILES" ]; then
-        if [ -n "$(git diff --cached --name-only --diff-filter=ACM -- go.mod go.sum)" ]; then
-            echo "Module files staged without Go files: vulnerability scan only."
-            run_govulncheck
-        else
-            echo "No staged Go files, skipping checks."
-        fi
-        exit 0
-    fi
+# Deletions and renames count: they can break the build too.
+if git diff --cached --quiet -- '*.go' go.mod go.sum; then
+    echo "No staged Go or module files, skipping checks."
+    exit 0
 fi
 
-# Run go fmt on the selected files (auto-fix; re-stage only in staged mode)
-echo "Running go fmt..."
-UNFORMATTED=$(echo "$STAGED_GO_FILES" | xargs gofmt -l 2>/dev/null)
-if [ -n "$UNFORMATTED" ]; then
-    echo "Formatting:"
-    echo "$UNFORMATTED"
-    echo "$UNFORMATTED" | xargs gofmt -w
-    if [ "$MODE_ALL" != "1" ]; then
-        echo "$UNFORMATTED" | while read -r f; do git add "$f" 2>/dev/null; done
+mapfile -d '' -t staged < <(git diff --cached --name-only -z --diff-filter=d -- '*.go')
+if [ ${#staged[@]} -gt 0 ]; then
+    # Re-staging a repaired file would also commit the hunks left out of it.
+    if ! git diff --quiet -- "${staged[@]}"; then
+        echo "ERROR: staged Go files also have unstaged changes; stage or stash them first:"
+        git diff --name-only -- "${staged[@]}"
+        exit 1
     fi
-fi
-
-# Run go fix
-echo "Running go fix..."
-if ! go fix ./... 2>&1; then
-    echo "ERROR: go fix failed"
-    exit 1
-fi
-# Re-stage any staged files that go fix modified (staged mode only —
-# in --all mode, the loop iterates the whole tree and would be noisy).
-if [ "$MODE_ALL" != "1" ]; then
-    for f in $STAGED_GO_FILES; do
-        if ! git diff --quiet -- "$f" 2>/dev/null; then
-            git add "$f"
-        fi
-    done
-    # The re-staging above can add content CwF's parts have not checked.
+    echo "Repairing: go fix, gofmt..."
+    # Show the repairs, which can be in files outside the commit, then make them.
+    # Code that cannot be repaired fails the checks below. Stopping here would
+    # leave repairs unstaged, and the next commit would be refused for them.
+    make fix-check || go fix ./... || true
+    gofmt -s -l -w -- "${staged[@]}" || true
+    git add -- "${staged[@]}"
+    # The re-staging can add content CwF's parts have not checked.
     .cwf/scripts/command-helpers/cwf-git-hook-dispatch pre-commit "$@"
 fi
 
-# Run gopls diagnostics on staged files (error severity only).
-# gopls check is invoked once with all files to avoid spawning per-file processes.
-if command -v gopls &>/dev/null; then
-    echo "Running gopls diagnostics..."
-    GOPLS_ERRORS=$(echo "$STAGED_GO_FILES" | xargs gopls check -severity=error 2>/dev/null || true)
-    if [ -n "$GOPLS_ERRORS" ]; then
-        echo "gopls found errors:"
-        echo "$GOPLS_ERRORS"
-        exit 1
-    fi
-fi
-
-# Run golangci-lint. In staged mode, --new only flags issues in changed
-# code (legacy stays silent). In --all mode, audit the whole codebase.
-# golangci-lint's govet linter runs the same vet analyzers (configured
-# via enable-all + targeted disables in .golangci.yml), so a separate
-# raw `go vet` pass is redundant.
-if command -v golangci-lint &>/dev/null; then
-    echo "Running golangci-lint..."
-    LINT_ARGS=(run ./...)
-    if [ "$MODE_ALL" != "1" ]; then
-        LINT_ARGS=(run --new ./...)
-    fi
-    if ! golangci-lint "${LINT_ARGS[@]}"; then
-        echo "ERROR: golangci-lint found issues"
-        exit 1
-    fi
-fi
-
-run_govulncheck
-
-# Run go test with race detector.
-# checkptr stays ON: the zero-copy accessors use unsafe.Add, which preserves
-# pointer provenance so checkptr can follow the arithmetic (task 10).
-echo "Running go test -race..."
-if ! go test -race -short ./...; then
-    echo "ERROR: Tests failed"
-    exit 1
-fi
-
-echo "All pre-commit checks passed!"
-exit 0
+make -k fix-check lint vulncheck test-race
