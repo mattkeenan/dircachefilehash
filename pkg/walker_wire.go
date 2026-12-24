@@ -1,6 +1,7 @@
 package dircachefilehash
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -102,7 +103,8 @@ type wireWalker struct {
 // Walk asks for the whole tree whatever the paths, and the comparison takes
 // from it what lies inside them: dcfh remote fails on a path that does not
 // exist, which an update of a removed directory needs. The paths only choose
-// which unread places matter.
+// which unread places matter. Directories are not sent on, as a local walk does
+// not name them either.
 func (w *wireWalker) Walk(ctx context.Context, paths []string, sr *ScanRun, resultChan chan<- *scannedPath) error {
 	defer close(resultChan)
 
@@ -135,7 +137,17 @@ func (w *wireWalker) Walk(ctx context.Context, paths []string, sr *ScanRun, resu
 		return err
 	}
 
+	sr.linkTargets = make(map[string]string)
 	for _, meta := range resp.Files {
+		if meta.Kind == FileKindSymlink && targetIsExact(meta) {
+			sr.linkTargets[meta.Path] = meta.LinkTarget
+		}
+	}
+
+	for _, meta := range resp.Files {
+		if meta.Kind == FileKindDir {
+			continue
+		}
 		select {
 		case resultChan <- metaToScannedPath(meta, w.sess.uri.Path):
 		case <-ctx.Done():
@@ -146,6 +158,15 @@ func (w *wireWalker) Walk(ctx context.Context, paths []string, sr *ScanRun, resu
 }
 
 func (w *wireWalker) Close() error { return nil }
+
+// targetIsExact reports whether the target of a symlink came over unchanged.
+// JSON puts the three bytes of U+FFFD for each one that is not UTF-8, so a
+// changed target is longer than the size says. Not ContainsRune: it also finds
+// such single bytes, which shell mode reports as they are.
+func targetIsExact(link FileMeta) bool {
+	return link.LinkTarget != "" &&
+		(!strings.Contains(link.LinkTarget, "\uFFFD") || int64(len(link.LinkTarget)) == link.Size)
+}
 
 // checkScanReply refuses a reply that main.idx could not hold: every name must
 // be a clean path below the root that fits into an entry, and come after the
@@ -247,17 +268,46 @@ func (h *wireHasher) HashOne(ctx context.Context, relPath string, _ []byte) ([]b
 		return nil, 0, err
 	}
 	if len(resp.Digests) != 1 {
-		return nil, 0, fmt.Errorf("wire hasher: expected 1 digest for %s, got %d", relPath, len(resp.Digests))
+		return nil, 0, fmt.Errorf("the remote side sent %d hashes for one file", len(resp.Digests))
 	}
 	d := resp.Digests[0]
-	if d.Err != "" {
-		return nil, 0, fmt.Errorf("wire hash %s: %s", relPath, d.Err)
+	if d.Path != relPath {
+		return nil, 0, fmt.Errorf("the remote side sent the hash of another file, %q", d.Path)
 	}
-	b, err := hex.DecodeString(d.Hash)
+	if d.Err != "" {
+		// The text is for the debug log, which does not escape it.
+		return nil, 0, fmt.Errorf("%w: %s", errUnhashed, SanitiseLabel(d.Err))
+	}
+	b, err := decodeHash(d.Hash)
 	if err != nil {
-		return nil, 0, fmt.Errorf("decode wire hash for %s: %w", relPath, err)
+		return nil, 0, err
 	}
 	return b, algo.TypeID, nil
+}
+
+// decodeHash refuses what no hash can be. SetHash checks the length.
+func decodeHash(s string) ([]byte, error) {
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		return nil, fmt.Errorf("bad hash from the remote side: %w", err)
+	}
+	if len(bytes.Trim(b, "\x00")) == 0 {
+		return nil, errors.New("bad hash from the remote side: empty, or all zeros")
+	}
+	return b, nil
+}
+
+// HashLink uses what the scan reported: the path means nothing on this machine.
+func (h *wireHasher) HashLink(sr *ScanRun, relPath string) ([]byte, uint16, error) {
+	algo, err := h.resolveAlgo()
+	if err != nil {
+		return nil, 0, err
+	}
+	target, ok := sr.linkTargets[relPath]
+	if !ok {
+		return nil, 0, fmt.Errorf("%w: the remote side did not report the exact target", errUnhashed)
+	}
+	return hashLinkTarget(algo, target), algo.TypeID, nil
 }
 
 func (h *wireHasher) Close() error { return nil }

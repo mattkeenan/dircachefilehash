@@ -4,6 +4,39 @@ Per-task record of changes to dircachefilehash, maintained through the CWF workf
 
 Pre-CWF history — organised by release version under Keep a Changelog / Semantic Versioning, plus the earlier rejected-design log — is preserved in [`docs/changelog-old.md`](docs/changelog-old.md).
 
+## Task 44: stop files without a hash passing as success
+
+### Status: Complete (2026-12-24; about 0.9 active hours measured by CwF, estimate 1.3)
+### Impact: Files that cannot be hashed no longer pass as success: they keep their old entry in `main.idx` with a warning, where they lost their hash without a word and `dupes` then listed them all as copies of each other.
+
+### Changes
+- **Unreadable files**: `update` keeps the old entry, and makes none for a new file. `status`, `diff` and `snapshot status` leave the file out. Each gives a warning, on stderr or in the `warnings` list of the JSON output, and the exit code stays 0. A file that disappears before it is hashed is treated the same way.
+- **Entries without a hash**: they are hashed by the next run that can read the file, and `dupes` leaves them out until then.
+- **Any other failure of hashing**, such as a lost ssh connection, a missing hash tool or a hash that cannot be right, fails the command. `main.idx` does not change.
+- **ssh**: directories are no longer recorded as files; the first `update` drops those of older versions, and `status` reports them as deleted. Symlinks get the hash of the target that the remote side reports, where the link was looked up on the local machine.
+- **Error messages**: control characters in the final error of a command are escaped.
+
+### Notable
+- An older `dcfh remote` that is interrupted still reports each remaining file as unreadable, so upgrade the remote side too.
+- `dcfh remote` reports a lack of open files or memory as an error of the file, so the caller warns and goes on.
+- Tried over a stand-in for `ssh` on the same machine, not over a real connection.
+
+### Retired Backlog Items
+#### Files left without a hash are reported as success and never repaired
+
+<!-- UID: Mq7VI6gjUT1peZ0JrsFNww -->
+
+Two faults that together can leave files without a hash for good.
+
+1. `hashPool.worker` (`pkg/hash_pool.go`) drops every hashing error and lets the entry through with an empty hash. For one unreadable file that is the intended behaviour. It also happens when the whole ssh connection is lost: every remaining file gets an empty hash, `main.idx` is replaced, and the update reports success.
+2. `needsHash` (`pkg/binary_entry_interface.go`) compares metadata only. An unchanged file whose entry has no hash is carried forward, so a later update does not fill it in. This affects local repositories too.
+
+Seen while planning Task 37: before its fix, an update of an ssh repository through the library reported success with no hash for any of 50 files. Task 37 fixes that cause, but a connection that drops for another reason still ends this way.
+
+Decide: should a lost connection fail the update and leave `main.idx` alone, and should an update hash entries that have none?
+
+Also found in Task 40, by reading only: an interrupted `status` on an ssh repository. Ctrl-C reaches the `ssh` process as well. If it ends before dcfh has cancelled its own context, the hashes under way fail as ordinary errors, and their entries can reach the kept `cache-<timestamp>.idx` with empty hashes. Later runs trust them, because they compare metadata only. Treating a cached entry with an empty hash as a miss in the sink's lookup (`emitHashed`) would cover this, a dropped connection and an unreadable file, for `status`.
+
 ## Task 43: stop a failed scan counting as deleted files
 
 ### Status: Complete (2026-12-24; about 1.1 active hours measured by CwF, estimate 1.4)

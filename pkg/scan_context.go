@@ -19,7 +19,8 @@ import (
 // call. Scratch fields (filterEnt/filterCtx) are reused across the
 // scan-walker hot path so a million-file scan stays allocation-free,
 // but they assume a single goroutine drives the scan stage of any one
-// call. Only unread is shared between goroutines, and it guards itself.
+// call. unread is shared between goroutines, and guards itself. linkTargets
+// is complete before the first file leaves the walk, and only read then.
 //
 // Fields the metaphor would call "scan-synchronisation" (mutex,
 // in-progress flag, last error) are *not* here — those are per-Repo
@@ -45,6 +46,10 @@ type ScanRun struct {
 	// unread is what the walk could not look at: the comparison must not take
 	// it for deleted.
 	unread unreadPlaces
+
+	// linkTargets holds the target of each symlink of a remote side, less those
+	// that it could not report exactly.
+	linkTargets map[string]string
 
 	// needUnreadList makes a walk fail if the remote side does not say what it
 	// could not read. noUnreadList notes that it did not say.

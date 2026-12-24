@@ -19,10 +19,13 @@ const (
 // PipelineEntry carries an entry through all pipeline stages.
 // Ownership transfers with the entry — only one goroutine holds it at a time.
 type PipelineEntry struct {
-	Entry     BinaryEntryInterface
-	SeqNum    uint64     // assigned at comparison stage, monotonically increasing
-	Operation PipelineOp // what happened to this file
+	Entry     BinaryEntryInterface // nil once hashing failed and there is no Old
+	SeqNum    uint64               // assigned at comparison stage, monotonically increasing
+	Operation PipelineOp           // what happened to this file
 	NeedsHash bool
+	// Old is the entry to write if the file turns out to be unreadable. Nil if
+	// nothing is to be written then, and never a nil pointer in the interface.
+	Old BinaryEntryInterface
 	// WriteData holds the serialised bytes for this entry. Set before the write
 	// stage and kept alive until after writev() completes, preventing the GC from
 	// collecting backing memory while Iovec.Base still references it.

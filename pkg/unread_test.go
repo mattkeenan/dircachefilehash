@@ -386,7 +386,6 @@ func TestStatusLeavesUnreadOut(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					// ssh repositories have a group of all directories as well.
 					if !slices.ContainsFunc(groups, func(g DuplicateGroup) bool {
 						return slices.Equal(g.Files, []string{"in/sub/s.txt", "out/b.txt"})
 					}) {

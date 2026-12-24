@@ -226,7 +226,8 @@ func (h cancelledHasher) HashOne(ctx context.Context, _ string, _ []byte) ([]byt
 	return nil, 0, ctx.Err()
 }
 
-func (cancelledHasher) Close() error { return nil }
+func (cancelledHasher) HashLink(*ScanRun, string) ([]byte, uint16, error) { return nil, 0, nil }
+func (cancelledHasher) Close() error                                      { return nil }
 
 // TC-11: an entry whose hash was cut short goes no further. A worker that
 // chose between sending it and ending would do so at random, hence the

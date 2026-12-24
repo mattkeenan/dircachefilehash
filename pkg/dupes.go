@@ -96,7 +96,8 @@ func runFindDuplicates(ctx context.Context, ms *MetaStore, sr *ScanRun, flags ma
 			iterErr = err
 			return false
 		}
-		if entry.IsDeleted() || !keep(entry) {
+		// Two entries without a hash are not known to be the same.
+		if entry.IsDeleted() || entry.IsHashEmpty() || !keep(entry) {
 			return true
 		}
 		key := *(*uint64)(unsafe.Pointer(&entry.Hash[0]))

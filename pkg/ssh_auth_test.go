@@ -185,7 +185,7 @@ func TestShellRunnerPassesAuthOpts(t *testing.T) {
 
 	uri := RepoURI{Scheme: "ssh", Transport: TransportShell, Host: "example", Path: "/srv"}
 	run := sshShellRunner(uri)
-	if _, err := run(context.Background(), "true"); err != nil {
+	if _, err := run(context.Background(), "true", nil); err != nil {
 		t.Fatalf("shell runner: %v", err)
 	}
 
@@ -212,7 +212,7 @@ func TestShellRunnerSurfacesHostKeyRejection(t *testing.T) {
 
 	uri := RepoURI{Scheme: "ssh", Transport: TransportShell, Host: "example", Path: "/srv"}
 	run := sshShellRunner(uri)
-	_, err := run(context.Background(), "true")
+	_, err := run(context.Background(), "true", nil)
 	if err == nil {
 		t.Fatal("expected error when ssh rejects the host key")
 	}
@@ -231,7 +231,7 @@ func TestShellRunnerRepeatedCallsShareKnownHosts(t *testing.T) {
 
 	run := sshShellRunner(RepoURI{Scheme: "ssh", Transport: TransportShell, Host: "example"})
 	for i := range 2 {
-		if _, err := run(context.Background(), "true"); err != nil {
+		if _, err := run(context.Background(), "true", nil); err != nil {
 			t.Fatalf("call %d: %v", i, err)
 		}
 	}

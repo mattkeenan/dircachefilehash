@@ -3,8 +3,9 @@ package dircachefilehash
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // shellClient is the ssh+shell WireDriver: every RPC spawns a fresh ssh
@@ -31,8 +33,9 @@ type shellClient struct {
 // shellRunner executes a POSIX-sh pipeline on the remote and returns
 // its stdout. Production uses sshShellRunner; tests inject a local
 // runner that execs `sh -c` so the parser and command-builder logic
-// can be exercised without ssh.
-type shellRunner func(ctx context.Context, pipeline string) ([]byte, error)
+// can be exercised without ssh. stderr gets what the pipeline writes there. If
+// it is nil, the end of that is in the *exec.ExitError of a failed run.
+type shellRunner func(ctx context.Context, pipeline string, stderr io.Writer) ([]byte, error)
 
 func newShellClient(uri RepoURI) *shellClient {
 	return &shellClient{uri: uri, runner: sshShellRunner(uri)}
@@ -40,17 +43,19 @@ func newShellClient(uri RepoURI) *shellClient {
 
 // sshShellRunner builds a shellRunner that pipes the pipeline to ssh as
 // a single remote-command argv — sshd re-wraps it in the remote login
-// shell's -c, so the pipeline executes verbatim. Stderr is forwarded to
-// the invoker's stderr so host-key prompts and find/sha256sum warnings
-// stay visible; only stdout is returned for parsing.
+// shell's -c, so the pipeline executes verbatim. Only stdout is returned for
+// parsing.
 func sshShellRunner(uri RepoURI) shellRunner {
-	return func(ctx context.Context, pipeline string) ([]byte, error) {
+	return func(ctx context.Context, pipeline string, stderr io.Writer) ([]byte, error) {
 		argv, err := sshCommand(uri, []string{pipeline})
 		if err != nil {
 			return nil, err
 		}
 		cmd := exec.CommandContext(ctx, "ssh", argv...) //nolint:gosec // G204: fixed "ssh" binary; argv built from a validated RepoURI (same pattern git/go-git use)
-		cmd.Stderr = os.Stderr
+		cmd.Stderr = stderr
+		// With stderr read here, a ControlMaster that ssh leaves in the
+		// background would otherwise keep Output waiting for its end.
+		cmd.WaitDelay = 2 * time.Second
 		out, err := cmd.Output()
 		if err != nil {
 			return out, fmt.Errorf("ssh shell pipeline: %w", err)
@@ -91,7 +96,7 @@ func (c *shellClient) ScanMetadata(ctx context.Context, req ScanRequest) (*ScanR
 		return nil, fmt.Errorf("shell mode scans the whole tree only, not %q", req.Paths)
 	}
 	pipeline := buildFindPipeline(c.uri.Path)
-	raw, err := c.runner(ctx, pipeline)
+	raw, err := c.runner(ctx, pipeline, os.Stderr) // host-key prompts, and messages of find
 	if err != nil {
 		return nil, err
 	}
@@ -112,11 +117,16 @@ func (c *shellClient) ScanMetadata(ctx context.Context, req ScanRequest) (*ScanR
 	return &ScanResponse{Files: files, Unread: unread}, nil
 }
 
-// HashFiles runs `cd <root> && <algo>sum -- <paths>` on the remote and
-// parses the output. Paths that fail (missing / unreadable) produce no
-// output line; we surface them as PathDigest{Err} to preserve the 1:1
-// order the caller expects. CacheMode is ignored — the shell variant
-// is inherently stateless on the remote side.
+// maxStderr is how much of the end of stderr goes into an error.
+const maxStderr = 1024
+
+// HashFiles runs the command of buildHashPipeline on the remote and parses the
+// output. Paths that fail (missing / unreadable) produce no output line; we
+// surface them as PathDigest{Err} to preserve the 1:1 order the caller
+// expects. The tool then fails too, so its exit code does not tell a lost
+// connection or root from an unreadable file: the line for /dev/null does.
+// CacheMode is ignored — the shell variant is inherently stateless on the
+// remote side.
 func (c *shellClient) HashFiles(ctx context.Context, req HashRequest) (*HashResponse, error) {
 	if len(req.Paths) == 0 {
 		return &HashResponse{}, nil
@@ -126,16 +136,28 @@ func (c *shellClient) HashFiles(ctx context.Context, req HashRequest) (*HashResp
 		return nil, err
 	}
 	pipeline := buildHashPipeline(c.uri.Path, tool, req.Paths)
-	raw, err := c.runner(ctx, pipeline)
-	if err != nil {
-		// sha256sum exits non-zero when any file errored; we still
-		// parse whatever stdout we got and mark missing paths below.
-		if len(raw) == 0 {
-			return nil, err
+	raw, runErr := c.runner(ctx, pipeline, nil)
+	digests, whole, err := parseHashOutput(raw, req.Paths)
+	switch {
+	case !whole && runErr != nil:
+		// Before err: a tool that is killed can leave half a line.
+		return nil, withStderr(runErr)
+	case !whole:
+		return nil, errors.New("the hash tool did not run to its end")
+	case err != nil:
+		return nil, fmt.Errorf("parse hash output: %w", err)
+	}
+	return &HashResponse{Digests: digests}, nil
+}
+
+// withStderr adds the end of what a failed command wrote to stderr.
+func withStderr(err error) error {
+	if ee, ok := errors.AsType[*exec.ExitError](err); ok {
+		if text := bytes.TrimSpace(ee.Stderr); len(text) > 0 {
+			return fmt.Errorf("%w: %s", err, SanitiseLabel(string(text[max(0, len(text)-maxStderr):])))
 		}
 	}
-	digests := parseHashOutput(raw, req.Paths)
-	return &HashResponse{Digests: digests}, nil
+	return err
 }
 
 // buildFindPipeline assembles the remote shell command for ScanMetadata.
@@ -184,15 +206,20 @@ const (
 // buildHashPipeline assembles the remote shell command for HashFiles.
 // sha*sum is called with the relative paths after a chdir to root so
 // its output lines carry the same relative paths the invoker passed,
-// avoiding a server-side strip-prefix step.
+// avoiding a server-side strip-prefix step. The last file is hashEndMarker, so
+// its line shows that the tool ran to its end.
 func buildHashPipeline(root, tool string, paths []string) string {
 	quoted := make([]string, len(paths))
 	for i, p := range paths {
 		quoted[i] = shellQuote(p)
 	}
-	return fmt.Sprintf("cd %s && %s -- %s",
-		shellQuote(root), tool, strings.Join(quoted, " "))
+	return fmt.Sprintf("cd %s && %s -- %s %s",
+		shellQuote(root), tool, strings.Join(quoted, " "), hashEndMarker)
 }
+
+// hashEndMarker is a file that every remote side can read, and that no path in a
+// repository can name.
+const hashEndMarker = "/dev/null"
 
 // hashToolForAlgo maps a dcfh algorithm name to the matching coreutils
 // binary. Only sha1/sha256/sha512 are supported — matching ServerCaps.
@@ -374,44 +401,54 @@ func parseFindEpochNs(s string) (int64, error) {
 var hashNameUnescaper = strings.NewReplacer(`\\`, `\`, `\r`, "\r")
 
 // parseHashOutput decodes `sha*sum` output into PathDigest entries in
-// request order. Output lines are "<hex>  <path>" (two spaces, possibly
-// with a leading "*" binary-mode marker on the path). Request paths with
-// no matching output line get Err — they failed remotely. Order matches
-// req.Paths.
+// request order. Requested paths with no line get Err: they failed remotely.
+// whole tells whether the tool got to hashEndMarker. A line that the tool cannot
+// have written for this request is an error, and the first one is returned. The
+// lines after it are read too, as whole depends on them.
+func parseHashOutput(raw []byte, requested []string) (digests []PathDigest, whole bool, err error) {
+	hashes := make(map[string]string, len(requested))
+	for _, p := range requested {
+		hashes[p] = ""
+	}
+	if len(raw) > 0 {
+		for line := range bytes.SplitSeq(bytes.TrimSuffix(raw, []byte{'\n'}), []byte{'\n'}) {
+			hash, name, ok := parseHashLine(line)
+			_, asked := hashes[name]
+			switch {
+			case ok && name == hashEndMarker:
+				whole = true
+			case ok && asked:
+				hashes[name] = hash
+			case err == nil:
+				err = fmt.Errorf("unexpected line %q", line[:min(len(line), 100)])
+			}
+		}
+	}
+	digests = make([]PathDigest, len(requested))
+	for i, p := range requested {
+		digests[i] = PathDigest{Path: p, Hash: hashes[p]}
+		if hashes[p] == "" {
+			digests[i].Err = "shell hash: no output line (missing or unreadable)"
+		}
+	}
+	return digests, whole, err
+}
+
+// parseHashLine splits "<hash>  <name>", where a "*" for binary mode can stand
+// in place of the second space.
 //
 // A line that starts with a backslash has an escaped name. Undone are the
 // escapes of a backslash and of a carriage return, which some versions of
 // coreutils escape and others do not; a name with a newline never gets here.
-func parseHashOutput(raw []byte, requested []string) []PathDigest {
-	lookup := make(map[string]string, len(requested))
-	for line := range bytes.SplitSeq(raw, []byte{'\n'}) {
-		if len(line) == 0 {
-			continue
-		}
-		line, escaped := bytes.CutPrefix(line, []byte{'\\'})
-		hashBytes, pathBytes, ok := bytes.Cut(line, []byte("  "))
-		if !ok {
-			continue
-		}
-		hashHex := string(hashBytes)
-		path := strings.TrimPrefix(string(pathBytes), "*")
-		if escaped {
-			path = hashNameUnescaper.Replace(path)
-		}
-		// Validate hex to reject malformed lines (coreutils can't emit
-		// these, but tampered output shouldn't silently poison the map).
-		if _, err := hex.DecodeString(hashHex); err != nil {
-			continue
-		}
-		lookup[path] = hashHex
+func parseHashLine(line []byte) (hash, name string, ok bool) {
+	line, escaped := bytes.CutPrefix(line, []byte{'\\'})
+	hashBytes, rest, _ := bytes.Cut(line, []byte{' '})
+	if len(hashBytes) == 0 || len(rest) < 2 || rest[0] != ' ' && rest[0] != '*' {
+		return "", "", false
 	}
-	out := make([]PathDigest, len(requested))
-	for i, p := range requested {
-		if h, ok := lookup[p]; ok {
-			out[i] = PathDigest{Path: p, Hash: h}
-		} else {
-			out[i] = PathDigest{Path: p, Err: "shell hash: no output line (missing or unreadable)"}
-		}
+	name = string(rest[1:])
+	if escaped {
+		name = hashNameUnescaper.Replace(name)
 	}
-	return out
+	return string(hashBytes), name, true
 }

@@ -284,10 +284,14 @@ func (ms *MetaStore) hashSymlinkTargetToBytes(symlinkPath string) ([]byte, uint1
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to read symlink target: %w", err)
 	}
+	return hashLinkTarget(algorithm, targetPath), algorithm.TypeID, nil
+}
 
+// hashLinkTarget hashes the target path of a symlink.
+func hashLinkTarget(algorithm *HashAlgorithm, target string) []byte {
 	hasher := algorithm.NewFunc()
-	hasher.Write([]byte(targetPath))
-	return hasher.Sum(nil), algorithm.TypeID, nil
+	hasher.Write([]byte(target))
+	return hasher.Sum(nil)
 }
 
 // getDefaultHashAlgorithm gets the default hash algorithm from config, falling

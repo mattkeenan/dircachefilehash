@@ -13,9 +13,10 @@ import (
 // update so the post-run interactive-tree viewer can label each path
 // Added/Modified/Deleted. It is written ONLY by the single comparison
 // goroutine (via the canonical scanWriteSink — see comparison_sink.go)
-// and read ONLY after runUpdatePipeline returns (wg.Wait complete), so
-// no lock is needed. A nil *changeCollector means "don't collect" — the
-// default, non-interactive path.
+// and read ONLY after runUpdatePipeline returns, so no lock is needed. That
+// function trims the lists once, after wg.Wait, when no stage runs any longer.
+// A nil *changeCollector means "don't collect" — the default, non-interactive
+// path.
 type changeCollector struct {
 	added    []string
 	modified []string
@@ -46,6 +47,16 @@ func (c *changeCollector) add(op PipelineOp, path string, size int64) {
 		}
 		c.deletedSizes[path] = size
 	}
+}
+
+// drop takes the files that turned out to be unreadable out of the lists. A
+// deletion is never one of them.
+func (c *changeCollector) drop(unhashed func(string) bool) {
+	if c == nil {
+		return
+	}
+	c.added = slices.DeleteFunc(c.added, unhashed)
+	c.modified = slices.DeleteFunc(c.modified, unhashed)
 }
 
 // runUpdate scans the whole repository and updates the index using the
@@ -168,7 +179,8 @@ func (ms *MetaStore) updateSpecificPaths(ctx context.Context, sr *ScanRun, paths
 // writeCacheOutside replaces cache.idx with the entries of cache that lie
 // outside paths. Inside them main.idx is what the scan just saw, so there is
 // no difference left to keep; where the scan could not look, the next status
-// that can finds it again. On an error the new file is removed, as the next
+// that can finds it again. An old entry without a hash is left out: it would hide
+// the one in main.idx from dupes. On an error the new file is removed, as the next
 // load would lay it over cache.idx. cache may be nil.
 func (ms *MetaStore) writeCacheOutside(ctx context.Context, cache *skiplistWrapper, paths []string) (err error) {
 	serialiser := NewEntrySerialiser()
@@ -187,6 +199,11 @@ func (ms *MetaStore) writeCacheOutside(ctx context.Context, cache *skiplistWrapp
 			return fmt.Errorf("failed to get cached path: %w", err)
 		}
 		if insidePaths(paths, path) {
+			continue
+		}
+		if deleted, err := entry.IsDeleted(); err != nil {
+			return fmt.Errorf("failed to read cached entry: %w", err)
+		} else if !deleted && hasNoHash(entry) {
 			continue
 		}
 		data, err := serialiser.Serialise(entry)

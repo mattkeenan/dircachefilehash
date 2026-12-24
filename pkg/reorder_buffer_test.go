@@ -314,7 +314,7 @@ func TestScanWriteSinkSendCancelled(t *testing.T) {
 			sink := newScanWriteSink(ctx, newReorderBuffer(nil), nil, scanWriteCanonical,
 				make(chan *PipelineEntry), make(chan *PipelineEntry), nil)
 			got := make(chan error, 1)
-			go func() { got <- sink.emit(nil, OpUnchanged, hash) }()
+			go func() { got <- sink.emit(&PipelineEntry{NeedsHash: hash}) }()
 			synctest.Wait()
 			cancel()
 			if err := <-got; err != context.Canceled {

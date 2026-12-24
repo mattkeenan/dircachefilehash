@@ -177,6 +177,8 @@ type recordingDriver struct {
 	edit   func([]FileMeta) []FileMeta
 
 	editReply func(*ScanResponse)
+	onHash    func(context.Context, HashRequest) (*HashResponse, error) // in place of the driver; calls come one at a time
+	hashMu    sync.Mutex
 }
 
 func (d *recordingDriver) ScanMetadata(ctx context.Context, req ScanRequest) (*ScanResponse, error) {
@@ -197,6 +199,11 @@ func (d *recordingDriver) HashFiles(ctx context.Context, req HashRequest) (*Hash
 	d.mu.Lock()
 	d.hashed = append(d.hashed, req.Paths...)
 	d.mu.Unlock()
+	if d.onHash != nil {
+		d.hashMu.Lock()
+		defer d.hashMu.Unlock()
+		return d.onHash(ctx, req)
+	}
 	return d.WireDriver.HashFiles(ctx, req)
 }
 

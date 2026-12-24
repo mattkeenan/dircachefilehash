@@ -42,12 +42,14 @@ An ignored file is dropped from the main index if it is inside the
 paths, or if there are none. Once it is no longer ignored,
 ` + "`dcfh status`" + ` reports it as added.
 
-What cannot be read, such as a directory of another user, keeps its
-entries in the main index, and update prints a warning for each such
-place; the exit code stays 0. Name the place in .dcfh/ignore to drop its
-entries and the warning. If the root of the repository cannot be read,
-update fails and changes nothing. The empty mount point of a disk that
-is not mounted can be read, so the files of the disk count as deleted.
+What cannot be read, such as a file or directory of another user, keeps
+its entries in the main index, and update prints a warning for each such
+place; the exit code stays 0. A new file that cannot be read gets no
+entry. The same goes for a file that disappears before it is hashed.
+Name the place in .dcfh/ignore to drop its entries and the warning. If
+the root of the repository cannot be read, update fails and changes
+nothing. The empty mount point of a disk that is not mounted can be read,
+so the files of the disk count as deleted.
 
 --interactive-tree opens a gdu-style full-screen tree of the change
 after the run, for ad-hoc browsing. It is TTY-only: ignored with

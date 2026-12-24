@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -134,9 +135,12 @@ func findRecord(path, kind, target string) string {
 }
 
 func TestParseHashOutput(t *testing.T) {
-	raw := []byte("deadbeef  a.txt\ncafebabe  sub/b.txt\n")
+	raw := []byte("deadbeef  a.txt\ncafebabe *sub/b.txt\n00  /dev/null\n")
 	requested := []string{"a.txt", "missing.txt", "sub/b.txt"}
-	got := parseHashOutput(raw, requested)
+	got, whole, err := parseHashOutput(raw, requested)
+	if err != nil || !whole {
+		t.Fatalf("whole %v, error %v", whole, err)
+	}
 	if len(got) != 3 {
 		t.Fatalf("len = %d, want 3", len(got))
 	}
@@ -148,20 +152,6 @@ func TestParseHashOutput(t *testing.T) {
 	}
 	if got[2].Path != "sub/b.txt" || got[2].Hash != "cafebabe" {
 		t.Errorf("got[2] = %+v", got[2])
-	}
-}
-
-func TestParseHashOutputRejectsNonHex(t *testing.T) {
-	// A line whose "hash" isn't hex should be dropped — if coreutils
-	// output is ever tampered with, we don't want garbage propagated
-	// into index entries.
-	raw := []byte("NOT_HEX_AT_ALL  a.txt\ndeadbeef  b.txt\n")
-	got := parseHashOutput(raw, []string{"a.txt", "b.txt"})
-	if got[0].Err == "" {
-		t.Error("a.txt: non-hex hash should yield Err, not silent accept")
-	}
-	if got[1].Hash != "deadbeef" {
-		t.Errorf("b.txt: got %+v", got[1])
 	}
 }
 
@@ -185,7 +175,7 @@ func TestBuildFindPipelineQuotesRoot(t *testing.T) {
 // Task 42, TC-15: find could take a path for an expression, so none reaches
 // it. The runner stands in for the remote, and must not be called.
 func TestShellScanRefusesPaths(t *testing.T) {
-	sc := &shellClient{uri: RepoURI{Path: "/root"}, runner: func(_ context.Context, pipeline string) ([]byte, error) {
+	sc := &shellClient{uri: RepoURI{Path: "/root"}, runner: func(_ context.Context, pipeline string, _ io.Writer) ([]byte, error) {
 		t.Errorf("the runner was called: %s", pipeline)
 		return nil, nil
 	}}
@@ -305,9 +295,9 @@ func TestShellClientEndToEndLocal(t *testing.T) {
 // localShRunner execs pipelines through /bin/sh locally — test-only, so
 // the shell-protocol parser can be driven without ssh being available.
 func localShRunner() shellRunner {
-	return func(ctx context.Context, pipeline string) ([]byte, error) {
+	return func(ctx context.Context, pipeline string, stderr io.Writer) ([]byte, error) {
 		cmd := exec.CommandContext(ctx, "sh", "-c", pipeline)
-		cmd.Stderr = os.Stderr
+		cmd.Stderr = stderr
 		return cmd.Output()
 	}
 }

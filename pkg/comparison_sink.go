@@ -3,6 +3,7 @@ package dircachefilehash
 import (
 	"context"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 )
@@ -134,17 +135,17 @@ func (s *scanWriteSink) OnMatch(left, right BinaryEntryInterface) error {
 		return err
 	}
 	if !inside {
-		return s.emit(left, OpUnchanged, false)
+		return s.emit(&PipelineEntry{Entry: left})
 	}
 
 	if !needsHash(left, right) {
 		if s.policy == scanWriteCanonical {
-			return s.emit(left, OpUnchanged, false)
+			return s.emit(&PipelineEntry{Entry: left})
 		}
 		return nil
 	}
 	s.record(OpModified, right)
-	return s.emitHashed(right, OpModified)
+	return s.emitHashed(right, left, OpModified)
 }
 
 // OnLeftOnly handles entries only in the existing index. Outside the paths, and
@@ -162,13 +163,13 @@ func (s *scanWriteSink) OnLeftOnly(entry BinaryEntryInterface) error {
 		return fmt.Errorf("failed to get entry path: %w", err)
 	}
 	if !insidePaths(s.paths, path) {
-		return s.emit(entry, OpUnchanged, false)
+		return s.emit(&PipelineEntry{Entry: entry})
 	}
 	// The scan could not look there: main.idx keeps the entry, and nothing in
 	// cache.idx means "as in main.idx".
 	if s.unread.covers(path) {
 		if s.policy == scanWriteCanonical {
-			return s.emit(entry, OpUnchanged, false)
+			return s.emit(&PipelineEntry{Entry: entry})
 		}
 		return nil
 	}
@@ -178,7 +179,7 @@ func (s *scanWriteSink) OnLeftOnly(entry BinaryEntryInterface) error {
 		// but the change-set still wants them — recorded above.
 		return nil
 	}
-	return s.emit(entry, OpDeleted, false)
+	return s.emit(&PipelineEntry{Entry: entry, Operation: OpDeleted})
 }
 
 // OnRightOnly handles entries only in the scan (new files). Both policies
@@ -188,13 +189,14 @@ func (s *scanWriteSink) OnRightOnly(entry BinaryEntryInterface) error {
 		return err
 	}
 	s.record(OpNewFile, entry)
-	return s.emitHashed(entry, OpNewFile)
+	return s.emitHashed(entry, nil, OpNewFile)
 }
 
 // emitHashed routes a known-changed scan entry: try the optional hash
 // lookup first (cache hit → bypass the hash workers), otherwise submit
-// for hashing. Shared by OnMatch's modified branch and OnRightOnly.
-func (s *scanWriteSink) emitHashed(scanned BinaryEntryInterface, op PipelineOp) error {
+// for hashing. Shared by OnMatch's modified branch and OnRightOnly. old is the
+// entry of main.idx, or nil.
+func (s *scanWriteSink) emitHashed(scanned, old BinaryEntryInterface, op PipelineOp) error {
 	if s.hashLookup != nil {
 		path, err := scanned.RelativePath()
 		if err != nil {
@@ -204,11 +206,19 @@ func (s *scanWriteSink) emitHashed(scanned BinaryEntryInterface, op PipelineOp) 
 			// The file exists, so an entry marked as deleted is no source.
 			deleted, err := cached.IsDeleted()
 			if err == nil && !deleted && !needsHash(cached, scanned) {
-				return s.emit(cached, op, false)
+				return s.emit(&PipelineEntry{Entry: cached, Operation: op})
 			}
 		}
 	}
-	return s.emit(scanned, op, true)
+	pe := &PipelineEntry{Entry: scanned, Operation: op, NeedsHash: true}
+	// Nothing in cache.idx means "as in main.idx" already. A directory, from an
+	// older version, is not what the file was before.
+	if s.policy == scanWriteCanonical && old != nil {
+		if mode, err := old.Mode(); err == nil && !os.FileMode(mode).IsDir() {
+			pe.Old = old
+		}
+	}
+	return s.emit(pe)
 }
 
 // Close signals that no more entries will arrive. Closes both output channels.
@@ -218,21 +228,16 @@ func (s *scanWriteSink) Close() error {
 	return nil
 }
 
-// emit reserves a place for the entry, waiting for one if need be, and
-// sends it to the appropriate channel.
-func (s *scanWriteSink) emit(entry BinaryEntryInterface, op PipelineOp, hash bool) error {
+// emit gives pe its place, waiting for one if need be, and sends it to the
+// channel that NeedsHash names.
+func (s *scanWriteSink) emit(pe *PipelineEntry) error {
 	seq, err := s.reorder.Reserve(s.ctx)
 	if err != nil {
 		return err
 	}
-	pe := &PipelineEntry{
-		Entry:     entry,
-		SeqNum:    seq,
-		Operation: op,
-		NeedsHash: hash,
-	}
+	pe.SeqNum = seq
 	ch := s.bypassCh
-	if hash {
+	if pe.NeedsHash {
 		ch = s.hashCh
 	}
 	select {

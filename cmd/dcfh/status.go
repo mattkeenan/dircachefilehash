@@ -43,9 +43,10 @@ The scan refreshes the cache against on-disk truth regardless of
 filters; --ignore is the one exception, since it can short-circuit
 the scan walker.
 
-What cannot be read, such as a directory of another user, is not
-reported as deleted: status prints a warning for each such place, and the
-exit code stays 0. Name the place in .dcfh/ignore to silence it. If the
+What cannot be read, such as a file or directory of another user, is left
+out of the report: status prints a warning for each such place, and the
+exit code stays 0. The same goes for a file that disappears before it is
+hashed. Name the place in .dcfh/ignore to silence it. If the
 root of the repository cannot be read, status fails. The empty mount
 point of a disk that is not mounted can be read, so the files of the disk
 count as deleted.

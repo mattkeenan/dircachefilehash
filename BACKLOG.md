@@ -568,24 +568,6 @@ For the CwF repository. (1) CHANGELOG 324 implies v2.1 tasks still close, but Se
 
 (4) Seal::phase_closed counts a g- phase as closed only if it has its own passing review seal. When testing changes nothing under review, the testing-exec changeset is empty and no seal can be made, so workflow-manager control says "Finished but not yet committed" for good, although cwf-checkpoint-commit closed the phase.
 
-## Task: Files left without a hash are reported as success and never repaired
-
-### UID: Mq7VI6gjUT1peZ0JrsFNww
-### Task-Type: bugfix
-### Priority: High
-### Identified in: Task 37
-
-Two faults that together can leave files without a hash for good.
-
-1. `hashPool.worker` (`pkg/hash_pool.go`) drops every hashing error and lets the entry through with an empty hash. For one unreadable file that is the intended behaviour. It also happens when the whole ssh connection is lost: every remaining file gets an empty hash, `main.idx` is replaced, and the update reports success.
-2. `needsHash` (`pkg/binary_entry_interface.go`) compares metadata only. An unchanged file whose entry has no hash is carried forward, so a later update does not fill it in. This affects local repositories too.
-
-Seen while planning Task 37: before its fix, an update of an ssh repository through the library reported success with no hash for any of 50 files. Task 37 fixes that cause, but a connection that drops for another reason still ends this way.
-
-Decide: should a lost connection fail the update and leave `main.idx` alone, and should an update hash entries that have none?
-
-Also found in Task 40, by reading only: an interrupted `status` on an ssh repository. Ctrl-C reaches the `ssh` process as well. If it ends before dcfh has cancelled its own context, the hashes under way fail as ordinary errors, and their entries can reach the kept `cache-<timestamp>.idx` with empty hashes. Later runs trust them, because they compare metadata only. Treating a cached entry with an empty hash as a miss in the sink's lookup (`emitHashed`) would cover this, a dropped connection and an unreadable file, for `status`.
-
 ## Task: Move go-git to v5.19.2
 
 ### UID: M50tEdX3pbFI1ZWUhkrUyw
@@ -661,14 +643,11 @@ Found in Task 42 by reading the code, not tried:
 - `.dcfh`: neither `dcfh remote` nor shell mode skips a `.dcfh` directory in the remote tree. There is one when the remote tree is a local dcfh repository too.
 - `--symlinks`: neither side follows a symlink, whatever the option says. `ScanRequest.Symlinks` is sent, and marked as reserved.
 
+Seen in Task 44: symlinks that lead to a directory or to nothing are recorded on an ssh repository, and a local scan leaves them out. `TestRemoteTreeMatchesLocal` in `pkg/unhashed_test.go` states the difference.
+
 The first two can be filtered where the reply is read (`pkg/walker_wire.go`), which covers both kinds of remote side and older remote programs. For the third, say in the help text that it has no effect over ssh, or refuse it there.
 
-Two more, also by reading only. Both leave entries without a hash in `main.idx`:
-
-- Directories: both kinds of remote side send a record for each directory, with `Kind` set to `dir`. `wireWalker.Walk` does not look at `Kind`, so directories become index entries. A local scan records none.
-- Symlinks: `hashEntry` in `pkg/hash_pool.go` hashes the target of a symlink by reading the link below `ms.RootDir` on the local machine. For an ssh repository that is the ssh address, so it fails. The reply already carries the target in `LinkTarget`.
-
-Names that are not valid UTF-8, with `dcfh remote` only: the reply is JSON, and Go's encoder replaces each invalid byte with U+FFFD. The name is then recorded wrongly and cannot be hashed. Two such names can become the same one, or change their order, and Task 42 makes the command fail on such a reply. Shell mode passes the bytes on as they are. A cure needs a new field in the protocol, which older remote programs do not send.
+Names that are not valid UTF-8, with `dcfh remote` only: the reply is JSON, and Go's encoder replaces each invalid byte with U+FFFD. The name is then recorded wrongly and cannot be hashed, so since Task 44 an update leaves the file out and warns about the wrong name. Two such names can become the same one, or change their order, and Task 42 makes the command fail on such a reply. Shell mode passes the bytes on as they are. A cure needs a new field in the protocol, which older remote programs do not send.
 
 ## Task: A very long file path makes main.idx unloadable
 
@@ -729,3 +708,23 @@ Give the names to the tool with `./` before them, and cut it off again in `parse
 Seen in Task 43 with the built tool: `dcfh init --external --meta-dir m ssh://host/path` fails with "failed to access directory <current directory>/ssh:/host/path". `cmd/dcfh/init.go` puts the argument through `filepath.Abs` before `CreateRepo`, which does accept ssh addresses.
 
 The only way found was to create a repository for a local directory, and then to set `root` in its `config` to the ssh address by hand.
+
+## Task: Remote stderr reaches the terminal unescaped
+
+### UID: tUbhZ_7EnsIUsXahAhVlUA
+### Task-Type: bugfix
+### Priority: Low
+
+What the remote side of an ssh repository writes to stderr goes to the user's terminal as it is: that of `dcfh remote` (`pkg/wire_transport.go`), and in shell mode that of `find` during the scan (`sshShellRunner` in `pkg/wire_client_shell.go`). A file name or a hostile remote side can put escape sequences there.
+
+Task 44 deals with the hash tool of shell mode only: its text is not shown for an unreadable file, and is escaped in the error that ends a run.
+
+ssh writes its own messages, such as the one about a changed host key, to the same stream. They have to stay visible.
+
+## Task: Remove the unused algorithm hash manager
+
+### UID: t3VoKnf8GJSx_qPLLmn9gg
+### Task-Type: chore
+### Priority: Low
+
+`pkg/algorithm_hash_manager.go` is a second hash pool that only its own tests use. It still drops the errors of hashing, which Task 44 stops in `pkg/hash_pool.go`. Remove it with its tests, and check `docs/ARCHITECTURE.md` and `docs/architecture-v0.7.md`, which name it. Look for helpers that only it calls.

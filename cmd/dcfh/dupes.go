@@ -38,6 +38,9 @@ Analyses the index to identify files with identical content (same hash)
 but different paths. Groups duplicate files and shows file counts and
 total duplicate space that could be reclaimed.
 
+A file that the last ` + "`dcfh update`" + ` could not read is listed by the
+hash it had before, so check it before you delete anything.
+
 If one or more paths are given, results are restricted to those
 subdirectories. With --exclusive=yes (the default) only groups whose
 members are all inside the given paths are reported, matching the

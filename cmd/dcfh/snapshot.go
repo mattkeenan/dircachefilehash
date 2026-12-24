@@ -368,8 +368,8 @@ Examples:
 snapshot:<id-or-tag>; arbitrary index paths are not accepted here (use
 dcfh diff).
 
-With --vs filesystem, what the scan cannot read is left out of the
-report, with a warning for each such place; see 'dcfh status --help'.`,
+With --vs filesystem, files and directories that the scan cannot read are
+left out of the report, with a warning for each; see 'dcfh status --help'.`,
 	Args: cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		ctx := cmd.Context()

@@ -128,8 +128,11 @@ func (h *RemoteHandler) ScanMetadata(ctx context.Context, req ScanRequest) (*Sca
 
 // HashFiles hashes each path in req.Paths with req.Algo. Paths that fail
 // (missing, permission denied) return their Err; the rest return their
-// hex digest. Order matches req.Paths. When req.Cache == CacheModeLocal
-// the handler consults and populates its hash cache keyed on stat+algo.
+// hex digest. Order matches req.Paths. A cancel is the error of the request:
+// the caller takes an Err to be about the one file, and goes on without it.
+//
+// When req.Cache == CacheModeLocal the handler consults and populates its
+// hash cache keyed on stat+algo.
 func (h *RemoteHandler) HashFiles(ctx context.Context, req HashRequest) (*HashResponse, error) {
 	algo, err := GetHashAlgorithm(req.Algo)
 	if err != nil {
@@ -153,15 +156,17 @@ func (h *RemoteHandler) HashFiles(ctx context.Context, req HashRequest) (*HashRe
 		wg.Go(func() {
 			buf := make([]byte, 2*1024*1024)
 			for i := range jobs {
-				if err := ctx.Err(); err != nil {
-					digests[i] = PathDigest{Path: req.Paths[i], Err: err.Error()}
-					continue
+				if ctx.Err() != nil {
+					return
 				}
 				digests[i] = h.hashOne(ctx, req.Paths[i], algo, buf, cache)
 			}
 		})
 	}
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return &HashResponse{Digests: digests}, nil
 }
 

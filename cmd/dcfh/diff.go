@@ -33,8 +33,8 @@ Filter flags, --print/--ignore scope markers, --no-ignore-file and
 --interactive-tree work exactly as for status; see 'dcfh status --help'
 for the grammar. Refs must precede the first --print/--ignore marker.
 
-What the filesystem scan cannot read is left out of the report, with a
-warning for each such place; see 'dcfh status --help'.
+Files and directories that the filesystem scan cannot read are left out
+of the report, with a warning for each; see 'dcfh status --help'.
 
 Examples:
   dcfh diff main..filesystem                  # equivalent to dcfh status

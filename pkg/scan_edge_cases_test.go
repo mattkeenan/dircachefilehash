@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 )
@@ -26,8 +27,8 @@ func freshFind(t *testing.T, ms *MetaStore, rel string) *binaryEntry { //nolint:
 // --- FR5: concurrent file churn between discovery and hash ----------------
 
 // TC-7 — Delete-before-hash tolerated (FR5). A new file is removed by the
-// pre-hash hook; the run must still succeed and produce a clean index with the
-// affected entry carrying an empty hash (the read failed, non-fatally).
+// pre-hash hook; the run must still succeed and produce a clean index without the
+// file, and a warning names it (task 44).
 func TestScanEdge_DeleteBeforeHash_Tolerated(t *testing.T) {
 	ms := seedMainRepo(t)
 	writeFile(t, ms.RootDir, "z.txt", "zulu\n") // new path → always hashed
@@ -39,16 +40,16 @@ func TestScanEdge_DeleteBeforeHash_Tolerated(t *testing.T) {
 		}
 	})
 
-	if err := runUpdate(context.Background(), ms, ms.scanRun(), map[string]string{}); err != nil {
+	sr := ms.scanRun()
+	if err := runUpdate(context.Background(), ms, sr, map[string]string{}); err != nil {
 		t.Fatalf("delete-before-hash must complete with success, got: %v", err)
 	}
 	assertLoadsClean(t, ms, ms.IndexFile)
-	entry := freshFind(t, ms, "z.txt")
-	if entry == nil {
-		t.Fatalf("z.txt entry expected present (per-entry tolerance), got absent")
+	if freshFind(t, ms, "z.txt") != nil {
+		t.Error("z.txt was recorded without a hash")
 	}
-	if !entry.IsHashEmpty() {
-		t.Errorf("z.txt deleted before hash must have an empty hash, got %s", entry.HashString())
+	if got := sr.unread.places(); !slices.Equal(got, []string{"z.txt"}) {
+		t.Errorf("unread %v, want z.txt", got)
 	}
 }
 
@@ -143,8 +144,8 @@ func TestScanEdge_ShrinkBeforeHash_Tolerated(t *testing.T) {
 // TC-12 — File-replaced-by-directory-before-hash tolerated (FR5). The pre-hash
 // hook removes z.txt and recreates it as a directory. entry.Mode() still
 // reports the scan-time regular file, so the entry stays on the non-symlink
-// HashOne branch; the read of a directory fails (EISDIR) and is swallowed,
-// mirroring TC-7's delete tolerance (empty hash, run still succeeds). The
+// HashOne branch; the read of a directory fails (EISDIR), which only this file
+// has to pay for, as in TC-7. The
 // Remove+Mkdir pair is safe because z.txt is a single new entry hashed by
 // exactly one worker, so the hook fires once; it would be non-idempotent under
 // concurrent hook invocation if generalised to many files.
@@ -160,16 +161,16 @@ func TestScanEdge_FileToDirBeforeHash_Tolerated(t *testing.T) {
 		}
 	})
 
-	if err := runUpdate(context.Background(), ms, ms.scanRun(), map[string]string{}); err != nil {
+	sr := ms.scanRun()
+	if err := runUpdate(context.Background(), ms, sr, map[string]string{}); err != nil {
 		t.Fatalf("file-to-dir before hash must complete with success, got: %v", err)
 	}
 	assertLoadsClean(t, ms, ms.IndexFile)
-	entry := freshFind(t, ms, "z.txt")
-	if entry == nil {
-		t.Fatalf("z.txt entry expected present (per-entry tolerance), got absent")
+	if freshFind(t, ms, "z.txt") != nil {
+		t.Error("z.txt was recorded without a hash")
 	}
-	if !entry.IsHashEmpty() {
-		t.Errorf("z.txt replaced by directory must have an empty hash, got %s", entry.HashString())
+	if got := sr.unread.places(); !slices.Equal(got, []string{"z.txt"}) {
+		t.Errorf("unread %v, want z.txt", got)
 	}
 }
 

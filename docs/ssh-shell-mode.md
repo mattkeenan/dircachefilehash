@@ -47,6 +47,12 @@ nothing else is needed.
   the remote user may not list or enter keeps its entries in the index, is not
   reported as deleted, and gives a warning. Name it in the ignore file to drop
   it.
+- **Files that cannot be read are left as they are.** A file that the remote
+  user may not read, or that disappears before it is hashed, keeps its entry in
+  the index and gives a warning. A new one gets no entry.
+- **A hash command that does not run to its end fails the command**, for
+  example if the connection ends or `sha256sum` is missing. The error holds the
+  end of what the hash command wrote to stderr.
 - **Any other error of `find` fails the command**, and its message is shown:
   dcfh cannot tell what was missed. An example is a file server that refuses
   what the permissions allow, or a directory that is removed during the scan.

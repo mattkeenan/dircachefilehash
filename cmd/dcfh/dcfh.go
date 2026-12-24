@@ -10,6 +10,9 @@ import (
 	"os"
 	"runtime"
 	"runtime/pprof"
+	"strings"
+
+	dcfh "github.com/mattkeenan/dircachefilehash/pkg"
 )
 
 func main() {
@@ -57,8 +60,20 @@ func main() {
 	rootCmd.SetContext(ctx)
 
 	if err := rootCmd.Execute(); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Error: %s\n", errorText(err))
 		cancel()
 		os.Exit(1) //nolint:gocritic // exitAfterDefer: cancel() called explicitly above
 	}
+}
+
+// errorText is err without what could change the terminal, as it can hold the
+// name of a file or text of a remote side. The lines stay apart, and keep the tabs
+// at their start, with which cobra writes its suggestions.
+func errorText(err error) string {
+	lines := strings.Split(err.Error(), "\n")
+	for i, line := range lines {
+		text := strings.TrimLeft(line, "\t")
+		lines[i] = line[:len(line)-len(text)] + dcfh.SanitiseLabel(text)
+	}
+	return strings.Join(lines, "\n")
 }

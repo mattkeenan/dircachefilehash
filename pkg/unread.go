@@ -11,11 +11,13 @@ import (
 	"syscall"
 )
 
-// unreadPlaces holds the paths that a scan could not look at. The walk adds
-// while the comparison asks.
+// unreadPlaces holds the paths that a scan could not look at, and the files whose
+// content could not be read. The walk and the hash workers add while the
+// comparison asks.
 type unreadPlaces struct {
-	mu   sync.Mutex
-	seen map[string]bool // place -> the place itself was seen, only what is below was not
+	mu    sync.Mutex
+	seen  map[string]bool // place -> the place itself was seen, only what is below was not
+	files map[string]bool // stands for the path itself, never for what was below it
 }
 
 // What add can say about the place itself.
@@ -40,14 +42,34 @@ func (u *unreadPlaces) add(place string, seen bool) error {
 	return nil
 }
 
-// covers reports whether the scan could not tell if path exists. A nil list
-// covers nothing.
+// addFile notes that the content of the file at path could not be read.
+func (u *unreadPlaces) addFile(path string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.files == nil {
+		u.files = make(map[string]bool)
+	}
+	u.files[path] = true
+}
+
+// isUnhashed reports whether path was given to addFile.
+func (u *unreadPlaces) isUnhashed(path string) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.files[path]
+}
+
+// covers reports whether the scan could not tell if path exists, or what is in
+// it. A nil list covers nothing.
 func (u *unreadPlaces) covers(path string) bool {
 	if u == nil {
 		return false
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if u.files[path] {
+		return true
+	}
 	if len(u.seen) == 0 {
 		return false
 	}
@@ -63,11 +85,13 @@ func (u *unreadPlaces) covers(path string) bool {
 	return false
 }
 
-// places returns the paths in order.
+// places returns the paths of both kinds in order, each once.
 func (u *unreadPlaces) places() []string {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	return slices.Sorted(maps.Keys(u.seen))
+	all := slices.AppendSeq(slices.Collect(maps.Keys(u.seen)), maps.Keys(u.files))
+	slices.Sort(all)
+	return slices.Compact(all)
 }
 
 // lstatFailed judges a failed look at abs, which is rel below the root.
@@ -113,10 +137,15 @@ func checkRoot(root string) error {
 	return nil
 }
 
-// rootError leaves the path out of err, which has it unquoted.
 func rootError(root string, err error) error {
-	if pe := (*os.PathError)(nil); errors.As(err, &pe) {
-		err = pe.Err
+	return fmt.Errorf("cannot read the root of the repository %q: %w", root, withoutPath(err))
+}
+
+// withoutPath gives the reason in a PathError, which has the path unquoted. All
+// that is wrapped around it is lost.
+func withoutPath(err error) error {
+	if pe, ok := errors.AsType[*os.PathError](err); ok {
+		return pe.Err
 	}
-	return fmt.Errorf("cannot read the root of the repository %q: %w", root, err)
+	return err
 }

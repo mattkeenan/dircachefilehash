@@ -85,11 +85,7 @@ func TestUnreadPlacesInOutput(t *testing.T) {
 	}
 	runSplit(t, bin, repo, "update")
 	runSplit(t, bin, repo, "snapshot", "create", "--tag", "t")
-	commands := [][]string{
-		{"update"}, {"status"}, {"diff", "main..filesystem"}, {"diff", "snapshot:t", "filesystem"},
-		{"snapshot", "status", "t", "--vs", "filesystem"},
-	}
-	for _, args := range commands {
+	for _, args := range unreadCommands {
 		out, errOut := runSplit(t, bin, repo, append(slices.Clone(args), "--json")...)
 		if strings.Contains(out, `"warnings"`) || errOut != "" {
 			t.Errorf("%v without unread places: stdout %s\nstderr %s", args, out, errOut)
@@ -103,6 +99,21 @@ func TestUnreadPlacesInOutput(t *testing.T) {
 		t.Cleanup(func() { _ = os.Chmod(dir, 0o755) }) //nolint:gosec // G302: test temp dir
 	}
 
+	wantUnreadOutput(t, bin, repo, names, "/f")
+}
+
+// unreadCommands scan the file system. update is last, as it changes what the
+// others find.
+var unreadCommands = [][]string{
+	{"status"}, {"diff", "main..filesystem"}, {"diff", "snapshot:t", "filesystem"},
+	{"snapshot", "status", "t", "--vs", "filesystem"}, {"update"},
+}
+
+// wantUnreadOutput checks what the commands say when the twelve names cannot be
+// read: ten warnings and a count, or all of them in the JSON output. leak must
+// not be in the text output.
+func wantUnreadOutput(t *testing.T, bin, repo string, names []string, leak string) {
+	t.Helper()
 	var lines strings.Builder
 	warnings := make([]string, len(names))
 	for i, name := range names {
@@ -114,14 +125,14 @@ func TestUnreadPlacesInOutput(t *testing.T) {
 	lines.WriteString("Warning: 2 more; --json lists them all\n")
 
 	stdouts := map[string]string{}
-	for _, args := range commands {
+	for _, args := range unreadCommands {
 		out, errOut := runSplit(t, bin, repo, args...)
 		stdouts[args[0]+" "+args[len(args)-1]] = out
 		if errOut != lines.String() {
 			t.Errorf("%v: stderr %q, want %q", args, errOut, lines.String())
 		}
-		if strings.Contains(out, "/f") {
-			t.Errorf("%v names a file below a place:\n%s", args, out)
+		if strings.Contains(out, leak) {
+			t.Errorf("%v names what it could not read:\n%s", args, out)
 		}
 		out, errOut = runSplit(t, bin, repo, append(slices.Clone(args), "--json")...)
 		var got struct{ Warnings []string }

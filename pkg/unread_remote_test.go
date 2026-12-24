@@ -5,10 +5,9 @@ package dircachefilehash
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -25,23 +24,9 @@ import (
 func failsUnchanged(t *testing.T, s *side, breaks func(), text string) {
 	t.Helper()
 	s.status(t)
-	main, cache := readBytes(t, s.ms.IndexFile), readBytes(t, s.ms.CacheFile)
-	wantErr := func(what string, err error) {
-		t.Helper()
-		if err == nil {
-			t.Errorf("%s succeeded", what)
-		} else if !strings.Contains(err.Error(), text) {
-			t.Errorf("%s: %q does not hold %q", what, err, text)
-		}
-	}
 	breaks()
-	_, err := s.repo.Diff(t.Context(), DiffRequest{})
-	wantErr("status", err)
-	_, err = s.repo.Apply(t.Context(), ApplyRequest{})
-	wantErr("update", err)
-	if string(readBytes(t, s.ms.IndexFile)) != string(main) || string(readBytes(t, s.ms.CacheFile)) != string(cache) {
-		t.Error("an index file changed")
-	}
+	runFails(t, s, "status", text)
+	runFails(t, s, "update", text)
 }
 
 // TC-14: a remote root may be a symlink to a directory.
@@ -68,7 +53,7 @@ func TestRemoteRootThroughSymlink(t *testing.T) {
 // TC-14: an update of the whole remote tree drops what was gone before the
 // scan, and gives no warning. TestUpdatePathDropsWhatIsGone names the paths.
 func TestRemoteGoneIsNotUnread(t *testing.T) {
-	gone := []string{"in/a.txt", "in/sub", "in/sub/g.txt", "in/sub/s.txt"}
+	gone := []string{"in/a.txt", "in/sub/g.txt", "in/sub/s.txt"}
 	for _, kind := range remoteKinds {
 		t.Run(kind, func(t *testing.T) {
 			root, s := unreadSide(t, kind)
@@ -82,12 +67,7 @@ func TestRemoteGoneIsNotUnread(t *testing.T) {
 			}
 
 			wantWarnings(t, s.apply(t).Warnings)
-			after := entriesOf(t, s.ms.IndexFile)
-			if after["in"] == "" {
-				t.Error("the entry of in is gone")
-			}
-			// The removal changed the times of in.
-			sameEntries(t, "main.idx", without(after, "in"), without(before, append(gone, "in")...))
+			sameEntries(t, "main.idx", entriesOf(t, s.ms.IndexFile), without(before, gone...))
 		})
 	}
 }
@@ -289,9 +269,9 @@ func TestFileDisappearsDuringRemoteScan(t *testing.T) {
 // shellWith lets a test change the command or the result of the scan.
 func shellWith(s *side, run func(ctx context.Context, next shellRunner, pipeline string) ([]byte, error)) {
 	next := localShRunner()
-	s.driver.WireDriver.(*shellClient).runner = func(ctx context.Context, pipeline string) ([]byte, error) {
+	s.driver.WireDriver.(*shellClient).runner = func(ctx context.Context, pipeline string, stderr io.Writer) ([]byte, error) {
 		if !strings.Contains(pipeline, "find ") {
-			return next(ctx, pipeline)
+			return next(ctx, pipeline, stderr)
 		}
 		return run(ctx, next, pipeline)
 	}
@@ -307,7 +287,7 @@ func TestFileDisappearsDuringFind(t *testing.T) {
 		// Whichever of the two find reads first removes the other.
 		cut := strings.Replace(pipeline, "-ignore_readdir_race ",
 			`-ignore_readdir_race '(' -not -path './race/a' -o -exec rm -f race/z ';' ')' '(' -not -path './race/z' -o -exec rm -f race/a ';' ')' `, 1)
-		return next(ctx, cut)
+		return next(ctx, cut, os.Stderr)
 	})
 	wantWarnings(t, s.apply(t).Warnings)
 	after := entriesOf(t, s.ms.IndexFile)
@@ -322,7 +302,7 @@ func TestFindThatFails(t *testing.T) {
 	failed := errors.New("exit status 1")
 	failsUnchanged(t, s, func() {
 		shellWith(s, func(ctx context.Context, next shellRunner, pipeline string) ([]byte, error) {
-			out, err := next(ctx, pipeline)
+			out, err := next(ctx, pipeline, os.Stderr)
 			if err != nil {
 				t.Errorf("fixture: %v", err)
 			}
@@ -336,7 +316,7 @@ func TestFindErrorIsNotHidden(t *testing.T) {
 	_, s := unreadSide(t, "shell")
 	failsUnchanged(t, s, func() {
 		shellWith(s, func(ctx context.Context, next shellRunner, pipeline string) ([]byte, error) {
-			return next(ctx, strings.Replace(pipeline, "find .", "find . ./nothere", 1))
+			return next(ctx, strings.Replace(pipeline, "find .", "find . ./nothere", 1), os.Stderr)
 		})
 	}, "exit status 1")
 }
@@ -358,15 +338,7 @@ func TestShellModeHostileNames(t *testing.T) {
 	after := entriesOf(t, s.ms.IndexFile)
 	sameEntries(t, "main.idx, the old part", without(after, tabs, `back\slash`, `\`, "carriage\rreturn", `\r`, "link"), before)
 	for name, content := range contents {
-		entry := after[name]
-		if entry == "" {
-			t.Errorf("%q was not recorded", name)
-			continue
-		}
-		sum := sha256.Sum256([]byte(content))
-		if got := (*binaryEntry)(ptrAt([]byte(entry), 0)).HashString(); got != hex.EncodeToString(sum[:]) {
-			t.Errorf("%q has hash %s, want that of its content", name, got)
-		}
+		wantHash(t, after, name, content)
 	}
 	if after["link"] == "" {
 		t.Error("the link was not recorded")
@@ -382,8 +354,12 @@ func TestShellModeHostileNames(t *testing.T) {
 
 func TestParseHashOutputEscapes(t *testing.T) {
 	names := []string{`a\b`, "c\rd", `\r`, `\\`, "plain"}
-	raw := "\\01  a\\\\b\n\\02  c\\rd\n\\03  \\\\r\n\\04  \\\\\\\\\n05  plain\n"
-	for i, d := range parseHashOutput([]byte(raw), names) {
+	raw := "\\01  a\\\\b\n\\02  c\\rd\n\\03  \\\\r\n\\04  \\\\\\\\\n05  plain\n06  /dev/null\n"
+	digests, whole, err := parseHashOutput([]byte(raw), names)
+	if err != nil || !whole {
+		t.Fatalf("whole %v, error %v", whole, err)
+	}
+	for i, d := range digests {
 		if want := fmt.Sprintf("%02d", i+1); d.Hash != want || d.Err != "" {
 			t.Errorf("%q: %+v, want %s", names[i], d, want)
 		}

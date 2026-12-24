@@ -257,9 +257,13 @@ var (
 
 // needsHash determines if a file needs hashing by comparing metadata (mremap-safe).
 // This mirrors the logic of isFileChangedFromScanned but uses safe interface methods.
-// Returns true if the file has changed and needs hashing.
+// Returns true if the file has changed and needs hashing, or if the existing
+// entry does not say what is in it.
 func needsHash(existingEntry, scannedEntry BinaryEntryInterface) bool {
 	if existingEntry == nil || scannedEntry == nil {
+		return true
+	}
+	if hasNoHash(existingEntry) {
 		return true
 	}
 
@@ -296,4 +300,14 @@ func needsHash(existingEntry, scannedEntry BinaryEntryInterface) bool {
 	}
 
 	return false
+}
+
+// hasNoHash is IsHashEmpty for any kind of entry. It sees 20 bytes of the hash,
+// so at worst a file is hashed again for nothing.
+func hasNoHash(entry BinaryEntryInterface) bool {
+	if hashType, err := entry.HashType(); err != nil || hashType == 0 {
+		return true
+	}
+	hash, err := entry.Hash()
+	return err != nil || hash == [20]byte{}
 }

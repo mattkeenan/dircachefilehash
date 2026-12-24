@@ -24,8 +24,8 @@ import (
 // (performPipelineScan) promotes or discards the temp file.
 // collector, when non-nil, records op-classified changed paths during
 // the comparison stage for the post-run interactive-tree view. It is
-// safe without a lock: only the single comparison goroutine writes it,
-// and the caller reads it only after wg.Wait() returns.
+// safe without a lock: only the single comparison goroutine writes it, it
+// is trimmed here after wg.Wait() returns, and the caller reads it then.
 func runUpdatePipeline(ctx context.Context, ms *MetaStore, sr *ScanRun, leftIter BinaryEntryIterator, paths []string, cache *skiplistWrapper, tempPath string, collector *changeCollector) (RepoStats, error) {
 	// Channel buffer size: absorbs burst between stages without excessive memory
 	const bufSize = 100
@@ -107,6 +107,9 @@ func runUpdatePipeline(ctx context.Context, ms *MetaStore, sr *ScanRun, leftIter
 	if len(errs) > 0 {
 		return RepoStats{}, errs[0]
 	}
+	// Not covers: what was seen in a directory that could only be read in part
+	// is a change.
+	collector.drop(sr.unread.isUnhashed)
 	return totals, nil
 }
 
@@ -190,10 +193,10 @@ func runWriteStage(ctx context.Context, ms *MetaStore, tempPath string, retiredC
 					_ = writer.Close()
 					return RepoStats{}, err
 				}
-				if err := writer.Close(); err != nil {
-					return RepoStats{}, err
-				}
-				return totals, nil
+				return totals, writer.Close()
+			}
+			if pe.Entry == nil {
+				continue // the file could not be read, and has no old entry
 			}
 
 			data, err := serialiseForWrite(serialiser, pe, &totals)

@@ -70,7 +70,7 @@ type WireRemoteError struct {
 }
 
 func (e *WireRemoteError) Error() string {
-	return fmt.Sprintf("remote %s error [%s]: %s", e.Kind, e.Code, e.Message)
+	return fmt.Sprintf("remote %s error [%s]: %s", e.Kind, SanitiseLabel(e.Code), SanitiseLabel(e.Message))
 }
 
 // ServerInfo queries the remote's capabilities. Call once at session
@@ -159,7 +159,7 @@ func (c *WireClient) call(ctx context.Context, kind WireKind, req, resp any) err
 		return &WireRemoteError{Kind: kind, Code: werr.Code, Message: werr.Message}
 	}
 	if env.Kind != kind {
-		return fmt.Errorf("wire kind mismatch: sent %s, got %s", kind, env.Kind)
+		return fmt.Errorf("wire kind mismatch: sent %s, got %q", kind, env.Kind)
 	}
 	if resp == nil {
 		return nil

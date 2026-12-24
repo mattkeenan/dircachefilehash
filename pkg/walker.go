@@ -1,6 +1,9 @@
 package dircachefilehash
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
 // Walker produces sorted filesystem metadata under a root. The channel
 // carries the existing *scannedPath type so downstream consumers
@@ -19,7 +22,8 @@ import "context"
 // path that is missing for deleted, which is right for what the ignore and
 // symlink rules leave out. Where the walker could not look, it has to add the
 // place to sr.unread, before it closes resultChan or sends any path that sorts
-// after something the place covers.
+// after something the place covers. A walker whose paths are not on this machine
+// also fills sr.linkTargets, before it sends the first path.
 //
 // sr carries the per-call instruments and scratch state (symlink mode,
 // scan-time --ignore predicate, etc.). Walkers read what they need
@@ -28,6 +32,10 @@ type Walker interface {
 	Walk(ctx context.Context, paths []string, sr *ScanRun, resultChan chan<- *scannedPath) error
 	Close() error
 }
+
+// errUnhashed is what a Hasher returns if only the one file cannot be read. The
+// run goes on without it. Every other error ends the run.
+var errUnhashed = errors.New("the content could not be read")
 
 // Hasher computes content hashes for files addressed by a path relative
 // to the repository root. The buffer is caller-owned, pre-allocated per
@@ -40,5 +48,8 @@ type Walker interface {
 // so callers can record it without a side-channel config lookup.
 type Hasher interface {
 	HashOne(ctx context.Context, relPath string, buffer []byte) ([]byte, uint16, error)
+	// HashLink hashes the target path of the symlink at relPath, not what it
+	// leads to. sr is that of the scan that saw the symlink.
+	HashLink(sr *ScanRun, relPath string) ([]byte, uint16, error)
 	Close() error
 }
