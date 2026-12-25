@@ -231,7 +231,10 @@ func (s *side) apply(t *testing.T, paths ...string) *UpdateResult {
 	return res
 }
 
-var remoteKinds = []string{"wire", "shell"}
+var (
+	remoteKinds = []string{"wire", "shell"}
+	allKinds    = append([]string{"local"}, remoteKinds...)
+)
 
 func openSide(t *testing.T, kind, root string) *side {
 	t.Helper()
@@ -310,15 +313,6 @@ func TestUpdatePathKeepsOutside(t *testing.T) {
 			}
 		})
 	}
-}
-
-// TC-12: a path that names nothing changes nothing.
-func TestUpdatePathNamesNothing(t *testing.T) {
-	root, ms := baseRepo(t)
-	defer func() { _ = ms.Close() }()
-	before := entriesOf(t, ms.IndexFile)
-	mustUpdatePaths(t, root, "nothere")
-	sameEntries(t, "main.idx", entriesOf(t, ms.IndexFile), before)
 }
 
 // --- files that come back -------------------------------------------------------
@@ -403,7 +397,7 @@ func TestUpdateMeetsDeletionMark(t *testing.T) {
 
 // TC-4: inside the path, what is not on disk goes, and nothing else.
 func TestUpdatePathDropsWhatIsGone(t *testing.T) {
-	for _, kind := range append([]string{"local"}, remoteKinds...) {
+	for _, kind := range allKinds {
 		t.Run(kind, func(t *testing.T) {
 			root := t.TempDir()
 			writeBaseTree(t, root)
@@ -432,7 +426,7 @@ func TestUpdatePathDropsWhatIsGone(t *testing.T) {
 }
 
 // TC-5: a path that a scan of the whole repository does not reach records
-// nothing.
+// nothing. Through ssh nothing shows that it exists, so it is refused.
 func TestUpdatePathNotReached(t *testing.T) {
 	setup := func(t *testing.T) string {
 		root, outside := t.TempDir(), t.TempDir()
@@ -443,16 +437,16 @@ func TestUpdatePathNotReached(t *testing.T) {
 		}
 		return root
 	}
-	for _, kind := range append([]string{"local"}, remoteKinds...) {
+	for _, kind := range allKinds {
 		t.Run(kind, func(t *testing.T) {
 			s := openSide(t, kind, setup(t))
 			s.apply(t)
 			before := entriesOf(t, s.ms.IndexFile)
-			paths := []string{"link/x"}
-			if kind == "local" {
-				paths = append(paths, ".dcfh/config")
+			if kind != "local" {
+				refused(t, kind, s, "link/x", "link/x")
+				return
 			}
-			for _, p := range paths {
+			for _, p := range []string{"link/x", ".dcfh/config"} {
 				s.apply(t, p)
 				sameEntries(t, "main.idx after "+p, entriesOf(t, s.ms.IndexFile), before)
 			}
@@ -629,7 +623,7 @@ func TestRemoteUpdatePaths(t *testing.T) {
 // TC-9: a path that names no place in the repository is refused before
 // anything changes.
 func TestUpdateRefusesPaths(t *testing.T) {
-	for _, kind := range append([]string{"local"}, remoteKinds...) {
+	for _, kind := range allKinds {
 		t.Run(kind, func(t *testing.T) {
 			root := t.TempDir()
 			writeBaseTree(t, root)

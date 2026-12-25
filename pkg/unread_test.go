@@ -28,8 +28,6 @@ var unreadTree = map[string]string{
 	"out/b.txt":    "same content",
 }
 
-var unreadKinds = append([]string{"local"}, remoteKinds...)
-
 // unreadCases are A, B and C of the requirements.
 var unreadCases = []struct {
 	name, dir string // dir gets mode, and is the place
@@ -117,7 +115,7 @@ func changesBelow(res *StatusResult, dir string) (out []string) {
 
 func eachUnreadKind(t *testing.T, fn func(t *testing.T, kind string)) {
 	t.Helper()
-	for _, kind := range unreadKinds {
+	for _, kind := range allKinds {
 		t.Run(kind, func(t *testing.T) { fn(t, kind) })
 	}
 }

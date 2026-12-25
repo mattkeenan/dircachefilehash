@@ -118,7 +118,9 @@ type DiffRefsRequest struct {
 // They are accepted on the request shape for symmetry with Diff so a
 // single CLI parser can populate either.
 type ApplyRequest struct {
-	Options      Options         `json:"options"`
+	Options Options `json:"options"`
+	// Paths are absolute, or relative to the root of the repository. One that
+	// names nothing, on disk or in main.idx, is an error.
 	Paths        []string        `json:"paths,omitempty"`
 	Prints       []FilterOptions `json:"prints,omitempty"`
 	Ignores      []FilterOptions `json:"ignores,omitempty"`

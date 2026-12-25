@@ -576,7 +576,7 @@ func TestWhoseFailureItIs(t *testing.T) {
 
 // TC-10: an algorithm that does not exist is no property of the files.
 func TestBadAlgorithmFailsTheRun(t *testing.T) {
-	changedSide(t, unreadKinds, func(t *testing.T, _, verb, _ string, s *side) {
+	changedSide(t, allKinds, func(t *testing.T, _, verb, _ string, s *side) {
 		s.ms.config.ini.Section("filehash").Key("default").SetValue("nonsense")
 		if r, ok := s.repo.(*wireRepo); ok {
 			r.fileHasher = &wireHasher{sess: r.session, ms: s.ms} // it has looked up the algorithm

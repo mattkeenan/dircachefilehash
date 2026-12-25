@@ -4,6 +4,33 @@ Per-task record of changes to dircachefilehash, maintained through the CWF workf
 
 Pre-CWF history — organised by release version under Keep a Changelog / Semantic Versioning, plus the earlier rejected-design log — is preserved in [`docs/changelog-old.md`](docs/changelog-old.md).
 
+## Task 46: stop update accepting paths it cannot use
+
+### Status: Complete (2026-12-25; about 0.7 active hours measured by CwF, estimate 0.7)
+### Impact: `dcfh update <path>` no longer reports success for a path that names nothing, and in a subdirectory it finds the files that are named from there.
+
+### Changes
+- **Relative paths**: `dcfh update` reads them from the current directory. On an ssh repository they are still read from the root of the remote tree.
+- **Unknown paths**: a path that names nothing, on disk or in `main.idx`, is an error. Nothing is hashed or written then, whatever other paths are given.
+- **Verbose output**: control characters in path arguments are escaped.
+
+### Notable
+- A script that runs `dcfh update` in a subdirectory with paths from the root now gets an error, or updates another file if the name exists in both places.
+- A second `dcfh update gone.txt` for a deleted file is an error, as the first one has dropped its entry.
+- `dcfh dupes` still reads its path arguments in its own way.
+
+### Retired Backlog Items
+#### update accepts path arguments that it cannot use
+
+<!-- UID: JrU1x-sqeDknF76jgjK4GA -->
+
+Seen on `f8e90aa6` while planning Task 42, which stops these cases from emptying `main.idx` but still accepts them:
+
+- `dcfh update nothere` reports success, although nothing has that name on disk or in the index.
+- A relative path is read from the repository's root, not from the current directory. `cd in; dcfh update a.txt` looks for `a.txt` at the root and reports success.
+
+Decide: read relative paths from the current directory, as git does, and refuse a path that names nothing on disk or in the index.
+
 ## Task 45: stop a long path making mainidx unloadable
 
 ### Status: Complete (2026-12-25; about 0.6 active hours measured by CwF, estimate 0.7)

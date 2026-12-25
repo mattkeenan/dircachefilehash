@@ -19,7 +19,9 @@ func TestUpdateHelpOnPaths(t *testing.T) {
 	for _, want := range []string{
 		"all other files keep their entries in the main index",
 		"changes elsewhere are found by the next `dcfh status`",
-		"read from the root of the repository",
+		"Relative paths are read from the current directory. If the repository is on an ssh server, they are read from the root of the remote tree.",
+		"A path that names nothing, on disk or in the main index, is an error, and then nothing is updated.",
+		"name a file below a followed symlink from outside it",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("the help does not say %q", want)

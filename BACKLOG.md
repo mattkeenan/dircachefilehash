@@ -617,20 +617,6 @@ Task 40 fixed the limit at 65,536 entries (`reorderLimit` in `pkg/reorder_buffer
 
 `make fmt` runs `go fmt ./...`. The linter's `gofmt` formatter also simplifies code (`gofmt -s`), and so does the pre-commit hook since Task 41. So `make lint` can still report a file that `make fmt` has just formatted. `golangci-lint fmt` would use the linter's own configuration.
 
-## Task: update accepts path arguments that it cannot use
-
-### UID: JrU1x-sqeDknF76jgjK4GA
-### Task-Type: bugfix
-### Priority: Medium
-### Identified in: Task 42
-
-Seen on `f8e90aa6` while planning Task 42, which stops these cases from emptying `main.idx` but still accepts them:
-
-- `dcfh update nothere` reports success, although nothing has that name on disk or in the index.
-- A relative path is read from the repository's root, not from the current directory. `cd in; dcfh update a.txt` looks for `a.txt` at the root and reports success.
-
-Decide: read relative paths from the current directory, as git does, and refuse a path that names nothing on disk or in the index.
-
 ## Task: An ssh scan finds files that a local scan skips
 
 ### UID: 3n3TljbguIxB0dq4x2DH7Q
@@ -736,3 +722,16 @@ Found in the code review of Task 45. In `pkg/skiplist.go`, nothing in the reposi
 `Copy` is also wrong: it leaves `referencedIndices` nil, so an `Insert` into the copy would panic.
 
 `NewSkiplistWrapper` is exported, so another program could reach them. Name them in the changelog, as Task 45 did for the four that it removed.
+
+## Task: dupes refuses paths in a symlinked directory and over ssh
+
+### UID: gEcHm-UwKFRy_fkOmvWRjA
+### Task-Type: bugfix
+### Priority: Low
+
+Found by the reviewers of Task 46 by reading the code, not tried. `normaliseDupePaths` (`cmd/dcfh/dupes.go`) takes the current directory from `filepath.Abs`, and compares it with a root whose symlinks are resolved:
+
+- In a directory entered through a symlink from outside the repository, `dcfh dupes a` is refused as outside the repository.
+- On an ssh repository the root is a URI, so every path argument fails.
+
+Task 46 gives `update` a helper that reads paths from the real current directory. Use it in `dupes` too, and read the paths from the remote root on an ssh repository, as `update` does.

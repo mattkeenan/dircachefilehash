@@ -103,6 +103,13 @@ func (ms *MetaStore) scanPathRecursive(ctx context.Context, sr *ScanRun, paths [
 	if err := checkRoot(ms.RootDir); err != nil {
 		return err
 	}
+	onDisk := func(name string) bool {
+		_, err := os.Lstat(filepath.Join(ms.RootDir, name))
+		return err == nil || !isGone(err)
+	}
+	if err := ms.checkNamed(ctx, sr.named, onDisk, "it is not on disk"); err != nil {
+		return err
+	}
 	// The root itself is not judged: no filter or symlink rule may skip it.
 	pathQueue, err := ms.enqueueNext(sr, nil, filepath.Clean(ms.RootDir), ".", paths)
 	if err != nil {

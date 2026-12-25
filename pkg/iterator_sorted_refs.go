@@ -7,8 +7,9 @@ import (
 	"strings"
 )
 
-// sortedRefsIterator streams an Index whose Refs are already in path order
-// (Index.Sorted), avoiding a skiplist build. It drops mapping pages behind
+// sortedRefsIterator streams the entries of an Index in the order in which they
+// are stored, avoiding a skiplist build. Who needs them in path order has to
+// check Index.Sorted. It drops mapping pages behind
 // its cursor and the whole mapping on Close; a later access to an entry
 // already yielded refaults it from the file (see dropPages).
 type sortedRefsIterator struct {

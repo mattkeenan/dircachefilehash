@@ -23,7 +23,8 @@ import (
 // symlink rules leave out. Where the walker could not look, it has to add the
 // place to sr.unread, before it closes resultChan or sends any path that sorts
 // after something the place covers. A walker whose paths are not on this machine
-// also fills sr.linkTargets, before it sends the first path.
+// also fills sr.linkTargets, before it sends the first path. Before that, every
+// walker has to call checkNamed, or a mistyped path passes for a success.
 //
 // sr carries the per-call instruments and scratch state (symlink mode,
 // scan-time --ignore predicate, etc.). Walkers read what they need

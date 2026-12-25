@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"golang.org/x/term"
@@ -362,6 +363,42 @@ func findDcfhRepo() (string, string, error) {
 	cachedRepoRoot = rootDir
 	cachedMetaDir = metaDir
 	return rootDir, metaDir, nil
+}
+
+// pathsFromCwd turns path arguments that are relative to the current directory
+// into ones relative to root, as the library reads them. It compares real paths,
+// as either may be spelt through a symlink. Absolute and empty arguments are for
+// the library to judge, and on a remote repository all of them are: the current
+// directory means nothing there.
+func pathsFromCwd(root string, args []string) ([]string, error) {
+	if dcfh.IsRemote(root) {
+		return args, nil
+	}
+	paths := slices.Clone(args)
+	var realCwd, realRoot string
+	for i, arg := range args {
+		if arg == "" || filepath.IsAbs(arg) {
+			continue
+		}
+		if realRoot == "" {
+			cwd, err := os.Getwd()
+			if err == nil {
+				realCwd, err = filepath.EvalSymlinks(cwd)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("path %q: cannot find out the current directory: %w", arg, err)
+			}
+			if realRoot, err = filepath.EvalSymlinks(root); err != nil {
+				return nil, fmt.Errorf("cannot read the root of the repository %q: %w", root, err)
+			}
+		}
+		rel, err := filepath.Rel(realRoot, filepath.Join(realCwd, arg))
+		if err != nil {
+			return nil, err
+		}
+		paths[i] = rel
+	}
+	return paths, nil
 }
 
 // renderStatusHuman renders a StatusResult in the long-standing dcfh-status

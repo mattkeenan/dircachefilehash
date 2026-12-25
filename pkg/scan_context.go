@@ -47,6 +47,10 @@ type ScanRun struct {
 	// it for deleted.
 	unread unreadPlaces
 
+	// named holds the paths that the user asked for, clean and below the root.
+	// A walker has to give them to checkNamed before it sends a file.
+	named []string
+
 	// linkTargets holds the target of each symlink of a remote side, less those
 	// that it could not report exactly.
 	linkTargets map[string]string

@@ -73,7 +73,7 @@ func runUpdate(ctx context.Context, ms *MetaStore, sr *ScanRun, flags map[string
 }
 
 // normaliseUpdatePaths returns the arguments as clean paths relative to the
-// repository. An empty result means the whole repository.
+// repository, the root as ".".
 func normaliseUpdatePaths(root string, args []string) ([]string, error) {
 	base := root
 	if IsRemote(root) {
@@ -96,10 +96,60 @@ func normaliseUpdatePaths(root string, args []string) ([]string, error) {
 		}
 		paths = append(paths, filepath.Clean(rel))
 	}
-	if slices.Contains(paths, ".") {
-		return nil, nil
-	}
 	return paths, nil
+}
+
+// pathCheckError marks an error of checkNamed on its way through the pipeline,
+// whose stages would add their names to it.
+type pathCheckError struct{ error }
+
+// checkNamed fails if one of names is neither on disk, as onDisk tells, nor in
+// main.idx, itself or with something below it. main.idx is only loaded if the
+// answer depends on it, as an update of everything works without. notFound says
+// where onDisk has looked.
+func (ms *MetaStore) checkNamed(ctx context.Context, names []string, onDisk func(string) bool, notFound string) error {
+	left := slices.DeleteFunc(slices.Clone(names), onDisk)
+	if len(left) == 0 {
+		return nil
+	}
+	// A store that is closed after a cancelled run would keep what is loaded now.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	idx, err := ms.loadIndexShared(ms.IndexFile)
+	if err != nil {
+		return pathCheckError{fmt.Errorf("path %q: %s, and failed to load main index: %w", left[0], notFound, err)}
+	}
+	if idx.File != nil {
+		// Nobody waits for the walk when a run is cancelled, so the store may
+		// be closed while this reads.
+		idx.File.IncRef()
+		defer idx.File.DecRef()
+	}
+	it := newSortedRefsIterator(ctx, idx, "named paths")
+	defer func() { _ = it.Close() }()
+	for {
+		entry, err := it.Next()
+		if err != nil {
+			return err
+		}
+		if entry == nil {
+			return pathCheckError{fmt.Errorf("path %q names nothing: %s, and main.idx has no entry for it", left[0], notFound)}
+		}
+		if deleted, err := entry.IsDeleted(); err != nil {
+			return err
+		} else if deleted {
+			continue
+		}
+		path, err := entry.RelativePath()
+		if err != nil {
+			return err
+		}
+		left = slices.DeleteFunc(left, func(name string) bool { return hasPathPrefix(path, name) })
+		if len(left) == 0 {
+			return nil
+		}
+	}
 }
 
 // runUpdateCollecting is runUpdate with path arguments and an optional
@@ -112,12 +162,20 @@ func runUpdateCollecting(ctx context.Context, ms *MetaStore, sr *ScanRun, flags 
 	}
 	ms.applyOverridesToScanRun(sr, flags)
 
-	if len(paths) == 0 {
-		// No specific paths: update entire repository - put everything in main index
-		return ms.updateFullRepository(ctx, sr, collector)
+	isRoot := func(p string) bool { return p == "." }
+	sr.named = slices.DeleteFunc(slices.Clone(paths), isRoot)
+	var totals RepoStats
+	if len(paths) == 0 || slices.ContainsFunc(paths, isRoot) {
+		// Update entire repository - put everything in main index
+		totals, err = ms.updateFullRepository(ctx, sr, collector)
+	} else {
+		// Specific paths: selective update - manage main vs cache indices
+		totals, err = ms.updateSpecificPaths(ctx, sr, paths, collector)
 	}
-	// Specific paths: selective update - manage main vs cache indices
-	return ms.updateSpecificPaths(ctx, sr, paths, collector)
+	if check, ok := errors.AsType[pathCheckError](err); ok {
+		err = check.error
+	}
+	return totals, err
 }
 
 // updateFullRepository updates the entire repository: everything goes into

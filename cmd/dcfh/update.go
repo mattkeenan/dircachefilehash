@@ -31,8 +31,13 @@ entries are never re-stat'd or re-hashed:
 --print segments are accepted for symmetry with status/dupes but have
 no effect on update.
 
-Paths are read from the root of the repository, not from the current
-directory. With paths, only files inside them are updated: all other
+Relative paths are read from the current directory. If the repository is
+on an ssh server, they are read from the root of the remote tree. A path
+that names nothing, on disk or in the main index, is an error, and then
+nothing is updated. In a directory that was entered through a symlink,
+relative paths name the files of the real directory: with --symlinks, name
+a file below a followed symlink from outside it, as in link/file. With
+paths, only files inside them are updated: all other
 files keep their entries in the main index, whatever happened to them on
 disk. Nothing else is scanned either, so changes elsewhere are found by
 the next ` + "`dcfh status`" + `, which has to run before ` + "`dcfh dupes`" + `
@@ -78,13 +83,18 @@ recovery (remove it by hand once recovered); the exit code stays 0.`,
 			return err
 		}
 
+		fromRoot, err := pathsFromCwd(repoRoot, paths)
+		if err != nil {
+			return err
+		}
+
 		format := getOutputFormat()
 		if len(paths) > 0 {
 			if format == OutputHuman {
 				fmt.Printf("Updating specified paths in %s\n", repoRoot)
 				if flagVerbose > 0 {
 					for _, path := range paths {
-						fmt.Printf("  %s\n", path)
+						fmt.Printf("  %s\n", dcfh.SanitiseLabel(path))
 					}
 				}
 			}
@@ -113,7 +123,7 @@ recovery (remove it by hand once recovered); the exit code stays 0.`,
 
 		result, err := repo.Apply(ctx, dcfh.ApplyRequest{
 			Options:        buildOptions(),
-			Paths:          paths,
+			Paths:          fromRoot,
 			Prints:         prints,
 			Ignores:        ignores,
 			NoIgnoreFile:   noIgnoreFile,

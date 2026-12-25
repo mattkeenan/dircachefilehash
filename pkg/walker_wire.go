@@ -103,8 +103,8 @@ type wireWalker struct {
 // Walk asks for the whole tree whatever the paths, and the comparison takes
 // from it what lies inside them: dcfh remote fails on a path that does not
 // exist, which an update of a removed directory needs. The paths only choose
-// which unread places matter. Directories are not sent on, as a local walk does
-// not name them either.
+// which unread places matter, and sr.named is looked up in the reply.
+// Directories are not sent on, as a local walk does not name them either.
 func (w *wireWalker) Walk(ctx context.Context, paths []string, sr *ScanRun, resultChan chan<- *scannedPath) error {
 	defer close(resultChan)
 
@@ -134,6 +134,15 @@ func (w *wireWalker) Walk(ctx context.Context, paths []string, sr *ScanRun, resu
 	// All of them before the first file is sent, so the comparison never
 	// judges an entry too early.
 	if err := addReplyUnread(&sr.unread, resp, paths); err != nil {
+		return err
+	}
+	inReply := func(name string) bool {
+		_, listed := findListed(resp.Files, name)
+		// Shell mode can list a file without the directory it is in.
+		below, _ := findListed(resp.Files, name+"/")
+		return listed || below < len(resp.Files) && hasPathPrefix(resp.Files[below].Path, name) || sr.unread.covers(name)
+	}
+	if err := sr.Store.checkNamed(ctx, sr.named, inReply, "the scan of the remote side did not find it"); err != nil {
 		return err
 	}
 	files := takeTooLong(&sr.unread, resp.Files, paths)
@@ -205,6 +214,14 @@ func badReplyName(name, wrong string) error {
 	return fmt.Errorf("bad scan reply from the remote side: entry %q: %s%s", name, wrong, hint)
 }
 
+// findListed looks name up in files that checkScanReply has passed. If it is
+// not there, the index is that of the first one after it.
+func findListed(files []FileMeta, name string) (int, bool) {
+	return slices.BinarySearchFunc(files, name, func(f FileMeta, name string) int {
+		return strings.Compare(f.Path, name)
+	})
+}
+
 // addReplyUnread checks the unread places of a reply, whose files
 // checkScanReply has passed, and adds those that matter to an update of paths.
 // A directory that is listed too was itself seen; anything else that is listed
@@ -214,9 +231,7 @@ func addReplyUnread(unread *unreadPlaces, resp *ScanResponse, paths []string) er
 		if err := checkReplyName(place); err != nil {
 			return err
 		}
-		i, listed := slices.BinarySearchFunc(resp.Files, place, func(f FileMeta, name string) int {
-			return strings.Compare(f.Path, name)
-		})
+		i, listed := findListed(resp.Files, place)
 		if listed && resp.Files[i].Kind != FileKindDir {
 			return badReplyName(place, "listed as a file, and as unread")
 		}
