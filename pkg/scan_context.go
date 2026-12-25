@@ -60,6 +60,9 @@ type ScanRun struct {
 	needUnreadList bool
 	noUnreadList   bool
 
+	// dryRun makes an update stop before it replaces an index.
+	dryRun bool
+
 	// scratch storage reused per chokepoint hit so a million-file scan
 	// doesn't allocate a million adapters and contexts. Single-goroutine
 	// only (see Lifetime note above).

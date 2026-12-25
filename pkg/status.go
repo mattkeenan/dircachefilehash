@@ -37,8 +37,7 @@ type StatusResult struct {
 
 	// DeletedSizes maps each deleted path to its last-known size, mirroring
 	// UpdateResult.DeletedSizes: the interactive tree is sourced from the
-	// right ref, where a deleted path has no entry. Unlike an UpdateResult,
-	// a StatusResult from Diff may outlive MetaStore.Close.
+	// right ref, where a deleted path has no entry.
 	DeletedSizes map[string]int64 `json:"deleted_sizes,omitempty"`
 
 	// Warnings are non-fatal problems, as in UpdateResult: what the scan could

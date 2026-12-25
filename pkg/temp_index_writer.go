@@ -210,12 +210,8 @@ func (tiw *TempIndexWriter) WriteSerialised(entries [][]byte) error {
 	}
 
 	// Before anything is written, so that no entry that a loader refuses gets out.
-	// Not RelativePath, which panics on the largest sizes.
-	for _, data := range entries {
-		if len(data) > format.MaxEntrySize {
-			path := bytes.TrimRight(data[format.MinEntrySize():], "\x00")
-			return pathTooLongError(string(path))
-		}
+	if err := checkEntrySizes(entries); err != nil {
+		return err
 	}
 
 	// Write placeholder header if not already written
@@ -256,6 +252,19 @@ func (tiw *TempIndexWriter) GetTempPath() string {
 // GetEntryCount returns the number of entries written
 func (tiw *TempIndexWriter) GetEntryCount() uint32 {
 	return tiw.entryCount
+}
+
+// checkEntrySizes fails if a serialised entry is larger than
+// format.MaxEntrySize.
+func checkEntrySizes(entries [][]byte) error {
+	// Not RelativePath, which panics on the largest sizes.
+	for _, data := range entries {
+		if len(data) > format.MaxEntrySize {
+			path := bytes.TrimRight(data[format.MinEntrySize():], "\x00")
+			return pathTooLongError(string(path))
+		}
+	}
+	return nil
 }
 
 func pathTooLongError(path string) error {

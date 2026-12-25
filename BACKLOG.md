@@ -2,14 +2,6 @@
 
 Open work for dircachefilehash. Managed with the CWF `backlog-manager` helper.
 
-## Task: Implement dry-run mode for `dcfh update`
-
-### UID: ySDqq0U4Jb-Cm84hX4KYgw
-### Task-Type: feature
-### Priority: Medium
-
-The global `--dry-run` flag is honoured by `snapshot` and `dupes` but `cmd/dcfh/update.go` has no dry-run plumbing. Wiring `update` to preview effects without writing would close the consistency gap.
-
 ## Task: Add progress reporting for long-running operations
 
 ### UID: U8GuxHcIHlF1PtVju8z9Wg
@@ -858,3 +850,17 @@ Refuse such a path in `ParseEntryFromJSON`. Found by reading in the review of Ta
 `RunFix` takes `warnOut io.Writer`, but the warnings about entries that cannot be read (`pkg/fix_entry_workflow.go`) go to `os.Stderr`, and the "Removing entry" lines (`pkg/fix_run.go`) to `os.Stdout`. A library caller that passes `io.Discard` still gets them unless it sets `Quiet`.
 
 Hand the writer down to `collectForEdit`, which also changes two calls in `pkg/fix_entry_edit_test.go`. The helper `captureStd` in `pkg/fix_strict_test.go` can then go.
+
+## Task: dcfh init, config and snapshot create ignore --dry-run
+
+### UID: RzCLN7JdbLWjIDqYITr0vA
+### Task-Type: bugfix
+### Priority: Medium
+
+The help of the global option says "show what would be done without actually doing it". Tried on 2026-12-25, before Task 50:
+
+- `dcfh --dry-run init .` creates the `.dcfh` folder
+- `dcfh --dry-run config verbose.level 2` changes the config file
+- `dcfh --dry-run snapshot create` creates a snapshot
+
+Task 50 mends `update` alone. For these, either say what would be done or refuse the option. A command that does not know the option should not take it in silence, so a check in one place for all commands may be the smaller change.

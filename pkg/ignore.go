@@ -80,15 +80,11 @@ func (im *IgnoreManager) LoadIgnorePatterns() error {
 		return nil
 	}
 
-	if _, err := os.Stat(im.ignorePath); os.IsNotExist(err) {
-		if err := im.CreateEmptyIgnoreFile(); err != nil {
-			return fmt.Errorf("failed to create ignore file: %w", err)
-		}
+	file, err := os.Open(im.ignorePath)
+	if os.IsNotExist(err) { // only init makes the file
 		im.loaded = true
 		return nil
 	}
-
-	file, err := os.Open(im.ignorePath)
 	if err != nil {
 		return fmt.Errorf("failed to open ignore file: %w", err)
 	}

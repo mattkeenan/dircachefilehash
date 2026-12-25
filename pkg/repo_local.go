@@ -302,17 +302,18 @@ func (r *repoCore) Apply(ctx context.Context, req ApplyRequest) (*UpdateResult, 
 	defer func() { r.scanInProgress = false }()
 
 	// Attach a change collector only when the caller wants the
-	// interactive-tree labels. nil keeps the non-interactive path
+	// interactive-tree labels or a dry run. nil keeps the non-interactive path
 	// byte-for-byte unchanged (the canonical sink behaves exactly as
 	// before — no recording, no serialisation perturbation).
 	var collector *changeCollector
-	if req.CollectChanges {
+	if req.CollectChanges || req.DryRun {
 		collector = &changeCollector{}
 	}
 
 	// The totals come from the write stage: reloading the new main.idx
 	// via Stats() here was the whole fresh-update RSS peak (Task 33).
 	sr := r.scanRun()
+	sr.dryRun = req.DryRun
 	totals, err := runUpdateCollecting(ctx, r.ms, sr, flags, collector, req.Paths...)
 	warnings := sr.warnings()
 	if re := (*updateWarningError)(nil); errors.As(err, &re) {

@@ -14,16 +14,18 @@ import (
 //	Stage 1 (Compare)  → classifies entries, routes to hash or bypass channel
 //	Stage 2 (Hash)     → worker pool computes file hashes
 //	Stage 3 (Reorder)  → reassembles entries in path-sorted order
-//	Stage 4 (Write)    → serialises entries and writes to temp index file
+//	Stage 4 (Write)    → serialises entries and writes to temp index file;
+//	                     a dry run only counts them
 //
 // paths limits both the scan and what the comparison takes from it, so one
 // argument feeds the two: a limited scan next to a sink that knows no paths
 // would drop everything outside them. cache supplies hashes, and may be nil.
 //
 // It returns the totals of the entries written to tempPath; the caller
-// (performPipelineScan) promotes or discards the temp file.
+// (performPipelineScan) promotes or discards the temp file. A dry run writes
+// nothing, and returns the totals of what a real one would write.
 // collector, when non-nil, records op-classified changed paths during
-// the comparison stage for the post-run interactive-tree view. It is
+// the comparison stage for the post-run interactive-tree view or a dry run. It is
 // safe without a lock: only the single comparison goroutine writes it, it
 // is trimmed here after wg.Wait() returns, and the caller reads it then.
 func runUpdatePipeline(ctx context.Context, ms *MetaStore, sr *ScanRun, leftIter BinaryEntryIterator, paths []string, cache *skiplistWrapper, tempPath string, collector *changeCollector) (RepoStats, error) {
@@ -96,7 +98,11 @@ func runUpdatePipeline(ctx context.Context, ms *MetaStore, sr *ScanRun, leftIter
 	var totals RepoStats
 	wg.Go(func() {
 		var err error
-		totals, err = runWriteStage(ctx, ms, tempPath, retiredCh)
+		if sr.dryRun {
+			totals, err = drainRetired(ctx, retiredCh, checkEntrySizes)
+		} else {
+			totals, err = runWriteStage(ctx, ms, tempPath, retiredCh)
+		}
 		if err != nil && ctx.Err() == nil {
 			recordErr(fmt.Errorf("write stage: %w", err))
 		}
@@ -161,6 +167,19 @@ func runWriteStage(ctx context.Context, ms *MetaStore, tempPath string, retiredC
 	if err != nil {
 		return RepoStats{}, fmt.Errorf("failed to create temp index writer: %w", err)
 	}
+	totals, err := drainRetired(ctx, retiredCh, writer.WriteSerialised)
+	if err != nil {
+		// Don't close the writer properly — the temp file will be cleaned up
+		_ = writer.Close()
+		return RepoStats{}, err
+	}
+	return totals, writer.Close()
+}
+
+// drainRetired reads the ordered entries from retiredCh to the end, serialises
+// them and gives them to flush in batches. It returns their totals. It is the
+// whole last stage of a dry run, which only checks the entries.
+func drainRetired(ctx context.Context, retiredCh <-chan *PipelineEntry, flush func([][]byte) error) (RepoStats, error) {
 	var totals RepoStats
 
 	serialiser := NewEntrySerialiser()
@@ -173,7 +192,7 @@ func runWriteStage(ctx context.Context, ms *MetaStore, tempPath string, retiredC
 		if len(batch) == 0 {
 			return nil
 		}
-		if err := writer.WriteSerialised(batch); err != nil {
+		if err := flush(batch); err != nil {
 			return err
 		}
 		batch = batch[:0]
@@ -183,17 +202,14 @@ func runWriteStage(ctx context.Context, ms *MetaStore, tempPath string, retiredC
 	for {
 		select {
 		case <-ctx.Done():
-			// Don't close the writer properly — the temp file will be cleaned up
-			_ = writer.Close()
 			return RepoStats{}, ctx.Err()
 		case pe, ok := <-retiredCh:
 			if !ok {
-				// All entries received — flush remaining and finalise
+				// All entries received — flush remaining
 				if err := flushBatch(); err != nil {
-					_ = writer.Close()
 					return RepoStats{}, err
 				}
-				return totals, writer.Close()
+				return totals, nil
 			}
 			if pe.Entry == nil {
 				continue // the file could not be read, and has no old entry
@@ -201,14 +217,12 @@ func runWriteStage(ctx context.Context, ms *MetaStore, tempPath string, retiredC
 
 			data, err := serialiseForWrite(serialiser, pe, &totals)
 			if err != nil {
-				_ = writer.Close()
 				return RepoStats{}, err
 			}
 			batch = append(batch, data)
 
 			if len(batch) >= batchSize {
 				if err := flushBatch(); err != nil {
-					_ = writer.Close()
 					return RepoStats{}, err
 				}
 			}
@@ -217,8 +231,8 @@ func runWriteStage(ctx context.Context, ms *MetaStore, tempPath string, retiredC
 }
 
 // updateWarningError reports something the user should know about an update
-// that succeeded, so callers treat it as a warning. Totals describe the new
-// main index.
+// that succeeded, or about a dry run, so callers treat it as a warning. Totals
+// describe the new main index.
 type updateWarningError struct {
 	Totals RepoStats
 	Err    error
@@ -269,7 +283,8 @@ func promoteMainIndex(ms *MetaStore, tempName string, totals RepoStats) error {
 // performPipelineScan runs the four-stage update pipeline (compare → hash →
 // reorder → write), promotes the resulting temp index to main.idx, and
 // returns the totals of the entries written. On any error the totals are
-// zero; a retained index carries them in *updateWarningError.
+// zero; a retained index carries them in *updateWarningError. A dry run stops
+// before anything is written, and returns the totals all the same.
 //
 // The "only one scan at a time" guard (scanMutex / scanInProgress /
 // lastScanError) used to live here. It is now owned by the Repo impl
@@ -280,15 +295,18 @@ func (ms *MetaStore) performPipelineScan(ctx context.Context, sr *ScanRun, paths
 
 	sr.needUnreadList = true
 
-	// Generate timestamped main index filename
-	tempMainIndexFileName := ms.GenerateTimestampedFileName("main")
-
+	// A dry run has no name for a temp: a real update in the same second would
+	// have the same one, and the deferred call would remove its file.
+	var tempMainIndexFileName string
 	var operationSuccessful bool
-	defer func() {
-		if !operationSuccessful {
-			discardMainIndexTemp(tempMainIndexFileName)
-		}
-	}()
+	if !sr.dryRun {
+		tempMainIndexFileName = ms.GenerateTimestampedFileName("main")
+		defer func() {
+			if !operationSuccessful {
+				discardMainIndexTemp(tempMainIndexFileName)
+			}
+		}()
+	}
 
 	// Run the pipeline
 	totals, err := runUpdatePipeline(ctx, ms, sr, left, paths, cache, tempMainIndexFileName, collector)
@@ -304,6 +322,9 @@ func (ms *MetaStore) performPipelineScan(ctx context.Context, sr *ScanRun, paths
 	// removes the temp and main.idx is preserved.
 	if ctx.Err() != nil {
 		return RepoStats{}, ctx.Err()
+	}
+	if sr.dryRun {
+		return totals, nil
 	}
 
 	// From here the temp is complete: it is either promoted or, if the

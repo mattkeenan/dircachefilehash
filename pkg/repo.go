@@ -127,6 +127,11 @@ type ApplyRequest struct {
 	NoIgnoreFile bool            `json:"no_ignore_file,omitempty"`
 	Filter       FilterOptions   `json:"filter,omitzero"`
 
+	// DryRun does all but replace the index files. The result is that of the
+	// real run, and has the changed paths as with CollectChanges. The hashes are
+	// not kept.
+	DryRun bool `json:"dry_run,omitempty"`
+
 	// CollectChanges, when true, asks Apply to record the op-classified
 	// changed paths on UpdateResult.Added/Modified/Deleted so the
 	// post-run interactive-tree viewer can label them. Default-off keeps
@@ -145,7 +150,8 @@ type GroupsRequest struct {
 	Filter  DupeFilter `json:"filter,omitzero"`
 }
 
-// UpdateResult summarises what Apply did.
+// UpdateResult summarises what Apply did or, in a dry run, would have done.
+// It stays valid after the repository is closed.
 type UpdateResult struct {
 	FileCount    int      `json:"file_count"`
 	TotalSize    int64    `json:"total_size"`
@@ -154,7 +160,7 @@ type UpdateResult struct {
 	// Added/Modified/Deleted are the op-classified changed paths from the
 	// canonical update pass. Distinct from PathsUpdated (which echoes the
 	// requested path args, not results). Populated only when
-	// ApplyRequest.CollectChanges is set; nil otherwise.
+	// ApplyRequest.CollectChanges or DryRun is set; nil otherwise.
 	Added    []string `json:"added,omitempty"`
 	Modified []string `json:"modified,omitempty"`
 	Deleted  []string `json:"deleted,omitempty"`
@@ -162,7 +168,7 @@ type UpdateResult struct {
 	// DeletedSizes maps each deleted path to its last-known size, so the
 	// post-update viewer can rank deletions by bytes (the entry is gone
 	// from the merged index after the rename). Populated alongside Deleted
-	// when CollectChanges is set; nil otherwise (omitempty ⇒ absent on the
+	// when CollectChanges or DryRun is set; nil otherwise (omitempty ⇒ absent on the
 	// status path, which sources deleted sizes from the in-index tombstone).
 	DeletedSizes map[string]int64 `json:"deleted_sizes,omitempty"`
 

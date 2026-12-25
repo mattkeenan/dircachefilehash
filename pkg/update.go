@@ -7,11 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 )
 
 // changeCollector accumulates op-classified relative paths during an
 // update so the post-run interactive-tree viewer can label each path
-// Added/Modified/Deleted. It is written ONLY by the single comparison
+// Added/Modified/Deleted, and a dry run can list them. It is written ONLY by the single comparison
 // goroutine (via the canonical scanWriteSink — see comparison_sink.go)
 // and read ONLY after runUpdatePipeline returns, so no lock is needed. That
 // function trims the lists once, after wg.Wait, when no stage runs any longer.
@@ -41,6 +42,7 @@ func (c *changeCollector) add(op PipelineOp, path string, size int64) {
 	case OpModified:
 		c.modified = append(c.modified, path)
 	case OpDeleted:
+		path = strings.Clone(path) // it points into the mapping of main.idx, which Close ends
 		c.deleted = append(c.deleted, path)
 		if c.deletedSizes == nil {
 			c.deletedSizes = make(map[string]int64)
@@ -116,7 +118,11 @@ func (ms *MetaStore) checkNamed(ctx context.Context, names []string, onDisk func
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	notNamed := pathCheckError{fmt.Errorf("path %q names nothing: %s, and main.idx has no entry for it", left[0], notFound)}
 	idx, err := ms.loadIndexShared(ms.IndexFile)
+	if os.IsNotExist(err) {
+		return notNamed // a dry run does not create it
+	}
 	if err != nil {
 		return pathCheckError{fmt.Errorf("path %q: %s, and failed to load main index: %w", left[0], notFound, err)}
 	}
@@ -134,7 +140,7 @@ func (ms *MetaStore) checkNamed(ctx context.Context, names []string, onDisk func
 			return err
 		}
 		if entry == nil {
-			return pathCheckError{fmt.Errorf("path %q names nothing: %s, and main.idx has no entry for it", left[0], notFound)}
+			return notNamed
 		}
 		if deleted, err := entry.IsDeleted(); err != nil {
 			return err
@@ -154,7 +160,7 @@ func (ms *MetaStore) checkNamed(ctx context.Context, names []string, onDisk func
 
 // runUpdateCollecting is runUpdate with path arguments and an optional
 // change collector; collector may be nil. It returns the totals of the new
-// main.idx; they are zero on any error.
+// main.idx, which a dry run does not write; they are zero on any error.
 func runUpdateCollecting(ctx context.Context, ms *MetaStore, sr *ScanRun, flags map[string]string, collector *changeCollector, paths ...string) (RepoStats, error) {
 	paths, err := normaliseUpdatePaths(ms.RootDir, paths)
 	if err != nil {
@@ -178,14 +184,25 @@ func runUpdateCollecting(ctx context.Context, ms *MetaStore, sr *ScanRun, flags 
 	return totals, err
 }
 
+// updateBase streams main.idx for the comparison. In a dry run a missing one
+// is not created, and counts as empty.
+func (ms *MetaStore) updateBase(ctx context.Context, sr *ScanRun) (BinaryEntryIterator, error) {
+	if sr.dryRun {
+		if _, err := ms.loadIndexShared(ms.IndexFile); os.IsNotExist(err) {
+			return NewBinaryEntrySkiplistIterator(ctx, nil, "empty"), nil
+		}
+	}
+	return ms.mainIterator(ctx, "existing")
+}
+
 // updateFullRepository updates the entire repository: everything goes into
 // the main index, and the cache index is removed.
 func (ms *MetaStore) updateFullRepository(ctx context.Context, sr *ScanRun, collector *changeCollector) (RepoStats, error) {
 	// The cache only supplies hashes; one that does not load supplies none.
 	cache, _ := ms.loadCacheIndex()
 	// An unloadable main falls back to an empty base.
-	left, err := ms.mainIterator(ctx, "existing")
-	if err != nil {
+	left, mainErr := ms.updateBase(ctx, sr)
+	if mainErr != nil {
 		left = NewBinaryEntrySkiplistIterator(ctx, nil, "empty")
 	}
 
@@ -194,6 +211,15 @@ func (ms *MetaStore) updateFullRepository(ctx context.Context, sr *ScanRun, coll
 	totals, err := ms.performPipelineScan(ctx, sr, nil, left, cache, collector)
 	if err != nil {
 		return RepoStats{}, fmt.Errorf("pipeline scan failed: %w", err)
+	}
+	if sr.dryRun {
+		if mainErr != nil {
+			return RepoStats{}, &updateWarningError{
+				Totals: totals,
+				Err:    fmt.Errorf("main.idx cannot be read and would be replaced, every file counts as new: %w", mainErr),
+			}
+		}
+		return totals, nil
 	}
 
 	// Remove cache file since everything is now in main index
@@ -209,7 +235,7 @@ func (ms *MetaStore) updateSpecificPaths(ctx context.Context, sr *ScanRun, paths
 	// Loaded before the scan, as replacing main.idx removes the timestamped
 	// files that belong to the cache.
 	cache, cacheErr := ms.loadCacheIndex()
-	left, err := ms.mainIterator(ctx, "existing")
+	left, err := ms.updateBase(ctx, sr)
 	if err != nil {
 		return RepoStats{}, fmt.Errorf("failed to load main index: %w", err)
 	}
@@ -219,6 +245,15 @@ func (ms *MetaStore) updateSpecificPaths(ctx context.Context, sr *ScanRun, paths
 	totals, err := ms.performPipelineScan(ctx, sr, paths, left, cache, collector)
 	if err != nil {
 		return RepoStats{}, fmt.Errorf("update interrupted: %w", err)
+	}
+	if sr.dryRun {
+		if cacheErr != nil {
+			return RepoStats{}, &updateWarningError{
+				Totals: totals,
+				Err:    fmt.Errorf("the update would drop the unreadable %s: %w", ms.CacheFile, cacheErr),
+			}
+		}
+		return totals, nil
 	}
 	if err := ms.writeCacheOutside(ctx, cache, paths); err != nil {
 		return RepoStats{}, fmt.Errorf("failed to update cache: %w", err)

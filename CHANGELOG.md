@@ -4,6 +4,30 @@ Per-task record of changes to dircachefilehash, maintained through the CWF workf
 
 Pre-CWF history — organised by release version under Keep a Changelog / Semantic Versioning, plus the earlier rejected-design log — is preserved in [`docs/changelog-old.md`](docs/changelog-old.md).
 
+## Task 50: make dcfh dry run update leave mainidx alone
+
+### Status: Complete (2026-12-25; about 0.7 active hours measured by CwF, estimate 0.8)
+### Impact: `dcfh --dry-run update` no longer replaces `main.idx`. It lists the entries that the update would add, modify and delete.
+
+### Changes
+- **`dcfh --dry-run update`**: hashes what the update would hash, lists each entry that would change, and writes nothing in the meta dir. The hashes are not kept; `dcfh status` keeps them.
+- **`--json`**: a dry run has the additional fields `dry_run`, `added`, `modified` and `deleted`.
+- **Damaged `main.idx`**: a dry run warns that the update would replace it and that every file counts as new.
+- **`.dcfh/ignore`**: only `dcfh init` creates it. Opening a repository used to create a missing one.
+- **`UpdateResult`**: stays valid after the repository is closed; its deleted paths pointed into the index mapping.
+
+### Notable
+- `dcfh init`, `config` and `snapshot create` still ignore `--dry-run`; the backlog has an entry.
+
+### Retired Backlog Items
+#### Implement dry-run mode for `dcfh update`
+
+<!-- UID: ySDqq0U4Jb-Cm84hX4KYgw -->
+
+The global `--dry-run` flag is honoured by `snapshot` and `dupes` but `cmd/dcfh/update.go` has no dry-run plumbing. Wiring `update` to preview effects without writing would close the consistency gap.
+
+<!-- Note: A dry run of update writes nothing in the meta dir and lists the entries that would change. -->
+
 ## Task 49: add warnings as errors to dcfhfix
 
 ### Status: Complete (2026-12-25; about 0.5 active hours measured by CwF, estimate 0.8)

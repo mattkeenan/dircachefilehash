@@ -288,6 +288,12 @@ func CreateMetaStore(rootDir, metaDir string) *MetaStore {
 		}
 	}
 
+	if _, err := os.Stat(ms.ignoreManager.ignorePath); os.IsNotExist(err) {
+		if err := ms.ignoreManager.CreateEmptyIgnoreFile(); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: Failed to create ignore file: %v\n", err)
+		}
+	}
+
 	configureMetaStore(ms, ms.MetaDir)
 
 	// Create empty index if it doesn't exist

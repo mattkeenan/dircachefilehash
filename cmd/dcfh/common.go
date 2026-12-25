@@ -247,6 +247,12 @@ type UpdateOutput struct {
 	TotalSize    int64    `json:"total_size"`
 	TimeElapsed  string   `json:"time_elapsed"`
 	Warnings     []string `json:"warnings,omitempty"`
+
+	// Of a dry run only. omitzero keeps a list that is empty and not nil.
+	DryRun   bool     `json:"dry_run,omitzero"`
+	Added    []string `json:"added,omitzero"`
+	Modified []string `json:"modified,omitzero"`
+	Deleted  []string `json:"deleted,omitzero"`
 }
 
 type DuplicateInfo struct {

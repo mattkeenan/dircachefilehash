@@ -244,21 +244,6 @@ func referenceDiff(t *testing.T, ctx context.Context, left, right *skiplistWrapp
 	return sink.result
 }
 
-func cloneCollector(c *changeCollector) *changeCollector {
-	cl := func(in []string) []string {
-		out := make([]string, len(in))
-		for i, p := range in {
-			out[i] = strings.Clone(p)
-		}
-		return out
-	}
-	d := map[string]int64{}
-	for k, v := range c.deletedSizes {
-		d[strings.Clone(k)] = v
-	}
-	return &changeCollector{added: cl(c.added), modified: cl(c.modified), deleted: cl(c.deleted), deletedSizes: d}
-}
-
 func newCollector() *changeCollector { return &changeCollector{deletedSizes: map[string]int64{}} }
 
 // --- TC-9 / TC-10 -----------------------------------------------------------
@@ -286,7 +271,6 @@ func TestStreamingUpdateMatchesSkiplist(t *testing.T) {
 						o.coll = newCollector()
 						o.stats, o.err = fn(ms, o.coll)
 						o.main = entryRegion(t, ms.IndexFile)
-						o.coll = cloneCollector(o.coll) // paths alias the mapping
 					})
 					return o
 				}
@@ -502,7 +486,7 @@ func TestCorruptMainIndex(t *testing.T) {
 				if want := (RepoStats{3, 20}); stats != want {
 					t.Errorf("stats %+v, want %+v", stats, want)
 				}
-				if !slices.Equal(cloneCollector(coll).added, []string{"a.txt", "c.txt", "sub/b.txt"}) {
+				if !slices.Equal(coll.added, []string{"a.txt", "c.txt", "sub/b.txt"}) {
 					t.Errorf("added %v", coll.added)
 				}
 				noTemps(t, ms)

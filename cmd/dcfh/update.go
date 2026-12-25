@@ -56,9 +56,14 @@ the root of the repository cannot be read, update fails and changes
 nothing. The empty mount point of a disk that is not mounted can be read,
 so the files of the disk count as deleted.
 
+With --dry-run, nothing in the meta dir is changed: update lists the files
+whose entries it would add, modify or delete. It reads and hashes the
+changed files like a real run, and stores no hash in the meta dir. To store
+them, run ` + "`dcfh status`" + ` instead, which compares the whole repository.
+
 --interactive-tree opens a gdu-style full-screen tree of the change
 after the run, for ad-hoc browsing. It is TTY-only: ignored with
---json or when stdout is piped. The viewer is read-only.
+--json, with --dry-run or when stdout is piped. The viewer is read-only.
 
 If the final rename onto main.idx fails, update prints a warning and
 keeps the new index as a main-<timestamp>.idx file in the meta dir for
@@ -89,18 +94,19 @@ recovery (remove it by hand once recovered); the exit code stays 0.`,
 		}
 
 		format := getOutputFormat()
-		if len(paths) > 0 {
-			if format == OutputHuman {
+		if format == OutputHuman {
+			switch {
+			case flagDryRun:
+				fmt.Printf("DRY RUN: update in %s\n", dcfh.SanitiseLabel(repoRoot))
+			case len(paths) > 0:
 				fmt.Printf("Updating specified paths in %s\n", repoRoot)
-				if flagVerbose > 0 {
-					for _, path := range paths {
-						fmt.Printf("  %s\n", dcfh.SanitiseLabel(path))
-					}
-				}
-			}
-		} else {
-			if format == OutputHuman {
+			default:
 				fmt.Printf("Updating entire repository in %s\n", repoRoot)
+			}
+			if flagVerbose > 0 {
+				for _, path := range paths {
+					fmt.Printf("  %s\n", dcfh.SanitiseLabel(path))
+				}
 			}
 		}
 
@@ -119,7 +125,7 @@ recovery (remove it by hand once recovered); the exit code stays 0.`,
 		// Only collect the op-classified change-set when the viewer will
 		// actually run — avoids the extra bookkeeping on the piped/JSON
 		// path and keeps it byte-for-byte unchanged.
-		showTree := interactiveTreeWanted(state.interactiveTree)
+		showTree := !flagDryRun && interactiveTreeWanted(state.interactiveTree)
 
 		result, err := repo.Apply(ctx, dcfh.ApplyRequest{
 			Options:        buildOptions(),
@@ -127,13 +133,18 @@ recovery (remove it by hand once recovered); the exit code stays 0.`,
 			Prints:         prints,
 			Ignores:        ignores,
 			NoIgnoreFile:   noIgnoreFile,
+			DryRun:         flagDryRun,
 			CollectChanges: showTree,
 		})
 		if err != nil {
 			return fmt.Errorf("failed to update index: %w", err)
 		}
 
-		renderUpdateResult(os.Stdout, os.Stderr, format, repoRoot, paths, result, time.Since(start))
+		if flagDryRun {
+			renderDryRun(os.Stdout, os.Stderr, format, repoRoot, paths, result, time.Since(start))
+		} else {
+			renderUpdateResult(os.Stdout, os.Stderr, format, repoRoot, paths, result, time.Since(start))
+		}
 
 		// Post-run interactive tree (TTY-only). The change labels come
 		// from the enriched UpdateResult (design KD3) — the pre-update
@@ -158,16 +169,7 @@ func renderUpdateResult(stdout, stderr io.Writer, format OutputFormat, repoRoot 
 		if len(result.Warnings) > 0 {
 			message = "Updated with warnings"
 		}
-		outputJSONTo(stdout, stderr, UpdateOutput{
-			Success:      true,
-			Message:      message,
-			Repository:   repoRoot,
-			PathsUpdated: paths,
-			FileCount:    result.FileCount,
-			TotalSize:    result.TotalSize,
-			TimeElapsed:  elapsed.Round(time.Millisecond).String(),
-			Warnings:     result.Warnings,
-		})
+		outputJSONTo(stdout, stderr, updateOutput(message, repoRoot, paths, result, elapsed))
 	} else {
 		if len(paths) > 0 {
 			_, _ = fmt.Fprintf(stdout, "Updated %d specified paths\n", len(paths))
@@ -178,6 +180,51 @@ func renderUpdateResult(stdout, stderr io.Writer, format OutputFormat, repoRoot 
 			_, _ = fmt.Fprintf(stdout, "✓ Completed in %v\n", elapsed.Round(time.Millisecond))
 			_, _ = fmt.Fprintf(stdout, "✓ Indexed %d files, total size: %d bytes\n", result.FileCount, result.TotalSize)
 		}
+	}
+}
+
+// updateOutput is the JSON output that a real run and a dry run share.
+func updateOutput(message, repoRoot string, paths []string, result *dcfh.UpdateResult, elapsed time.Duration) UpdateOutput {
+	return UpdateOutput{
+		Success:      true,
+		Message:      message,
+		Repository:   repoRoot,
+		PathsUpdated: paths,
+		FileCount:    result.FileCount,
+		TotalSize:    result.TotalSize,
+		TimeElapsed:  elapsed.Round(time.Millisecond).String(),
+		Warnings:     result.Warnings,
+	}
+}
+
+// renderDryRun is renderUpdateResult for a dry run.
+func renderDryRun(stdout, stderr io.Writer, format OutputFormat, repoRoot string, paths []string, result *dcfh.UpdateResult, elapsed time.Duration) {
+	if format == OutputJSON {
+		// A list without a path is [], as in the output of status.
+		list := func(paths []string) []string { return append([]string{}, paths...) }
+		out := updateOutput("DRY RUN: main.idx was not changed", repoRoot, paths, result, elapsed)
+		out.DryRun = true
+		out.Added, out.Modified, out.Deleted = list(result.Added), list(result.Modified), list(result.Deleted)
+		outputJSONTo(stdout, stderr, out)
+		return
+	}
+	for _, change := range []struct {
+		verb  string
+		paths []string
+	}{{"add", result.Added}, {"modify", result.Modified}, {"delete", result.Deleted}} {
+		for _, path := range change.paths {
+			_, _ = fmt.Fprintf(stdout, "Would %s entry: %s\n", change.verb, dcfh.SanitiseLabel(path))
+		}
+	}
+	if len(result.Added)+len(result.Modified)+len(result.Deleted) == 0 {
+		_, _ = fmt.Fprintln(stdout, "No entry in main.idx would change")
+	} else {
+		_, _ = fmt.Fprintf(stdout, "Would add %d, modify %d and delete %d entries; main.idx was not changed\n",
+			len(result.Added), len(result.Modified), len(result.Deleted))
+	}
+	if flagVerbose > 0 {
+		_, _ = fmt.Fprintf(stdout, "✓ Completed in %v\n", elapsed.Round(time.Millisecond))
+		_, _ = fmt.Fprintf(stdout, "✓ Would index %d files, total size: %d bytes\n", result.FileCount, result.TotalSize)
 	}
 }
 

@@ -37,10 +37,9 @@ const (
 // hashed the new bytes (cache.idx serves as that lookup). nil means that no
 // hashes are known.
 //
-// record's path strings are not cloned: UpdateResult's Added/Modified/
-// Deleted/DeletedSizes alias the main/cache mappings and must not outlive
-// MetaStore.Close — unlike a DiffRefs result, whose paths are cloned as
-// they are recorded.
+// record's path strings are not cloned here: added and modified ones are those
+// of heap entries, and changeCollector clones the deleted ones, so an
+// UpdateResult may outlive MetaStore.Close.
 type scanWriteSink struct {
 	ctx        context.Context
 	reorder    *reorderBuffer

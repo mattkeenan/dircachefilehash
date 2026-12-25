@@ -115,7 +115,6 @@ func updatePathsOf(t *testing.T, root string, flags map[string]string, paths ...
 	coll := newCollector()
 	withMS(t, root, func(ms *MetaStore) {
 		stats, err = runUpdateCollecting(t.Context(), ms, ms.scanRun(), flags, coll, paths...)
-		coll = cloneCollector(coll)
 	})
 	return stats, coll, err
 }
