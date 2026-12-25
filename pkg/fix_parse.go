@@ -8,10 +8,8 @@ import (
 	"time"
 )
 
-// Value parsers shared by the dcfhfix repair workflow (ApplyFieldFix,
-// ParseEntryFromJSON) and the cmd/dcfhfix field validators. They were relocated
-// from cmd/dcfhfix/main.go alongside the entry workflow so the parsing lives
-// next to the only code that produces ValidatedEntry values.
+// Value parsers of the dcfhfix repair workflow (ApplyFieldFix,
+// ParseEntryFromJSON and the header field editors).
 
 // ParseUint32 parses a string value as uint32 with support for hex (0x), octal
 // (leading 0) and decimal representations.
@@ -96,6 +94,6 @@ func ParseBoolValue(value string) (bool, error) {
 	case "false", "0", "no", "off":
 		return false, nil
 	default:
-		return false, fmt.Errorf("invalid boolean value: %s (use true/false, 1/0, yes/no, on/off)", value)
+		return false, fmt.Errorf("invalid boolean value: %q (use true/false, 1/0, yes/no, on/off)", value)
 	}
 }

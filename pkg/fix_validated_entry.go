@@ -108,64 +108,58 @@ func NewValidatedEntry(data []byte, entryIdx int, offset int, version uint32) (*
 	}, nil
 }
 
-// ApplyFieldFix applies a field modification to this validated entry.
+// ApplyFieldFix returns a copy of the entry with one field changed. Its switch is
+// the one list of what `entry edit` can do.
 func (ve *ValidatedEntry) ApplyFieldFix(field, value string) (*ValidatedEntry, error) {
 	// Create a copy to avoid modifying the original
 	fixed := *ve.Entry
 
+	var err error
 	switch field {
 	case "ctime":
-		wallTime, err := ParseTimeValue(value)
-		if err != nil {
-			return nil, err
-		}
-		fixed.CTimeWall = wallTime
+		fixed.CTimeWall, err = ParseTimeValue(value)
 	case "mtime":
-		wallTime, err := ParseTimeValue(value)
-		if err != nil {
-			return nil, err
-		}
-		fixed.MTimeWall = wallTime
+		fixed.MTimeWall, err = ParseTimeValue(value)
 	case "mode":
-		val, err := ParseUint32(value)
-		if err != nil {
-			return nil, err
-		}
-		fixed.Mode = val
+		fixed.Mode, err = ParseUint32(value)
 	case "uid":
-		val, err := ParseUint32(value)
-		if err != nil {
-			return nil, err
-		}
-		fixed.UID = val
+		fixed.UID, err = ParseUint32(value)
 	case "gid":
-		val, err := ParseUint32(value)
-		if err != nil {
-			return nil, err
-		}
-		fixed.GID = val
+		fixed.GID, err = ParseUint32(value)
 	case "file_size":
-		val, err := ParseInt64(value)
-		if err != nil {
-			return nil, err
-		}
-		fixed.FileSize = val
+		fixed.FileSize, err = ParseInt64(value)
 	case "flag_is_deleted":
-		val, err := ParseBoolValue(value)
-		if err != nil {
-			return nil, err
-		}
-		if val {
+		var deleted bool
+		deleted, err = ParseBoolValue(value)
+		if deleted {
 			fixed.EntryFlags |= EntryFlagDeleted
 		} else {
 			fixed.EntryFlags &^= EntryFlagDeleted
 		}
+	case "dev", "ino", "hash", "hash_type":
+		return nil, fmt.Errorf("%s cannot be edited; replace the entry with 'entry remove' and 'entry append'", field)
+	case "path":
+		return nil, fmt.Errorf("path cannot be edited (would change entry identity)")
+	case "size":
+		return nil, fmt.Errorf("size is auto-calculated and cannot be manually edited")
+	case "json":
+		return nil, fmt.Errorf("entry edit json is not yet implemented")
 	default:
-		return nil, fmt.Errorf("unsupported field: %s", field)
+		return nil, fmt.Errorf("unknown entry field: %q", field)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("invalid %s value: %w", field, err)
 	}
 
 	return &ValidatedEntry{
 		Entry: &fixed,
 		Path:  ve.Path, // Path doesn't change
 	}, nil
+}
+
+// ValidateEntryEdit checks that `entry edit` can set field to value, without an
+// index: it tries the edit on an empty entry.
+func ValidateEntryEdit(field, value string) error {
+	_, err := (&ValidatedEntry{Entry: &binaryEntry{}}).ApplyFieldFix(field, value)
+	return err
 }

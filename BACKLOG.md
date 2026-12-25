@@ -792,24 +792,6 @@ An action in front of a test crashes in the same way, tried in Task 47: `dcfhfin
 
 Test `--tz` next to `--and` as well. By the parser, `--name a --or --name b --and --tz UTC --start-date D` means "(a or b) and date", and `--tz UTC --and --start-date D` crashes. A zone in the date itself (`2026-01-01Z`) works everywhere, so `--tz` could also be read before the expression is parsed.
 
-## Task: dcfhfix entry edit on dev, ino, hash or hash_type removes the entry
-
-### UID: d11ORcBnUKr-i0RX5Ou5-A
-### Task-Type: bugfix
-### Priority: High
-
-`dcfhfix main entry edit dev 1 a` prints a warning ("unsupported field: dev"), then "no matching entries found", exits 1, and writes `main.idx` without the entry for `a`. The same happens with `ino`, `hash` and `hash_type`. With names piped in from `dcfhfind`, every selected entry goes. `fixes pop` brings them back. Reproduced in Task 47 for all four fields.
-
-The command checks the field against `entryFieldValidators` in `cmd/dcfhfix/main.go`, which accepts these four. `ApplyFieldFix` in `pkg/fix_validated_entry.go` does not know them, and `processSingleEntry` in `pkg/fix_entry_workflow.go` then discards the entry as damaged. A dry run says "Would edit".
-
-### Fix
-- Refuse a field that cannot be edited before anything is read or written, from one list that both sides use; or implement the four fields.
-- An edit that fails must never discard the entry it was asked to change.
-- Correct the `entry` help text, which offers `dev`, `ino` and `hash`.
-
-### No path matches
-`dcfhfix main entry remove nosuch` exits 1 with "no matching entries found", but by then it has written the index again, left a `.pre-fix-<UTC>` file and added a backup. The next `fixes pop` takes back this empty step, not the last real one. It should stop before it writes.
-
 ## Task: dcfhfix cannot repair a damaged index header
 
 ### UID: w2_W0Hb2KSJsCycedrlB4g
@@ -863,9 +845,9 @@ Task 47 changed no Go file. These texts are wrong:
 - `dcfhfix` help suggests `header edit flags 0` and `flags 0x0001`. Both clear the clean flag, and an index without it is loaded without a checksum check. The examples should go, or say so.
 - `dcfh` offers `--index-lock-timeout`, and the config has `index_lock_timeout`. The value is checked and stored (`ms.indexLockTimeout`), but nothing reads it. Remove both, or mark them as without effect.
 - Comments name the ignore file `.dcfhignore` (`pkg/wire.go`). It is `.dcfh/ignore`.
-- `dcfhfix` with `--dry-run` says "Would edit" for a field or a path that the real run refuses.
+- `dcfhfix` with `--dry-run` says "Would edit" or "Would remove" for a path that the real run does not find.
 
-The wrong field names in the `entry` help belong to `d11ORcBnUKr-i0RX5Ou5-A`, the JSON forms and the `dcfhfind` options to `1V1eycSTpAESDEnTJFhp8Q`.
+The JSON forms and the `dcfhfind` options belong to `1V1eycSTpAESDEnTJFhp8Q`.
 
 ## Task: dcfhfind --printf replaces directives inside file names
 
@@ -897,8 +879,40 @@ Decide: go on with the other indices, as now, but end with a status other than 0
 ### Task-Type: bugfix
 ### Priority: High
 
-`entry edit`, `append` and `remove` write the whole index anew and leave out every entry that they cannot read, up to 100 (`pkg/fix_entry_workflow.go`). After an entry with a wrong size, the walk can lose its place, and all entries behind it are gone as well.
+`entry append`, and `entry edit` and `remove` if a path matches, write the whole index anew and leave out every entry that they cannot read, up to 100 (`pkg/fix_entry_workflow.go`). After an entry with a wrong size, the walk can lose its place, and all entries behind it are gone as well.
 
-Tried in Task 47: an index of six entries, the size of the third one damaged, then `entry edit mode 0600 a`. Exit status 0, two entries left. `entry remove nothing` drops them too, although it fails because no path matches. The warnings go to stderr and `-q` hides them. The `.pre-fix` file and the backup still hold the old index.
+Tried in Task 47: an index of six entries, the size of the third one damaged, then `entry edit mode 0600 a`. Exit status 0, two entries left. The warnings go to stderr and `-q` hides them. The `.pre-fix` file and the backup still hold the old index. Since Task 48 a command without a match writes nothing.
 
-Decide: refuse to write when entries would be lost, unless an option allows it, and write nothing at all when no path matches. Then correct the warning in `cmd/dcfhfix/DESIGN.md`.
+Decide: refuse to write when entries would be lost, unless an option allows it. Then correct the warning in `cmd/dcfhfix/DESIGN.md`.
+
+## Task: dcfhfix stores a time out of range as another time
+
+### UID: fz3C0v_tLZSO2hBxr0FRoA
+### Task-Type: bugfix
+### Priority: Medium
+
+`dcfhfix main entry edit mtime 1700000000000000000 a` reports success and stores a wrong time. `ParseTimeValue` in `pkg/fix_parse.go` takes any 64-bit number as Unix seconds, and `timeWall` in `pkg/time_encoding.go` shifts it into 34 bits without a check. The index can hold 1885 to about 2429. Dates outside that range wrap in the same way. Nanoseconds are the likely case: until Task 48 the help asked for them.
+
+`file_size` also accepts a negative number.
+
+`entry append` uses the same parsers, so refuse such values in the parsers, for both commands. Found by the reviewers of Task 48, by reading; not tried.
+
+## Task: dcfhfix entry show does not print the inode
+
+### UID: _QjvUQgA78X4_NqRe-I6Wg
+### Task-Type: bugfix
+### Priority: Low
+
+`dcfhfix main entry show a` prints no `ino`, in neither format (`displayEntriesJSON` and `displayEntriesHuman` in `cmd/dcfhfix/main.go`). `entry append` takes the same JSON and stores 0 if `ino` is left out. So an entry that is shown, removed and appended again loses its inode without a message. `dedupByInode` in `pkg/dupes.go` takes entries with the same device and inode for one file, so two such entries can go missing from `dcfh dupes`.
+
+Fix: print `ino`, then take the caution out of `cmd/dcfhfix/DESIGN.md`. Found by the reviewers of Task 48; tried there: the JSON has no `ino`.
+
+## Task: dcfhfix entry append makes its backup before it checks the JSON
+
+### UID: A5SVt3aTwvA3UJTMVdgtkQ
+### Task-Type: bugfix
+### Priority: Low
+
+`RunFix` calls `backupSubject` before `runEntryAppend` parses the JSON. An `entry append` that is refused, for example because it got the whole output of `entry show --format=json`, has then already put a backup on the stack. After `entry remove` and a refused `entry append`, `fixes pop` brings back the index without the entry, and says that it worked. If both run in the same second, the second backup overwrites the first.
+
+Parse the JSON first, then make the backup, as `entry edit` and `entry remove` do since Task 48. The bullet in `cmd/dcfhfix/DESIGN.md`, "Backup Management", then goes. `header edit` also makes its backup before its checks in `RunFix`; the command checks the value earlier.

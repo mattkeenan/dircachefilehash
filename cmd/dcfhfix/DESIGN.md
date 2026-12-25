@@ -32,13 +32,13 @@ dcfhfix <index> entry append <json>
 dcfhfix <index> entry remove <path>...
 ```
 
-Editable fields: `ctime`, `mtime` (Unix seconds or RFC 3339), `mode`, `uid`, `gid`, `file_size`, `flag_is_deleted`.
+Editable fields: `ctime`, `mtime` (Unix seconds, or UTC as `2006-01-02T15:04:05Z`), `mode`, `uid`, `gid`, `file_size`, `flag_is_deleted`.
 
-**Warning**: `entry edit` also accepts `dev`, `ino`, `hash` and `hash_type`, but then **removes the entry** instead of editing it.
+To change `dev`, `ino`, `hash` or `hash_type`, take the entry out with `entry remove` and put it back with `entry append`.
 
-**Warning**: On a damaged index, `entry edit`, `append` and `remove` also **drop every entry they cannot read**, and possibly all entries after it, because they write the index anew. This happens even if the command then fails because no path matches. The warnings go to stderr, and `-q` hides them. Compare the number of entries (`header show`) before and after.
+**Warning**: On a damaged index, `entry append`, and `entry edit` and `remove` if a path matches, also **drop every entry they cannot read**, and possibly all entries after it, because they write the index anew. The warnings go to stderr, and `-q` hides them. Compare the number of entries (`header show`) before and after.
 
-`entry append` takes one JSON object with the keys that `entry show --format=json` prints.
+`entry append` takes one JSON object, such as one element of the `entries` list, with the keys that `entry show --format=json` prints, and `ino`, which it does not print. Without `ino` the entry gets the inode 0.
 
 ### Backup Management
 ```bash
@@ -52,7 +52,7 @@ Each edit first puts a copy of the whole index on a stack in `.dcfh/fixes/<index
 
 - Everything since that copy is lost, a later `dcfh update` and edits with `--backup=false` included.
 - Of two edits in the same second, only the later one has a backup.
-- An `entry` command that fails because no path matches has already added a backup.
+- An `entry append` that is refused has already added a backup. After `entry remove`, it takes a second `fixes pop` to bring the entry back.
 
 The `.pre-fix` file is the second way back; see Safety Features.
 
@@ -89,7 +89,7 @@ A long list, from a few thousand paths on, is split into several runs all the sa
 
 ### Path Handling
 - **Entry identification**: Entries are identified by their relative path within the repository; there are no patterns
-- **Paths without an entry**: `entry edit` and `entry remove` skip them without a message if another path matches. If none does, the command fails and the entries stay as they are, except on a damaged index (see the warning above)
+- **Paths without an entry**: `entry edit` and `entry remove` skip them without a message if another path matches. If none does, the command fails, and neither the index nor the backups change
 
 ### Safety Features
 - **Non-destructive default**: Before the repaired index atomically replaces the

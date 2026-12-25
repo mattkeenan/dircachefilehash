@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -195,8 +196,7 @@ func showHelp() {
 
 	fmt.Printf("  # Edit entry fields\n")
 	fmt.Printf("  dcfhfix main entry edit uid 1000 src/app.go\n")
-	fmt.Printf("  dcfhfix main entry edit mode 0644 file1.txt file2.txt\n")
-	fmt.Printf("  dcfhfix main entry edit json '{\"uid\":1000,\"gid\":1000}' src/app.go\n\n")
+	fmt.Printf("  dcfhfix main entry edit mode 0644 file1.txt file2.txt\n\n")
 
 	fmt.Printf("  # Remove entries\n")
 	fmt.Printf("  dcfhfix main entry remove old-file.txt temp/\n\n")
@@ -213,13 +213,12 @@ func showHelp() {
 	fmt.Printf("  - Creates FIFO backup stack by default (disable with --backup=false)\n")
 	fmt.Printf("  - Easy rollback with 'fixes pop' command\n")
 	fmt.Printf("  - Validates changes before applying\n")
-	fmt.Printf("  - Dry-run mode shows what would be changed\n")
-	fmt.Printf("  - Warnings for dangerous edits (path, size, hash)\n\n")
+	fmt.Printf("  - Dry-run mode shows what would be changed\n\n")
 
 	fmt.Printf("Field Names:\n")
-	fmt.Printf("  Header: signature, byte_order, version, entry_count, flags, checksum_type, checksum\n")
-	fmt.Printf("  Entry:  ctime, mtime, dev, ino, mode, uid, gid, size, flags, hashtype, hash\n")
-	fmt.Printf("  Special: json (for JSON object editing)\n\n")
+	fmt.Printf("  Header: signature, byte_order, version, entry_count, flags, checksum_type, checksum,\n")
+	fmt.Printf("          json (for JSON object editing)\n")
+	fmt.Printf("  Entry:  ctime, mtime, mode, uid, gid, file_size, flag_is_deleted\n\n")
 
 	fmt.Printf("Output Formats:\n")
 	fmt.Printf("  human    Human-readable table format (default)\n")
@@ -227,8 +226,6 @@ func showHelp() {
 
 	fmt.Printf("Notes:\n")
 	fmt.Printf("  - Entries are identified by their path only\n")
-	fmt.Printf("  - Hashes must be hex strings without 0x prefix\n")
-	fmt.Printf("  - Changing hashtype updates hash length validation\n")
 	fmt.Printf("  - All changes written to temp file then renamed\n")
 }
 
@@ -305,7 +302,6 @@ func showEntryHelp() {
 	fmt.Printf("Subcommands:\n")
 	fmt.Printf("  show <path>...                 Show entries as JSON\n")
 	fmt.Printf("  edit <field> <value> <path>... Edit field for multiple entries\n")
-	fmt.Printf("  edit json <json> <path>...     Edit entries using JSON data\n")
 	fmt.Printf("  append <json>                  Add new entry from JSON\n")
 	fmt.Printf("  remove <path>...               Remove entries by path\n\n")
 
@@ -320,32 +316,26 @@ func showEntryHelp() {
 
 	fmt.Printf("  # Edit entry fields\n")
 	fmt.Printf("  dcfhfix .dcfh/main.idx entry edit uid 1000 src/app.go config.json\n")
-	fmt.Printf("  dcfhfix .dcfh/main.idx entry edit mode 0644 '*.txt'\n")
-	fmt.Printf("  dcfhfix .dcfh/main.idx entry edit hash abc123def456 src/file.c\n")
-	fmt.Printf("  dcfhfix .dcfh/main.idx entry edit json '{\"uid\":1000,\"mode\":0644}' src/app.go\n\n")
+	fmt.Printf("  dcfhfix .dcfh/main.idx entry edit mode 0644 README.md\n")
+	fmt.Printf("  dcfhfix .dcfh/main.idx entry edit mtime 2026-01-31T12:00:00Z src/file.c\n\n")
 
 	fmt.Printf("  # Manage entries\n")
 	fmt.Printf("  dcfhfix .dcfh/main.idx entry remove temp.txt old/\n\n")
 
-	fmt.Printf("Entry Fields:\n")
-	fmt.Printf("  ctime, mtime    Timestamps (Unix nanoseconds or ISO8601 string)\n")
-	fmt.Printf("  dev, ino        Device/inode numbers (integer)\n")
-	fmt.Printf("  mode            File permissions (octal like 0644 or integer)\n")
-	fmt.Printf("  uid, gid        User/group IDs (integer)\n")
-	fmt.Printf("  size            File size in bytes (integer)\n")
-	fmt.Printf("  flags           Entry flags (hex or integer)\n")
-	fmt.Printf("  hashtype        Hash algorithm (1=SHA1, 2=SHA256, 3=SHA512)\n")
-	fmt.Printf("  hash            Hash value (hex string, no 0x prefix)\n")
-	fmt.Printf("  json            JSON object for multiple fields\n\n")
+	fmt.Printf("Editable Fields:\n")
+	fmt.Printf("  ctime, mtime     Timestamps (Unix seconds, or UTC as 2006-01-02T15:04:05Z)\n")
+	fmt.Printf("  mode             File permissions (octal like 0644 or integer)\n")
+	fmt.Printf("  uid, gid         User/group IDs (integer)\n")
+	fmt.Printf("  file_size        File size in bytes (integer)\n")
+	fmt.Printf("  flag_is_deleted  Whether the entry is marked as deleted (true or false)\n\n")
 
 	fmt.Printf("Output Formats:\n")
 	fmt.Printf("  human    Human-readable table format (default)\n")
 	fmt.Printf("  json     Machine-readable JSON format\n\n")
 
 	fmt.Printf("Warnings:\n")
-	fmt.Printf("  - Editing 'size' or 'hash' may hide file modifications\n")
-	fmt.Printf("  - Path cannot be edited (use remove + append)\n")
-	fmt.Printf("  - When editing hashtype, change type before hash value\n")
+	fmt.Printf("  - Editing 'file_size' or 'mtime' may hide file modifications\n")
+	fmt.Printf("  - To change any other field, use remove + append\n")
 }
 
 func showFixesHelp() {
@@ -433,10 +423,6 @@ func handleEntryCommand(indexFile string, args []string, options *ParsedOptions)
 	case "edit":
 		if len(args) < 4 {
 			return fmt.Errorf("entry edit requires field, value, and path arguments")
-		}
-		// For JSON editing, only need 3 args total (edit, json, value)
-		if args[1] == "json" && len(args) >= 3 {
-			return entryEditJSON(indexFile, args[2], args[3:], options)
 		}
 		return entryEdit(indexFile, args[1], args[2], args[3:], options)
 	case "append":
@@ -642,50 +628,16 @@ func entryShow(indexFile string, paths []string, options *ParsedOptions) error {
 	}
 }
 
-// entryFieldValidators covers the fields entryEdit may be asked to
-// write. Fields that are non-editable return an error from validate;
-// entryEdit never reaches the underlying store for them.
-var entryFieldValidators = map[string]func(value string) error{
-	"ctime":     func(v string) error { _, err := dircachefilehash.ParseTimeValue(v); return errWrap("ctime", err) },
-	"mtime":     func(v string) error { _, err := dircachefilehash.ParseTimeValue(v); return errWrap("mtime", err) },
-	"dev":       func(v string) error { _, err := dircachefilehash.ParseUint32(v); return errWrap("dev", err) },
-	"ino":       func(v string) error { _, err := dircachefilehash.ParseUint32(v); return errWrap("ino", err) },
-	"uid":       func(v string) error { _, err := dircachefilehash.ParseUint32(v); return errWrap("uid", err) },
-	"gid":       func(v string) error { _, err := dircachefilehash.ParseUint32(v); return errWrap("gid", err) },
-	"mode":      func(v string) error { _, err := dircachefilehash.ParseUint32(v); return errWrap("mode", err) },
-	"file_size": func(v string) error { _, err := dircachefilehash.ParseInt64(v); return errWrap("file_size", err) },
-	"hash_type": func(v string) error { _, err := dircachefilehash.ParseUint16(v); return errWrap("hash_type", err) },
-	"hash":      func(v string) error { _, err := dircachefilehash.ParseHashValue(v); return errWrap("hash", err) },
-	"flag_is_deleted": func(v string) error {
-		_, err := dircachefilehash.ParseBoolValue(v)
-		return errWrap("flag_is_deleted", err)
-	},
-	"path": func(string) error { return fmt.Errorf("path cannot be edited (would change entry identity)") },
-	"size": func(string) error { return fmt.Errorf("size is auto-calculated and cannot be manually edited") },
-}
-
-// errWrap annotates the common "invalid X value: ..." pattern with
-// the field name so per-field validators stay single-expression.
-func errWrap(field string, err error) error {
-	if err == nil {
-		return nil
-	}
-	return fmt.Errorf("invalid %s value: %v", field, err)
-}
+// errNoMatch is the failure of an entry edit or remove that found nothing to do.
+var errNoMatch = errors.New("no matching entries found for specified paths; the index was not changed")
 
 func entryEdit(indexFile string, field string, value string, paths []string, options *ParsedOptions) error {
-	if field == "json" {
-		return entryEditJSON(indexFile, value, paths, options)
-	}
 	if len(paths) == 0 {
 		return fmt.Errorf("no paths specified")
 	}
 
-	validate, ok := entryFieldValidators[field]
-	if !ok {
-		return fmt.Errorf("unknown entry field: %s", field)
-	}
-	if err := validate(value); err != nil {
+	// Here too, not only in RunFix: a dry run does not get that far.
+	if err := dircachefilehash.ValidateEntryEdit(field, value); err != nil {
 		return err
 	}
 
@@ -707,7 +659,7 @@ func entryEdit(indexFile string, field string, value string, paths []string, opt
 	}
 
 	if res.RepairsApplied == 0 {
-		return fmt.Errorf("no matching entries found for specified paths")
+		return errNoMatch
 	}
 
 	if !options.GetBool("quiet") {
@@ -719,15 +671,6 @@ func entryEdit(indexFile string, field string, value string, paths []string, opt
 	}
 
 	return nil
-}
-
-func entryEditJSON(indexFile string, jsonData string, paths []string, options *ParsedOptions) error {
-	// The shared core takes the pre-write backup (unless --dry-run) and returns
-	// the preserved "not yet implemented" stub error.
-	_, err := runFixWrite(indexFile, dircachefilehash.FixCommand{
-		Op: dircachefilehash.FixOpEntryEdit, Field: "json", Value: jsonData, Paths: paths,
-	}, options)
-	return err
 }
 
 func entryAppend(indexFile string, jsonData string, options *ParsedOptions) error {
@@ -782,7 +725,7 @@ func entryRemove(indexFile string, paths []string, options *ParsedOptions) error
 	}
 
 	if res.RepairsApplied == 0 {
-		return fmt.Errorf("no matching entries found for specified paths")
+		return errNoMatch
 	}
 
 	if !options.GetBool("quiet") {

@@ -18,8 +18,6 @@ import (
 // write destination for the library path (D2/NFR4).
 
 // ParseUint16 parses a uint16 from a decimal, hex (0x…), or octal (0…) string.
-// Relocated from cmd/dcfhfix so both the header field editors here and the CLI
-// entry validators share one parser.
 func ParseUint16(value string) (uint16, error) {
 	// Hex (with or without 0x prefix handled here as 0x only; bare hex is decimal)
 	if strings.HasPrefix(value, "0x") || strings.HasPrefix(value, "0X") {

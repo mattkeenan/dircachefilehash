@@ -4,6 +4,37 @@ Per-task record of changes to dircachefilehash, maintained through the CWF workf
 
 Pre-CWF history — organised by release version under Keep a Changelog / Semantic Versioning, plus the earlier rejected-design log — is preserved in [`docs/changelog-old.md`](docs/changelog-old.md).
 
+## Task 48: stop dcfhfix entry edit removing the entry
+
+### Status: Complete (2026-12-25; about 0.4 active hours measured by CwF, estimate 1.0)
+### Impact: `dcfhfix entry edit` no longer removes an entry when it is asked for a field that it cannot edit, and a command that matches nothing leaves index and backups alone.
+
+### Changes
+- **Refused fields**: `entry edit` of `dev`, `ino`, `hash` or `hash_type` is an error that names the way by `entry remove` and `entry append`. All refusals come before anything is read or written, and with `--dry-run` too.
+- **No match**: `entry edit` and `entry remove` then write neither the index nor a backup, so the next `fixes pop` restores the state before the last real edit.
+- **Library**: `RunFix` checks every `entry edit` of a request before the first command. New: `ValidateEntryEdit`. Gone, as nothing called them: `ProcessEntriesWithAppend`, `ProcessEntriesWithRemoval`.
+- **Help and `DESIGN.md`**: they list the seven fields that can be edited and the time formats that are read.
+
+### Notable
+- On a damaged index, `entry append`, and `entry edit` and `remove` with a match, still drop the entries that cannot be read (`tw79jSmDuZd7503NCT1riw`).
+
+### Retired Backlog Items
+#### dcfhfix entry edit on dev, ino, hash or hash_type removes the entry
+
+<!-- UID: d11ORcBnUKr-i0RX5Ou5-A -->
+
+`dcfhfix main entry edit dev 1 a` prints a warning ("unsupported field: dev"), then "no matching entries found", exits 1, and writes `main.idx` without the entry for `a`. The same happens with `ino`, `hash` and `hash_type`. With names piped in from `dcfhfind`, every selected entry goes. `fixes pop` brings them back. Reproduced in Task 47 for all four fields.
+
+The command checks the field against `entryFieldValidators` in `cmd/dcfhfix/main.go`, which accepts these four. `ApplyFieldFix` in `pkg/fix_validated_entry.go` does not know them, and `processSingleEntry` in `pkg/fix_entry_workflow.go` then discards the entry as damaged. A dry run says "Would edit".
+
+##### Fix
+- Refuse a field that cannot be edited before anything is read or written, from one list that both sides use; or implement the four fields.
+- An edit that fails must never discard the entry it was asked to change.
+- Correct the `entry` help text, which offers `dev`, `ino` and `hash`.
+
+##### No path matches
+`dcfhfix main entry remove nosuch` exits 1 with "no matching entries found", but by then it has written the index again, left a `.pre-fix-<UTC>` file and added a backup. The next `fixes pop` takes back this empty step, not the last real one. It should stop before it writes.
+
 ## Task 47: bring the docs up to date with the code
 
 ### Status: Complete (2026-12-25; about 0.6 active hours measured by CwF, estimate 2.0)

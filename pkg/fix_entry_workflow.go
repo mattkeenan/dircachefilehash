@@ -276,16 +276,10 @@ func processSingleEntry(entryData []byte, offset *int, i int, pathSet map[string
 		return entryOutcome{validatedEntry: ve}
 	}
 
-	fixed, cmdErr := ve.ApplyFieldFix(field, value)
-	if cmdErr != nil {
-		if !options.Quiet {
-			fmt.Fprintf(os.Stderr, "Warning: entry %d still broken after CLI command, discarding: %v\n", i, cmdErr)
-		}
-		*entriesDiscarded++
-		if !trySkipToNextEntry(entryData, offset, version) {
-			return entryOutcome{stop: true}
-		}
-		return entryOutcome{skip: true}
+	fixed, err := ve.ApplyFieldFix(field, value)
+	if err != nil {
+		// Fatal, not a discard: the entry is sound, only the edit is not.
+		return entryOutcome{fatal: fmt.Errorf("cannot edit entry %q: %w", ve.Path, err)}
 	}
 
 	*collected = append(*collected, fixed)
@@ -461,20 +455,6 @@ func collectForAppend(indexFile string, newEntry *ValidatedEntry, options FixEnt
 	return collected, checksumType, entriesDiscarded, nil
 }
 
-// ProcessEntriesWithAppend processes entries and appends a new entry
-func ProcessEntriesWithAppend(indexFile string, newEntry *ValidatedEntry, options FixEntryFlags) (int, int, error) {
-	collected, checksumType, entriesDiscarded, err := collectForAppend(indexFile, newEntry, options)
-	if err != nil {
-		return 0, 0, err
-	}
-
-	if err := writeRepairedIndex(indexFile, checksumType, collected, options); err != nil {
-		return 0, 0, err
-	}
-
-	return 1, entriesDiscarded, nil
-}
-
 // collectForRemoval reads indexFile and keeps the entries whose path is NOT in
 // pathSet — pure apart from the read (LD5 collect half).
 func collectForRemoval(indexFile string, pathSet map[string]bool, options FixEntryFlags) (collected []*ValidatedEntry, checksumType uint16, entriesRemoved, entriesDiscarded int, err error) {
@@ -494,20 +474,6 @@ func collectForRemoval(indexFile string, pathSet map[string]bool, options FixEnt
 	}
 
 	return collected, checksumType, entriesRemoved, entriesDiscarded, nil
-}
-
-// ProcessEntriesWithRemoval processes entries and removes matching paths
-func ProcessEntriesWithRemoval(indexFile string, pathSet map[string]bool, options FixEntryFlags) (int, int, error) {
-	collected, checksumType, entriesRemoved, entriesDiscarded, err := collectForRemoval(indexFile, pathSet, options)
-	if err != nil {
-		return 0, 0, err
-	}
-
-	if err := writeRepairedIndex(indexFile, checksumType, collected, options); err != nil {
-		return 0, 0, err
-	}
-
-	return entriesRemoved, entriesDiscarded, nil
 }
 
 // processAllEntriesForAppend collects the existing (valid) entries for an
