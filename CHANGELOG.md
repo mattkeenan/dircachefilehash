@@ -4,6 +4,40 @@ Per-task record of changes to dircachefilehash, maintained through the CWF workf
 
 Pre-CWF history — organised by release version under Keep a Changelog / Semantic Versioning, plus the earlier rejected-design log — is preserved in [`docs/changelog-old.md`](docs/changelog-old.md).
 
+## Task 49: add warnings as errors to dcfhfix
+
+### Status: Complete (2026-12-25; about 0.5 active hours measured by CwF, estimate 0.8)
+### Impact: `dcfhfix --warnings-as-errors` stops a repair that would leave out entries it cannot read, before anything is written.
+
+### Changes
+- **`--warnings-as-errors`**: `entry edit`, `append` and `remove` fail if they do not read every entry that the header counts, up to the end of the file. Index and backup stack stay as they are. The error is printed with `-q` too. With `--dry-run` it is a check without a change.
+- **Default**: the commands go on as before and write the same index. A new warning gives the number of entries read and counted, if they differ or data is left; recovery prints it too.
+- **Backups**: a refused `entry append` or `header edit` no longer leaves one, except where `header edit` finds an unusable header.
+- **`entry append --dry-run`**: refuses JSON that it cannot use.
+- **Damaged headers**: an index shorter than its header gives an error instead of a crash, and `entry append` no longer allocates memory by the count in the header.
+
+### Notable
+- The option does not prove that an index is sound: a wrong value inside an entry goes unnoticed.
+
+### Retired Backlog Items
+#### dcfhfix entry commands drop unreadable entries of a damaged index
+
+<!-- UID: tw79jSmDuZd7503NCT1riw -->
+
+`entry append`, and `entry edit` and `remove` if a path matches, write the whole index anew and leave out every entry that they cannot read, up to 100 (`pkg/fix_entry_workflow.go`). After an entry with a wrong size, the walk can lose its place, and all entries behind it are gone as well.
+
+Tried in Task 47: an index of six entries, the size of the third one damaged, then `entry edit mode 0600 a`. Exit status 0, two entries left. The warnings go to stderr and `-q` hides them. The `.pre-fix` file and the backup still hold the old index. Since Task 48 a command without a match writes nothing.
+
+Decide: refuse to write when entries would be lost, unless an option allows it. Then correct the warning in `cmd/dcfhfix/DESIGN.md`.
+
+#### dcfhfix entry append makes its backup before it checks the JSON
+
+<!-- UID: A5SVt3aTwvA3UJTMVdgtkQ -->
+
+`RunFix` calls `backupSubject` before `runEntryAppend` parses the JSON. An `entry append` that is refused, for example because it got the whole output of `entry show --format=json`, has then already put a backup on the stack. After `entry remove` and a refused `entry append`, `fixes pop` brings back the index without the entry, and says that it worked. If both run in the same second, the second backup overwrites the first.
+
+Parse the JSON first, then make the backup, as `entry edit` and `entry remove` do since Task 48. The bullet in `cmd/dcfhfix/DESIGN.md`, "Backup Management", then goes. `header edit` also makes its backup before its checks in `RunFix`; the command checks the value earlier.
+
 ## Task 48: stop dcfhfix entry edit removing the entry
 
 ### Status: Complete (2026-12-25; about 0.4 active hours measured by CwF, estimate 1.0)
@@ -671,6 +705,63 @@ Output is byte-identical to the baseline.
 - **−75% time variance**: decomposition into three tightly-scoped, independently-shippable subtasks (each beating its own estimate) drove the under-run; the parent's integration phases added no code.
 - **Security**: each subtask changeset reviewed under-cap with `no findings` (28.3) or focused-surface review standing in for an over-cap split (28.1/28.2). The parent union (3732 production lines) trips the 500-line `cwf-security-reviewer-changeset` cap by construction — recorded as the expected exit-2 `error` in f/g, not a skipped review (the parent adds no new surface). `golangci-lint`(0) / `govulncheck`(0) on the assembled whole.
 - **Process recommendation**: the changeset security-review cap is a poor fit for a coordinating parent (anchored at the pre-decomposition baseline, it always diffs the union); it should anchor at the last child squash so the parent diff is empty. Captured in j-retrospective.md.
+
+### Retired Backlog Items
+#### Phase 1b-2: Fix primitive + dcfhfix restructure
+
+<!-- UID: TecwlB9cSMWOtfHO6xmmjw -->
+
+Phase 1b landed the Filter primitive and moved the find DSL behind
+`Repo.Filter`. The symmetric Fix primitive (`Repo.Fix(FixRequest) → FixResult`)
+and the dcfhfix migration were deferred.
+
+Why deferred: dcfhfix is analogous to `fsck`. The rest of dcfh trusts the
+on-disk format — parse errors are fatal — whereas dcfhfix explicitly assumes
+an index may be corrupt and must still make forward progress (bounds-checked
+field reads via `pkg/format.SafeEntry`, entry-by-entry validation via
+`ValidatedEntry`, backup-stack rollback). Reshaping that around a batch-mode
+`FixRequest{commands}` primitive is a different workflow from the Diff/
+Apply/Filter path and warrants its own design pass.
+
+Why medium, not high: given dcfh's scan speed, the pragmatic recovery in
+most situations is `rm -rf .dcfh && dcfh init . && dcfh update` (or `dcfh
+status` for a dry view). That short-circuits the need for targeted repair
+in the common case. `dcfhfix` remains useful for forensic/audit scenarios
+where the index is the evidence and reinitialising would destroy state,
+but that's a narrower use case than daily operation.
+
+Scope when picked up:
+- Define `FixRequest{IndexSelector, Commands, DryRun, Backup}` and
+  `FixResult{RepairsApplied, EntriesDiscarded, BackupID}` as batch-mode
+  encodings of the current interactive subcommands (header show/edit,
+  entry show/edit/append/remove/resort, fixes list/pop/discard/clear).
+- Move the fsck-shape helpers (`ValidatedEntry`,
+  `processEntriesWithWorkflow`, backup stack) from cmd/dcfhfix into
+  pkg/ so the Repo implementation can drive them. (The bounds-checked
+  accessor is already done — Task 3.1 moved it to `pkg/format.SafeEntry`.)
+- Add `Repo.Fix` to the interface; `localRepo.Fix` delegates to the
+  moved helpers. Interactive dcfhfix subcommands translate CLI input
+  into one or more `FixRequest` batches.
+- Two operating modes, mirroring the historical evolution of `fsck`:
+  per-entry interactive (ask once per change, the legacy default) and
+  auto-fix (apply all safe repairs in one shot). Auto-fix is safe by
+  default *because* the entry below makes `dcfhfix` write to a new
+  index file rather than overwriting — there is no in-place mutation
+  to roll back, so "auto" doesn't carry the historical risk it had
+  with on-disk filesystems.
+- Land the v0.7 recovery write path here too. Rebuilding `main.idx`
+  from whatever combination of `main.idx` / `cache.idx` /
+  timestamped-cache files is readable is conceptually a Fix batch
+  with a multi-source `IndexSelector`. The orchestration shell in
+  `pkg/recovery.go` was deleted in the ARCHITECTURE-IMPROVEMENTS
+  item #4 cleanup; the validation/processor and snapshot helpers
+  that survived are reusable from this work.
+- Preserve existing dcfhfix tests (main_test.go, options_test.go).
+
+Dependency: none blocking — Phase 2 (audit mode) does not need Fix since
+the remote host holds no dcfh state to repair.
+
+<!-- Note: Done by Task 28: `Repo.Fix` and `RunFix` exist, and `dcfhfix` uses them. -->
 
 ## Task 28.3: Multi-source recovery rebuild
 

@@ -136,7 +136,7 @@ dcfhfix <index> <command> <subcommand> [args...]
 # entry show|edit|append|remove
 # fixes list|pop|discard|clear - the backup stack
 
-# Options: --dry-run, --backup=false, --force --edit-in-place, --format, --quiet, --verbose=N
+# Options: --dry-run, --backup=false, --force --edit-in-place, --warnings-as-errors, --format, --quiet, --verbose=N
 ```
 
 Examples:

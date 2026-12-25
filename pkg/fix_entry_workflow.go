@@ -103,6 +103,20 @@ func beScanEntryFromValidated(ve *ValidatedEntry) *BEScanEntry {
 	}
 }
 
+// checkWritable refuses what writeRepairedIndex would refuse because of the header
+// or the entries, so that a caller can ask before it makes a backup.
+func checkWritable(checksumType uint16, entries []*ValidatedEntry) error {
+	if _, err := newFixMetaStore("", checksumType); err != nil {
+		return err
+	}
+	for _, ve := range entries {
+		if len(ve.Path) > format.MaxPathLen {
+			return pathTooLongError(ve.Path)
+		}
+	}
+	return nil
+}
+
 // writeRepairedIndex serialises the collected survivor entries through the
 // production single-writer path (TempIndexWriter + EntrySerialiser) into a temp
 // index beside the subject, then atomically promotes it over the subject
@@ -174,39 +188,61 @@ func writeRepairedIndex(indexFile string, checksumType uint16, entries []*Valida
 }
 
 // unfixableEntryCap bounds how many structurally-unfixable entries a repair
-// walk tolerates before aborting. The three walk loops (edit/append/removal)
-// share this single ceiling via capExceeded so their abort boundary cannot
-// drift apart (task 28.2 LD4).
+// walk tolerates before aborting.
 const unfixableEntryCap = 100
 
 // capExceeded reports whether the running unfixable-entry count has passed the
-// shared cap. The boundary is "> cap", i.e. the (cap+1)th unfixable entry trips
+// cap. The boundary is "> cap", i.e. the (cap+1)th unfixable entry trips
 // it — preserved exactly from the pre-28.2 inline guards.
 func capExceeded(unfixableCount int) bool {
 	return unfixableCount > unfixableEntryCap
+}
+
+// readIndexForFix reads an index that may be damaged, and refuses one that is
+// shorter than its header. An unknown version is let through, as header edit must
+// be able to repair it.
+func readIndexForFix(indexFile string) ([]byte, error) {
+	data, err := os.ReadFile(indexFile) //nolint:gosec // G304: indexFile is the RunFix-confined subject (confineWriteDest against MetaDir) for the library path, or the explicitly-named CLI subject; never a raw selector
+	if err != nil {
+		return nil, fmt.Errorf("failed to read index file: %w", err)
+	}
+	if len(data) < V2HeaderSize || len(data) < HeaderSizeForVersion((*indexHeader)(unsafe.Pointer(&data[0])).Version) {
+		return nil, fmt.Errorf("index file too small: %d bytes", len(data))
+	}
+	return data, nil
 }
 
 // collectForEdit reads indexFile, applies the field edit to entries whose path
 // is in pathSet, and returns the surviving entries plus the subject's
 // checksum_type — pure apart from the read, no index is written. This is the
 // collect half of the LD5 collect/write split that lets RunFix gate the write
-// on DryRun.
+// on DryRun. An index that is not read whole gives a warning, or an error if
+// options.WarningsAsErrors is set.
 func collectForEdit(indexFile string, pathSet map[string]bool, field, value string, options FixEntryFlags) (collected []*ValidatedEntry, checksumType uint16, entriesFixed, entriesDiscarded int, err error) {
-	data, err := os.ReadFile(indexFile) //nolint:gosec // G304: indexFile is the RunFix-confined subject (confineWriteDest against MetaDir) for the library path, or the explicitly-named CLI subject; never a raw selector
+	data, err := readIndexForFix(indexFile)
 	if err != nil {
-		return nil, 0, 0, 0, fmt.Errorf("failed to read index file: %w", err)
+		return nil, 0, 0, 0, err
 	}
+	header := (*indexHeader)(unsafe.Pointer(&data[0]))
+	checksumType = header.ChecksumType
+	entryData := data[HeaderSizeForVersion(header.Version):]
 
-	if len(data) < V2HeaderSize {
-		return nil, 0, 0, 0, fmt.Errorf("index file too small: %d bytes", len(data))
+	end, err := processAllEntriesWorkflow(header, entryData, pathSet, field, value, &collected, &entriesFixed, &entriesDiscarded, options)
+	if err == nil && (len(collected) != int(header.EntryCount) || end != len(entryData)) {
+		lost := fmt.Sprintf("%s: read %d of the %d entries that the header counts", filepath.Base(indexFile), len(collected), header.EntryCount)
+		if end != len(entryData) {
+			lost += ", and data is left after the last one"
+		}
+		if options.WarningsAsErrors {
+			err = fmt.Errorf("%s; the index was not rewritten (--warnings-as-errors)", lost)
+		} else if !options.Quiet {
+			fmt.Fprintf(os.Stderr, "Warning: %s\n", lost)
+		}
 	}
-
-	checksumType = (*indexHeader)(unsafe.Pointer(&data[0])).ChecksumType
-
-	if err := processAllEntriesWorkflow(data, pathSet, field, value, &collected, &entriesFixed, &entriesDiscarded, options); err != nil {
-		// Return the partial counts alongside the error so a cap-trip surfaces
-		// the discards through FixResult (NFR5/AC6); the caller does not write.
-		return nil, checksumType, entriesFixed, entriesDiscarded, fmt.Errorf("failed to process entries: %w", err)
+	if err != nil {
+		// Return the partial counts alongside the error so that the discards
+		// surface through FixResult (NFR5/AC6); the caller does not write.
+		return nil, checksumType, entriesFixed, entriesDiscarded, err
 	}
 
 	return collected, checksumType, entriesFixed, entriesDiscarded, nil
@@ -227,23 +263,19 @@ func ProcessEntriesWithWorkflow(indexFile string, pathSet map[string]bool, field
 	return entriesFixed, entriesDiscarded, nil
 }
 
-// processAllEntriesWorkflow walks every entry in data and either
+// processAllEntriesWorkflow walks every entry in entryData and either
 // applies the user's CLI field-edit (for paths in pathSet) or keeps
 // the entry unchanged, collecting survivors. Corrupted entries are
-// best-effort skipped until an unfixable-cap is hit.
-func processAllEntriesWorkflow(data []byte, pathSet map[string]bool, field, value string, collected *[]*ValidatedEntry, entriesFixed, entriesDiscarded *int, options FixEntryFlags) error {
-	header := (*indexHeader)(unsafe.Pointer(&data[0]))
-	hdrSize := HeaderSizeForVersion(header.Version)
-	entryCount := header.EntryCount
-	entryData := data[hdrSize:]
-
+// best-effort skipped until an unfixable-cap is hit. It returns where the last
+// entry that could be read ends.
+func processAllEntriesWorkflow(header *indexHeader, entryData []byte, pathSet map[string]bool, field, value string, collected *[]*ValidatedEntry, entriesFixed, entriesDiscarded *int, options FixEntryFlags) (end int, err error) {
 	offset := 0
 	unfixableCount := 0
 
-	for i := uint32(0); i < entryCount && offset < len(entryData); i++ {
+	for i := uint32(0); i < header.EntryCount && offset < len(entryData); i++ {
 		outcome := processSingleEntry(entryData, &offset, int(i), pathSet, field, value, collected, entriesFixed, entriesDiscarded, options, header.Version)
 		if outcome.fatal != nil {
-			return outcome.fatal
+			return end, outcome.fatal
 		}
 		if outcome.stop {
 			break
@@ -251,14 +283,15 @@ func processAllEntriesWorkflow(data []byte, pathSet map[string]bool, field, valu
 		if outcome.skip {
 			unfixableCount++
 			if capExceeded(unfixableCount) {
-				return fmt.Errorf("too many unfixable entries (%d), aborting", unfixableCount)
+				return end, fmt.Errorf("too many unfixable entries (%d), aborting", unfixableCount)
 			}
 			continue
 		}
 		offset += int(outcome.validatedEntry.Entry.Size)
+		end = offset
 	}
 
-	return nil
+	return end, nil
 }
 
 // processSingleEntry handles one entry. On structural corruption it
@@ -287,16 +320,9 @@ func processSingleEntry(entryData []byte, offset *int, i int, pathSet map[string
 	return entryOutcome{validatedEntry: ve}
 }
 
-// handleCorruptedEntry wraps the attempt-to-repair / skip-or-stop
-// path for entries that failed structural validation.
+// handleCorruptedEntry reports an entry that failed structural validation, and
+// looks for the next one.
 func handleCorruptedEntry(entryData []byte, offset *int, i int, origErr error, entriesDiscarded *int, options FixEntryFlags, version uint32) entryOutcome {
-	fixed, fixErr := attemptErrorFixAtOffsetValidated(entryData, i, *offset, origErr)
-	if fixErr == nil {
-		if !options.Quiet {
-			fmt.Printf("Fixed corrupted entry %d\n", i)
-		}
-		return entryOutcome{validatedEntry: fixed}
-	}
 	if !options.Quiet {
 		fmt.Fprintf(os.Stderr, "Warning: entry %d unfixable, discarding: %v\n", i, origErr)
 	}
@@ -340,13 +366,6 @@ func trySkipToNextEntry(data []byte, offset *int, version uint32) bool {
 	}
 
 	return false // Cannot find next entry
-}
-
-// attemptErrorFixAtOffsetValidated tries to fix common corruption issues (ValidatedEntry version)
-func attemptErrorFixAtOffsetValidated(_ []byte, _ int, _ int, originalErr error) (*ValidatedEntry, error) { //nolint:unparam // result 0 is always nil: stub awaiting corruption-fix implementation
-	// For now, just return the original error - corruption fixing is complex
-	// TODO: Implement specific corruption fixes based on error type
-	return nil, fmt.Errorf("unfixable corruption: %w", originalErr)
 }
 
 // EntryJSON represents the JSON format for entry append operations
@@ -429,131 +448,4 @@ func ParseEntryFromJSON(jsonData string) (*ValidatedEntry, error) {
 		Entry: entry,
 		Path:  entryJSON.Path,
 	}, nil
-}
-
-// collectForAppend reads indexFile, keeps the existing valid entries, and
-// appends newEntry — pure apart from the read (LD5 collect half).
-func collectForAppend(indexFile string, newEntry *ValidatedEntry, options FixEntryFlags) (collected []*ValidatedEntry, checksumType uint16, entriesDiscarded int, err error) {
-	data, err := os.ReadFile(indexFile) //nolint:gosec // G304: indexFile is the RunFix-confined subject (confineWriteDest against MetaDir) for the library path, or the explicitly-named CLI subject; never a raw selector
-	if err != nil {
-		return nil, 0, 0, fmt.Errorf("failed to read index file: %w", err)
-	}
-
-	if len(data) < V2HeaderSize {
-		return nil, 0, 0, fmt.Errorf("index file too small: %d bytes", len(data))
-	}
-
-	header := (*indexHeader)(unsafe.Pointer(&data[0]))
-	checksumType = header.ChecksumType
-
-	collected = make([]*ValidatedEntry, 0, int(header.EntryCount)+1)
-	if err := processAllEntriesForAppend(data, &collected, &entriesDiscarded, options); err != nil {
-		return nil, checksumType, entriesDiscarded, fmt.Errorf("failed to process existing entries: %w", err)
-	}
-	collected = append(collected, newEntry)
-
-	return collected, checksumType, entriesDiscarded, nil
-}
-
-// collectForRemoval reads indexFile and keeps the entries whose path is NOT in
-// pathSet — pure apart from the read (LD5 collect half).
-func collectForRemoval(indexFile string, pathSet map[string]bool, options FixEntryFlags) (collected []*ValidatedEntry, checksumType uint16, entriesRemoved, entriesDiscarded int, err error) {
-	data, err := os.ReadFile(indexFile) //nolint:gosec // G304: indexFile is the RunFix-confined subject (confineWriteDest against MetaDir) for the library path, or the explicitly-named CLI subject; never a raw selector
-	if err != nil {
-		return nil, 0, 0, 0, fmt.Errorf("failed to read index file: %w", err)
-	}
-
-	if len(data) < V2HeaderSize {
-		return nil, 0, 0, 0, fmt.Errorf("index file too small: %d bytes", len(data))
-	}
-
-	checksumType = (*indexHeader)(unsafe.Pointer(&data[0])).ChecksumType
-
-	if err := processAllEntriesForRemoval(data, pathSet, &collected, &entriesRemoved, &entriesDiscarded, options); err != nil {
-		return nil, checksumType, entriesRemoved, entriesDiscarded, fmt.Errorf("failed to process entries: %w", err)
-	}
-
-	return collected, checksumType, entriesRemoved, entriesDiscarded, nil
-}
-
-// processAllEntriesForAppend collects the existing (valid) entries for an
-// append operation, best-effort skipping corruption up to the unfixable cap.
-func processAllEntriesForAppend(data []byte, collected *[]*ValidatedEntry, entriesDiscarded *int, options FixEntryFlags) error {
-	header := (*indexHeader)(unsafe.Pointer(&data[0]))
-	hdrSize := HeaderSizeForVersion(header.Version)
-	entryCount := header.EntryCount
-	entryData := data[hdrSize:]
-
-	offset := 0
-	unfixableEntryCount := 0
-
-	for i := uint32(0); i < entryCount && offset < len(entryData); i++ {
-		validatedEntry, err := NewValidatedEntry(entryData, int(i), offset, header.Version)
-		if err != nil {
-			if !options.Quiet {
-				fmt.Fprintf(os.Stderr, "Warning: entry %d unfixable, discarding: %v\n", i, err)
-			}
-			*entriesDiscarded++
-			unfixableEntryCount++
-
-			if capExceeded(unfixableEntryCount) {
-				return fmt.Errorf("too many unfixable entries (%d), aborting", unfixableEntryCount)
-			}
-
-			if !trySkipToNextEntry(entryData, &offset, header.Version) {
-				break
-			}
-			continue
-		}
-
-		*collected = append(*collected, validatedEntry)
-		offset += int(validatedEntry.Entry.Size)
-	}
-
-	return nil
-}
-
-// processAllEntriesForRemoval collects the entries that do NOT match a removal
-// path, best-effort skipping corruption up to the unfixable cap.
-func processAllEntriesForRemoval(data []byte, pathSet map[string]bool, collected *[]*ValidatedEntry, entriesRemoved, entriesDiscarded *int, options FixEntryFlags) error {
-	header := (*indexHeader)(unsafe.Pointer(&data[0]))
-	hdrSize := HeaderSizeForVersion(header.Version)
-	entryCount := header.EntryCount
-	entryData := data[hdrSize:]
-
-	offset := 0
-	unfixableEntryCount := 0
-
-	for i := uint32(0); i < entryCount && offset < len(entryData); i++ {
-		validatedEntry, err := NewValidatedEntry(entryData, int(i), offset, header.Version)
-		if err != nil {
-			if !options.Quiet {
-				fmt.Fprintf(os.Stderr, "Warning: entry %d unfixable, discarding: %v\n", i, err)
-			}
-			*entriesDiscarded++
-			unfixableEntryCount++
-
-			if capExceeded(unfixableEntryCount) {
-				return fmt.Errorf("too many unfixable entries (%d), aborting", unfixableEntryCount)
-			}
-
-			if !trySkipToNextEntry(entryData, &offset, header.Version) {
-				break
-			}
-			continue
-		}
-
-		if pathSet[validatedEntry.Path] {
-			*entriesRemoved++
-			if !options.Quiet {
-				fmt.Printf("Removing entry: %s\n", validatedEntry.Path)
-			}
-		} else {
-			*collected = append(*collected, validatedEntry)
-		}
-
-		offset += int(validatedEntry.Entry.Size)
-	}
-
-	return nil
 }

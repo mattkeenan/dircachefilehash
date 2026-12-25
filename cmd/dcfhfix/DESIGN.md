@@ -36,7 +36,7 @@ Editable fields: `ctime`, `mtime` (Unix seconds, or UTC as `2006-01-02T15:04:05Z
 
 To change `dev`, `ino`, `hash` or `hash_type`, take the entry out with `entry remove` and put it back with `entry append`.
 
-**Warning**: On a damaged index, `entry append`, and `entry edit` and `remove` if a path matches, also **drop every entry they cannot read**, and possibly all entries after it, because they write the index anew. The warnings go to stderr, and `-q` hides them. Compare the number of entries (`header show`) before and after.
+**Warning**: On a damaged index, `entry append`, and `entry edit` and `remove` if a path matches, also **drop every entry they cannot read**, and possibly all entries after it, because they write the index anew. The warnings go to stderr, and `-q` hides them. With `--warnings-as-errors` the command fails instead and changes nothing; add `--dry-run` to check an index without a change.
 
 `entry append` takes one JSON object, such as one element of the `entries` list, with the keys that `entry show --format=json` prints, and `ino`, which it does not print. Without `ino` the entry gets the inode 0.
 
@@ -52,7 +52,6 @@ Each edit first puts a copy of the whole index on a stack in `.dcfh/fixes/<index
 
 - Everything since that copy is lost, a later `dcfh update` and edits with `--backup=false` included.
 - Of two edits in the same second, only the later one has a backup.
-- An `entry append` that is refused has already added a backup. After `entry remove`, it takes a second `fixes pop` to bring the entry back.
 
 The `.pre-fix` file is the second way back; see Safety Features.
 
@@ -64,6 +63,7 @@ The `.pre-fix` file is the second way back; see Safety Features.
 | `-b, --backup` | Put a backup on the stack before a change (default). `--backup=false` switches it off. |
 | `-f, --force` | Needed for `--edit-in-place`. |
 | `--edit-in-place` | Do not keep the `.pre-fix` file. |
+| `--warnings-as-errors` | `entry edit`, `append` and `remove` fail, before anything is written, if they cannot read the whole index: every entry that the header counts, up to the end of the file. With `--dry-run` they then read the index, which a dry run does not do otherwise, and fail where the command itself would. This does not prove that the index is sound: a wrong value inside an entry goes unnoticed. |
 | `--format` | `human` (default) or `json`, for the `show` and `list` commands. |
 | `-q, --quiet` | Print errors only. |
 | `-v`, `-vv`, `--verbose=N` | Print more. Put `-v` last: it takes a number that follows it as its level. |

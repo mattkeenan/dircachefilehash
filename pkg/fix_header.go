@@ -119,12 +119,9 @@ func ApplyHeaderEdit(indexFile, field, value string, options FixEntryFlags) erro
 	}
 	editor := headerFieldEditors[field]
 
-	data, err := os.ReadFile(indexFile) //nolint:gosec // G304: index path confined to the resolved subject/MetaDir by RunFix (confineWriteDest) before this read; arbitrary-path reads are the read-only inspection ops, not header edit
+	data, err := readIndexForFix(indexFile)
 	if err != nil {
-		return fmt.Errorf("failed to read index file: %w", err)
-	}
-	if len(data) < V2HeaderSize {
-		return fmt.Errorf("index file too small: %d bytes", len(data))
+		return err
 	}
 
 	origHeader := (*indexHeader)(unsafe.Pointer(&data[0]))

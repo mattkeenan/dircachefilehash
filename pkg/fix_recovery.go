@@ -47,7 +47,10 @@ func runRecoveryRebuild(ctx context.Context, refs []IndexRef, req FixRequest, wr
 		return err
 	}
 
-	merged, checksumType, discarded, contributing := mergeSourcesIntoEntries(ordered, req.Flags)
+	// Recovery exists to read damaged indexes, so a loss is no error here.
+	flags := req.Flags
+	flags.WarningsAsErrors = false
+	merged, checksumType, discarded, contributing := mergeSourcesIntoEntries(ordered, flags)
 	result.EntriesDiscarded = discarded
 
 	// LD7 empty guard: never overwrite a recoverable index with a header-only

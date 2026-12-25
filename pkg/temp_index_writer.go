@@ -214,7 +214,7 @@ func (tiw *TempIndexWriter) WriteSerialised(entries [][]byte) error {
 	for _, data := range entries {
 		if len(data) > format.MaxEntrySize {
 			path := bytes.TrimRight(data[format.MinEntrySize():], "\x00")
-			return fmt.Errorf("path %q is too long for the index: %d bytes, at most %d", path, len(path), format.MaxPathLen)
+			return pathTooLongError(string(path))
 		}
 	}
 
@@ -256,4 +256,8 @@ func (tiw *TempIndexWriter) GetTempPath() string {
 // GetEntryCount returns the number of entries written
 func (tiw *TempIndexWriter) GetEntryCount() uint32 {
 	return tiw.entryCount
+}
+
+func pathTooLongError(path string) error {
+	return fmt.Errorf("path %q is too long for the index: %d bytes, at most %d", path, len(path), format.MaxPathLen)
 }

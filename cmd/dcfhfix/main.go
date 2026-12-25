@@ -28,6 +28,7 @@ func main() {
 	options.DefineOption("force", "f", OptionTypeBool, "false", "Force operations even if validation passes")
 	options.DefineOption("edit-in-place", "", OptionTypeBool, "false", "Overwrite the index in place without preserving a .pre-fix sibling (requires --force)")
 	options.DefineOption("quiet", "q", OptionTypeBool, "false", "Suppress non-error output")
+	options.DefineOption("warnings-as-errors", "", OptionTypeBool, "false", "Fail instead of leaving out entries that cannot be read")
 	options.DefineOption("format", "", OptionTypeString, "human", "Output format for show commands (human|json)")
 
 	// Parse command line arguments
@@ -102,9 +103,10 @@ var commandTable = map[string]struct {
 // consumed by the relocated pkg/ repair workflow and promote helpers.
 func fixFlags(options *ParsedOptions) dircachefilehash.FixEntryFlags {
 	return dircachefilehash.FixEntryFlags{
-		Quiet:       options.GetBool("quiet"),
-		EditInPlace: options.GetBool("edit-in-place"),
-		Force:       options.GetBool("force"),
+		Quiet:            options.GetBool("quiet"),
+		EditInPlace:      options.GetBool("edit-in-place"),
+		Force:            options.GetBool("force"),
+		WarningsAsErrors: options.GetBool("warnings-as-errors"),
 	}
 }
 
@@ -171,6 +173,7 @@ func showHelp() {
 	fmt.Printf("  -f, --force         Force operations even if validation passes\n")
 	fmt.Printf("      --edit-in-place Overwrite the index in place, no .pre-fix sibling (requires --force)\n")
 	fmt.Printf("  -q, --quiet         Suppress non-error output\n")
+	fmt.Printf("      --warnings-as-errors  Fail instead of leaving out entries that cannot be read\n")
 	fmt.Printf("      --format        Output format for show commands (human|json, default: human)\n\n")
 
 	fmt.Printf("Index Types:\n")
@@ -602,8 +605,7 @@ func headerEdit(indexFile string, field string, value string, options *ParsedOpt
 }
 
 func headerEditJSON(indexFile string, jsonData string, options *ParsedOptions) error {
-	// The shared core takes the pre-write backup (unless --dry-run) and returns
-	// the preserved "not yet implemented" stub error.
+	// The shared core returns the preserved "not yet implemented" stub error.
 	_, err := runFixWrite(indexFile, dircachefilehash.FixCommand{
 		Op: dircachefilehash.FixOpHeaderEdit, Field: "json", Value: jsonData,
 	}, options)
@@ -631,6 +633,28 @@ func entryShow(indexFile string, paths []string, options *ParsedOptions) error {
 // errNoMatch is the failure of an entry edit or remove that found nothing to do.
 var errNoMatch = errors.New("no matching entries found for specified paths; the index was not changed")
 
+// runEntryCommand runs one entry command, and fails if it finds nothing to do.
+func runEntryCommand(indexFile string, cmd dircachefilehash.FixCommand, options *ParsedOptions) (*dircachefilehash.FixResult, error) {
+	res, err := runFixWrite(indexFile, cmd, options)
+	if err != nil && cmd.Op != dircachefilehash.FixOpEntryAppend {
+		err = fmt.Errorf("failed to process entries: %w", err)
+	}
+	if err == nil && res.RepairsApplied == 0 {
+		err = errNoMatch
+	}
+	return res, err
+}
+
+// checkDryRun fails where the command itself would fail. Without
+// --warnings-as-errors it does nothing, as a dry run then does not read the index.
+func checkDryRun(indexFile string, cmd dircachefilehash.FixCommand, options *ParsedOptions) error {
+	if !options.GetBool("warnings-as-errors") {
+		return nil
+	}
+	_, err := runEntryCommand(indexFile, cmd, options)
+	return err
+}
+
 func entryEdit(indexFile string, field string, value string, paths []string, options *ParsedOptions) error {
 	if len(paths) == 0 {
 		return fmt.Errorf("no paths specified")
@@ -641,7 +665,13 @@ func entryEdit(indexFile string, field string, value string, paths []string, opt
 		return err
 	}
 
+	cmd := dircachefilehash.FixCommand{
+		Op: dircachefilehash.FixOpEntryEdit, Field: field, Value: value, Paths: paths,
+	}
 	if options.GetBool("dry-run") {
+		if err := checkDryRun(indexFile, cmd, options); err != nil {
+			return err
+		}
 		pathsDesc := fmt.Sprintf("%d paths", len(paths))
 		if len(paths) <= 3 {
 			pathsDesc = strings.Join(paths, ", ")
@@ -651,15 +681,9 @@ func entryEdit(indexFile string, field string, value string, paths []string, opt
 		return nil
 	}
 
-	res, err := runFixWrite(indexFile, dircachefilehash.FixCommand{
-		Op: dircachefilehash.FixOpEntryEdit, Field: field, Value: value, Paths: paths,
-	}, options)
+	res, err := runEntryCommand(indexFile, cmd, options)
 	if err != nil {
-		return fmt.Errorf("failed to process entries: %v", err)
-	}
-
-	if res.RepairsApplied == 0 {
-		return errNoMatch
+		return err
 	}
 
 	if !options.GetBool("quiet") {
@@ -674,7 +698,16 @@ func entryEdit(indexFile string, field string, value string, paths []string, opt
 }
 
 func entryAppend(indexFile string, jsonData string, options *ParsedOptions) error {
+	// Here too, not only in RunFix: a dry run does not get that far.
+	if _, err := dircachefilehash.ParseEntryFromJSON(jsonData); err != nil {
+		return fmt.Errorf("failed to parse JSON entry: %w", err)
+	}
+
+	cmd := dircachefilehash.FixCommand{Op: dircachefilehash.FixOpEntryAppend, Value: jsonData}
 	if options.GetBool("dry-run") {
+		if err := checkDryRun(indexFile, cmd, options); err != nil {
+			return err
+		}
 		jsonDesc := fmt.Sprintf("%.40s...", jsonData)
 		if len(jsonData) <= 40 {
 			jsonDesc = jsonData
@@ -684,9 +717,7 @@ func entryAppend(indexFile string, jsonData string, options *ParsedOptions) erro
 		return nil
 	}
 
-	res, err := runFixWrite(indexFile, dircachefilehash.FixCommand{
-		Op: dircachefilehash.FixOpEntryAppend, Value: jsonData,
-	}, options)
+	res, err := runEntryCommand(indexFile, cmd, options)
 	if err != nil {
 		return err
 	}
@@ -707,7 +738,11 @@ func entryRemove(indexFile string, paths []string, options *ParsedOptions) error
 		return fmt.Errorf("no paths specified")
 	}
 
+	cmd := dircachefilehash.FixCommand{Op: dircachefilehash.FixOpEntryRemove, Paths: paths}
 	if options.GetBool("dry-run") {
+		if err := checkDryRun(indexFile, cmd, options); err != nil {
+			return err
+		}
 		pathsDesc := fmt.Sprintf("%d paths", len(paths))
 		if len(paths) <= 5 {
 			pathsDesc = strings.Join(paths, ", ")
@@ -717,15 +752,9 @@ func entryRemove(indexFile string, paths []string, options *ParsedOptions) error
 		return nil
 	}
 
-	res, err := runFixWrite(indexFile, dircachefilehash.FixCommand{
-		Op: dircachefilehash.FixOpEntryRemove, Paths: paths,
-	}, options)
+	res, err := runEntryCommand(indexFile, cmd, options)
 	if err != nil {
-		return fmt.Errorf("failed to process entries: %v", err)
-	}
-
-	if res.RepairsApplied == 0 {
-		return errNoMatch
+		return err
 	}
 
 	if !options.GetBool("quiet") {

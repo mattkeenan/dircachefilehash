@@ -2,62 +2,6 @@
 
 Open work for dircachefilehash. Managed with the CWF `backlog-manager` helper.
 
-## Task: Phase 1b-2: Fix primitive + dcfhfix restructure
-
-### UID: TecwlB9cSMWOtfHO6xmmjw
-### Task-Type: feature
-### Priority: Medium
-
-Phase 1b landed the Filter primitive and moved the find DSL behind
-`Repo.Filter`. The symmetric Fix primitive (`Repo.Fix(FixRequest) → FixResult`)
-and the dcfhfix migration were deferred.
-
-Why deferred: dcfhfix is analogous to `fsck`. The rest of dcfh trusts the
-on-disk format — parse errors are fatal — whereas dcfhfix explicitly assumes
-an index may be corrupt and must still make forward progress (bounds-checked
-field reads via `pkg/format.SafeEntry`, entry-by-entry validation via
-`ValidatedEntry`, backup-stack rollback). Reshaping that around a batch-mode
-`FixRequest{commands}` primitive is a different workflow from the Diff/
-Apply/Filter path and warrants its own design pass.
-
-Why medium, not high: given dcfh's scan speed, the pragmatic recovery in
-most situations is `rm -rf .dcfh && dcfh init . && dcfh update` (or `dcfh
-status` for a dry view). That short-circuits the need for targeted repair
-in the common case. `dcfhfix` remains useful for forensic/audit scenarios
-where the index is the evidence and reinitialising would destroy state,
-but that's a narrower use case than daily operation.
-
-Scope when picked up:
-- Define `FixRequest{IndexSelector, Commands, DryRun, Backup}` and
-  `FixResult{RepairsApplied, EntriesDiscarded, BackupID}` as batch-mode
-  encodings of the current interactive subcommands (header show/edit,
-  entry show/edit/append/remove/resort, fixes list/pop/discard/clear).
-- Move the fsck-shape helpers (`ValidatedEntry`,
-  `processEntriesWithWorkflow`, backup stack) from cmd/dcfhfix into
-  pkg/ so the Repo implementation can drive them. (The bounds-checked
-  accessor is already done — Task 3.1 moved it to `pkg/format.SafeEntry`.)
-- Add `Repo.Fix` to the interface; `localRepo.Fix` delegates to the
-  moved helpers. Interactive dcfhfix subcommands translate CLI input
-  into one or more `FixRequest` batches.
-- Two operating modes, mirroring the historical evolution of `fsck`:
-  per-entry interactive (ask once per change, the legacy default) and
-  auto-fix (apply all safe repairs in one shot). Auto-fix is safe by
-  default *because* the entry below makes `dcfhfix` write to a new
-  index file rather than overwriting — there is no in-place mutation
-  to roll back, so "auto" doesn't carry the historical risk it had
-  with on-disk filesystems.
-- Land the v0.7 recovery write path here too. Rebuilding `main.idx`
-  from whatever combination of `main.idx` / `cache.idx` /
-  timestamped-cache files is readable is conceptually a Fix batch
-  with a multi-source `IndexSelector`. The orchestration shell in
-  `pkg/recovery.go` was deleted in the ARCHITECTURE-IMPROVEMENTS
-  item #4 cleanup; the validation/processor and snapshot helpers
-  that survived are reusable from this work.
-- Preserve existing dcfhfix tests (main_test.go, options_test.go).
-
-Dependency: none blocking — Phase 2 (audit mode) does not need Fix since
-the remote host holds no dcfh state to repair.
-
 ## Task: Implement dry-run mode for `dcfh update`
 
 ### UID: ySDqq0U4Jb-Cm84hX4KYgw
@@ -873,18 +817,6 @@ Tried in Task 47 with two changed bytes in `main.idx`.
 
 Decide: go on with the other indices, as now, but end with a status other than 0. Then correct "Security Considerations" in `cmd/dcfhfind/DESIGN.md`.
 
-## Task: dcfhfix entry commands drop unreadable entries of a damaged index
-
-### UID: tw79jSmDuZd7503NCT1riw
-### Task-Type: bugfix
-### Priority: High
-
-`entry append`, and `entry edit` and `remove` if a path matches, write the whole index anew and leave out every entry that they cannot read, up to 100 (`pkg/fix_entry_workflow.go`). After an entry with a wrong size, the walk can lose its place, and all entries behind it are gone as well.
-
-Tried in Task 47: an index of six entries, the size of the third one damaged, then `entry edit mode 0600 a`. Exit status 0, two entries left. The warnings go to stderr and `-q` hides them. The `.pre-fix` file and the backup still hold the old index. Since Task 48 a command without a match writes nothing.
-
-Decide: refuse to write when entries would be lost, unless an option allows it. Then correct the warning in `cmd/dcfhfix/DESIGN.md`.
-
 ## Task: dcfhfix stores a time out of range as another time
 
 ### UID: fz3C0v_tLZSO2hBxr0FRoA
@@ -907,12 +839,22 @@ Decide: refuse to write when entries would be lost, unless an option allows it. 
 
 Fix: print `ino`, then take the caution out of `cmd/dcfhfix/DESIGN.md`. Found by the reviewers of Task 48; tried there: the JSON has no `ino`.
 
-## Task: dcfhfix entry append makes its backup before it checks the JSON
+## Task: dcfhfix entry append accepts a path with a NUL character
 
-### UID: A5SVt3aTwvA3UJTMVdgtkQ
+### UID: _gS648Pp8M52eMhq-gYv6Q
 ### Task-Type: bugfix
 ### Priority: Low
 
-`RunFix` calls `backupSubject` before `runEntryAppend` parses the JSON. An `entry append` that is refused, for example because it got the whole output of `entry show --format=json`, has then already put a backup on the stack. After `entry remove` and a refused `entry append`, `fixes pop` brings back the index without the entry, and says that it worked. If both run in the same second, the second backup overwrites the first.
+`ParseEntryFromJSON` (`pkg/fix_entry_workflow.go`) takes a path with a NUL character. The index ends a path at the first NUL, so the entry reads back with a shorter path. If the path starts with NUL it reads back as empty, and `dcfhfix` can then not read an entry that it wrote itself.
 
-Parse the JSON first, then make the backup, as `entry edit` and `entry remove` do since Task 48. The bullet in `cmd/dcfhfix/DESIGN.md`, "Backup Management", then goes. `header edit` also makes its backup before its checks in `RunFix`; the command checks the value earlier.
+Refuse such a path in `ParseEntryFromJSON`. Found by reading in the review of Task 49; not tried.
+
+## Task: RunFix prints past the writer that its caller gives it
+
+### UID: 91PMPvuLgRmSMJyd24L1Dg
+### Task-Type: chore
+### Priority: Low
+
+`RunFix` takes `warnOut io.Writer`, but the warnings about entries that cannot be read (`pkg/fix_entry_workflow.go`) go to `os.Stderr`, and the "Removing entry" lines (`pkg/fix_run.go`) to `os.Stdout`. A library caller that passes `io.Discard` still gets them unless it sets `Quiet`.
+
+Hand the writer down to `collectForEdit`, which also changes two calls in `pkg/fix_entry_edit_test.go`. The helper `captureStd` in `pkg/fix_strict_test.go` can then go.

@@ -7,10 +7,15 @@ package dircachefilehash
 //
 // It stays minimal on purpose. Task 28.2's public Fix surface (FixRequest /
 // Options) subsumes the wider Backup/DryRun concerns; keeping this struct to
-// the three flags the workflow actually consumes avoids colliding with that
+// the flags the workflow actually consumes avoids colliding with that
 // future surface.
 type FixEntryFlags struct {
 	Quiet       bool // suppress routine progress/warning output
 	EditInPlace bool // overwrite the subject in place (no .pre-fix sibling)
 	Force       bool // required opt-in for the destructive EditInPlace mode
+
+	// WarningsAsErrors makes entry edit, append and remove fail, before anything
+	// is written, if they cannot read the whole index. A dry run then also fails
+	// if there is no place for the backup.
+	WarningsAsErrors bool
 }

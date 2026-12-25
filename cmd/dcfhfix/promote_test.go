@@ -20,6 +20,7 @@ func optsWith(t *testing.T, flags ...string) *ParsedOptions {
 	o.DefineOption("edit-in-place", "", OptionTypeBool, "false", "")
 	o.DefineOption("force", "f", OptionTypeBool, "false", "")
 	o.DefineOption("quiet", "q", OptionTypeBool, "false", "")
+	o.DefineOption("warnings-as-errors", "", OptionTypeBool, "false", "")
 	o.DefineOption("dry-run", "n", OptionTypeBool, "false", "")
 	o.DefineOption("backup", "b", OptionTypeBool, "true", "")
 	if err := o.Parse(flags); err != nil {

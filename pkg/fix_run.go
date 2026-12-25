@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -80,7 +81,7 @@ type FixRequest struct {
 	DryRun         bool          `json:"dry_run,omitempty"`
 	Backup         bool          `json:"backup,omitempty"`
 	Verbose        int           `json:"verbose,omitempty"`
-	Flags          FixEntryFlags `json:"-"` // Quiet/EditInPlace/Force for the writer + promote
+	Flags          FixEntryFlags `json:"-"`
 }
 
 // FixResult summarises a Fix run. RepairsApplied counts applied edits/appends/
@@ -257,16 +258,8 @@ func runOneFixCommand(cmd FixCommand, subject string, req FixRequest, writeRoot 
 		// inspection helpers (LD2). No-op at the primitive level.
 		return nil
 	case FixOpHeaderEdit:
-		if err := backupSubject(cmd, dest, req, writeRoot, warnOut); err != nil {
-			return err
-		}
-		return runHeaderEdit(cmd, dest, req, result)
-	case FixOpEntryAppend:
-		if err := backupSubject(cmd, dest, req, writeRoot, warnOut); err != nil {
-			return err
-		}
-		return runEntryAppend(cmd, dest, req, result)
-	case FixOpEntryEdit, FixOpEntryRemove:
+		return runHeaderEdit(cmd, dest, req, writeRoot, warnOut, result)
+	case FixOpEntryEdit, FixOpEntryAppend, FixOpEntryRemove:
 		return runEntryRewrite(cmd, dest, req, writeRoot, warnOut, result)
 	case FixOpFixesPop, FixOpFixesDiscard, FixOpFixesClear:
 		return runFixesStack(cmd, dest, req, writeRoot, result)
@@ -275,10 +268,10 @@ func runOneFixCommand(cmd FixCommand, subject string, req FixRequest, writeRoot 
 	}
 }
 
-// backupSubject puts the index on its backup stack, unless this is a dry run or
-// backups are off.
+// backupSubject puts the index on its backup stack, unless backups are off. A dry
+// run only looks for the place of the stack, and only with WarningsAsErrors.
 func backupSubject(cmd FixCommand, dest string, req FixRequest, writeRoot string, warnOut io.Writer) error {
-	if req.DryRun || !req.Backup {
+	if !req.Backup || (req.DryRun && !req.Flags.WarningsAsErrors) {
 		return nil
 	}
 	if writeRoot != "" {
@@ -286,16 +279,21 @@ func backupSubject(cmd FixCommand, dest string, req FixRequest, writeRoot string
 			return err
 		}
 	}
-	if err := CreateBackup(dest, backupOperationName(cmd), backupDescription(cmd),
+	if req.DryRun {
+		if _, err := BackupDir(dest); err != nil {
+			return fmt.Errorf("failed to create backup: failed to find backup directory: %w", err)
+		}
+		return nil
+	}
+	if err := CreateBackup(dest, string(cmd.Op), backupDescription(cmd),
 		true, req.Verbose, req.Flags.Quiet, warnOut); err != nil {
 		return fmt.Errorf("failed to create backup: %w", err)
 	}
 	return nil
 }
 
-func runHeaderEdit(cmd FixCommand, dest string, req FixRequest, result *FixResult) error {
+func runHeaderEdit(cmd FixCommand, dest string, req FixRequest, writeRoot string, warnOut io.Writer, result *FixResult) error {
 	if cmd.Field == "json" {
-		// Preserved stub: the caller has already taken the backup, if any.
 		return fmt.Errorf("header edit JSON not yet implemented")
 	}
 	if err := ValidateHeaderEdit(cmd.Field, cmd.Value); err != nil {
@@ -304,6 +302,9 @@ func runHeaderEdit(cmd FixCommand, dest string, req FixRequest, result *FixResul
 	if req.DryRun {
 		return nil
 	}
+	if err := backupSubject(cmd, dest, req, writeRoot, warnOut); err != nil {
+		return err
+	}
 	if err := ApplyHeaderEdit(dest, cmd.Field, cmd.Value, req.Flags); err != nil {
 		return err
 	}
@@ -311,58 +312,67 @@ func runHeaderEdit(cmd FixCommand, dest string, req FixRequest, result *FixResul
 	return nil
 }
 
-// runEntryRewrite runs entry-edit and entry-remove. The backup comes after the
-// read, so that a command that matches nothing leaves no backup behind for a
-// later fixes-pop to restore.
+// runEntryRewrite runs entry-edit, entry-append and entry-remove. The backup comes
+// after everything that can be checked, so that a command that is refused or
+// matches nothing leaves no backup behind for a later fixes-pop to restore.
 func runEntryRewrite(cmd FixCommand, dest string, req FixRequest, writeRoot string, warnOut io.Writer, result *FixResult) error {
 	var (
-		collected          []*ValidatedEntry
-		checksumType       uint16
-		matched, discarded int
-		err                error
+		pathSet  map[string]bool // of an edit; the others change nothing while they read
+		newEntry *ValidatedEntry
+		err      error
 	)
-	if cmd.Op == FixOpEntryEdit {
-		collected, checksumType, matched, discarded, err = collectForEdit(dest, makePathSet(cmd.Paths), cmd.Field, cmd.Value, req.Flags)
-	} else {
-		collected, checksumType, matched, discarded, err = collectForRemoval(dest, makePathSet(cmd.Paths), req.Flags)
+	switch cmd.Op {
+	case FixOpEntryEdit:
+		pathSet = makePathSet(cmd.Paths)
+	case FixOpEntryAppend:
+		if newEntry, err = ParseEntryFromJSON(cmd.Value); err != nil {
+			return fmt.Errorf("failed to parse JSON entry: %w", err)
+		}
 	}
+
+	entries, checksumType, matched, discarded, err := collectForEdit(dest, pathSet, cmd.Field, cmd.Value, req.Flags)
 	if err != nil {
 		result.EntriesDiscarded += discarded // surfaced even on a cap-trip error (AC6)
 		return err
 	}
 
+	var removed []string
+	switch cmd.Op {
+	case FixOpEntryAppend:
+		entries = append(entries, newEntry)
+		matched = 1
+	case FixOpEntryRemove:
+		remove := makePathSet(cmd.Paths)
+		entries = slices.DeleteFunc(entries, func(ve *ValidatedEntry) bool {
+			if remove[ve.Path] {
+				removed = append(removed, ve.Path)
+			}
+			return remove[ve.Path]
+		})
+		matched = len(removed)
+	}
+
 	if matched == 0 {
 		return nil
 	}
+	if err := checkWritable(checksumType, entries); err != nil {
+		return err
+	}
+	if err := backupSubject(cmd, dest, req, writeRoot, warnOut); err != nil {
+		return err
+	}
 	if !req.DryRun {
-		if err := backupSubject(cmd, dest, req, writeRoot, warnOut); err != nil {
-			return err
+		if !req.Flags.Quiet {
+			for _, path := range removed {
+				fmt.Printf("Removing entry: %s\n", path)
+			}
 		}
-		if err := writeRepairedIndex(dest, checksumType, collected, req.Flags); err != nil {
+		if err := writeRepairedIndex(dest, checksumType, entries, req.Flags); err != nil {
 			return err
 		}
 	}
 	result.RepairsApplied += matched
 	result.EntriesDiscarded += discarded
-	return nil
-}
-
-func runEntryAppend(cmd FixCommand, dest string, req FixRequest, result *FixResult) error {
-	newEntry, err := ParseEntryFromJSON(cmd.Value)
-	if err != nil {
-		return fmt.Errorf("failed to parse JSON entry: %w", err)
-	}
-	collected, checksumType, discarded, err := collectForAppend(dest, newEntry, req.Flags)
-	result.EntriesDiscarded += discarded // surfaced even on a cap-trip error (AC6)
-	if err != nil {
-		return err
-	}
-	if !req.DryRun {
-		if err := writeRepairedIndex(dest, checksumType, collected, req.Flags); err != nil {
-			return err
-		}
-	}
-	result.RepairsApplied++
 	return nil
 }
 
@@ -425,23 +435,11 @@ func makePathSet(paths []string) map[string]bool {
 	return pathSet
 }
 
-// backupOperationName maps a command to the operation tag recorded in backup
-// metadata, preserving the pre-28.2 CLI strings (incl. the -json variant).
-func backupOperationName(cmd FixCommand) string {
-	if cmd.Op == FixOpHeaderEdit && cmd.Field == "json" {
-		return "header-edit-json"
-	}
-	return string(cmd.Op)
-}
-
 // backupDescription reproduces the human descriptions the pre-28.2 CLI stored
 // in backup metadata for each edit op.
 func backupDescription(cmd FixCommand) string {
 	switch cmd.Op {
 	case FixOpHeaderEdit:
-		if cmd.Field == "json" {
-			return fmt.Sprintf("Edit header with JSON: %s", jsonDesc(cmd.Value, 50))
-		}
 		return fmt.Sprintf("Edit header.%s = %s", cmd.Field, cmd.Value)
 	case FixOpEntryEdit:
 		return fmt.Sprintf("Edit entry.%s = %s for %s", cmd.Field, cmd.Value, pathsDesc(cmd.Paths, 3))
