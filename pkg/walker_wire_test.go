@@ -101,18 +101,8 @@ func TestWireRepoDiffAndApplyAgainstInProcessRemote(t *testing.T) {
 	}
 }
 
-// longestName is the length of the longest name that fits into an entry.
-func longestName() int {
-	n := 0
-	for BESizeFromPathLen(n+1) <= format.MaxEntrySize {
-		n++
-	}
-	return n
-}
-
 // Task 42, TC-16.
 func TestCheckScanReply(t *testing.T) {
-	longest := longestName()
 	const utf8Hint = "not valid UTF-8"
 	cases := []struct {
 		name  string
@@ -129,13 +119,13 @@ func TestCheckScanReply(t *testing.T) {
 		{"trailing slash", []string{"in/"}, "in/", false},
 		{"double slash", []string{"a//b"}, "a//b", false},
 		{"NUL byte", []string{"a\x00"}, "a\x00", false},
-		{"too long", []string{strings.Repeat("n", longest+1)}, strings.Repeat("n", longest+1), false},
 		{"repeated", []string{"a", "b", "b"}, "b", false},
 		{"out of order", []string{"b", "a"}, "a", false},
 		{"repeated U+FFFD", []string{"\uFFFD", "\uFFFD"}, "\uFFFD", false},
 
 		{"no files", nil, "", true},
-		{"longest", []string{strings.Repeat("n", longest)}, "", true},
+		{"longest", []string{strings.Repeat("n", format.MaxPathLen)}, "", true},
+		{"too long", []string{strings.Repeat("n", format.MaxPathLen+1)}, "", true},
 		{"index order", []string{"in.txt", "in/a.txt"}, "", true},
 		{"like an option", []string{"-delete"}, "", true},
 		{"line break", []string{"a\nb"}, "", true},

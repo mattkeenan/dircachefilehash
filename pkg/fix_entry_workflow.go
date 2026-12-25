@@ -321,7 +321,7 @@ func trySkipToNextEntry(data []byte, offset *int, version uint32) bool {
 	// If we can read the size field, try to use it to skip
 	if *offset+4 <= len(data) {
 		entrySize := *(*uint32)(unsafe.Pointer(&data[*offset]))
-		if entrySize > 0 && entrySize < 4096 && *offset+int(entrySize) <= len(data) {
+		if entrySize > 0 && entrySize <= format.MaxEntrySize && *offset+int(entrySize) <= len(data) {
 			*offset += int(entrySize)
 			return true
 		}
@@ -339,7 +339,7 @@ func trySkipToNextEntry(data []byte, offset *int, version uint32) bool {
 		// version's minimum entry size (legacy entries are smaller than v4), so a
 		// legitimate legacy entry is not skipped past during resync.
 		size := *(*uint32)(unsafe.Pointer(&data[*offset]))
-		if size >= uint32(format.MinEntrySizeForVersion(version)) && size < 4096 { //nolint:gosec // G115: struct min size (~136-144), bounded non-negative
+		if size >= uint32(format.MinEntrySizeForVersion(version)) && size <= format.MaxEntrySize { //nolint:gosec // G115: struct min size (~136-144), bounded non-negative
 			// This might be a valid entry start
 			return true
 		}

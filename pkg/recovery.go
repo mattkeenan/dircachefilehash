@@ -72,7 +72,6 @@ type ValidationConfig struct {
 	ChecksumValidation bool    // Full file checksum verification
 	Verbosity          int
 	ContinueOnError    bool
-	MaxPathLength      int
 	MaxFileSize        int64
 	MinYear            int
 	MaxYearOffset      int    // Years from now
@@ -94,7 +93,6 @@ func ValidationConfigWithFixes(mode ValidationMode, fixMode FixMode, verbosity i
 		ChecksumValidation: mode == ValidationStrict,
 		Verbosity:          verbosity,
 		ContinueOnError:    mode != ValidationStrict,
-		MaxPathLength:      4096,
 		MaxFileSize:        1 << 62, // 4 exabytes
 		MinYear:            1970,
 		MaxYearOffset:      1, // 1 year in future
@@ -261,10 +259,6 @@ func validateEntryLogical(entry *binaryEntry, config ValidationConfig) error {
 	path := entry.RelativePath()
 	if path == "" {
 		return fmt.Errorf("empty path")
-	}
-
-	if len(path) > config.MaxPathLength {
-		return fmt.Errorf("path length %d exceeds maximum %d", len(path), config.MaxPathLength)
 	}
 
 	// File size validation (negative = corrupt; over-ceiling = unreasonable).

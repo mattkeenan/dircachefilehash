@@ -34,9 +34,6 @@ func NewValidatedEntry(data []byte, entryIdx int, offset int, version uint32) (*
 	if len(pathStr) == 0 {
 		return nil, fmt.Errorf("path is empty")
 	}
-	if len(pathStr) > 4000 { // Reasonable maximum
-		return nil, fmt.Errorf("path too long: %d characters", len(pathStr))
-	}
 
 	// Create the binaryEntry struct with all validated fields
 	entry := &binaryEntry{}

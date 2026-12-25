@@ -58,7 +58,7 @@ elided for brevity.
 | `pkg/binary_entry_skiplist.go` | `BESkiplistEntry` — entries living inside a loaded mmap'd index. |
 | `pkg/binary_entry_scan.go` | `BEScanEntry` — heap-allocated entries created during a filesystem scan (`pkg/binary_entry_scan.go:28`). |
 | `pkg/binary_entry_index_file_mmap.go` | `BEIndexFileMmapEntry` — entries read via mmap, used by `dcfhfind` and recovery. |
-| `pkg/skiplist.go` | `skiplistWrapper`: the zerocopyskiplist wrapper with context-tagged entries and vectorio integration (`pkg/skiplist.go:39`). |
+| `pkg/skiplist.go` | `skiplistWrapper`: the zerocopyskiplist wrapper with context-tagged entries (`pkg/skiplist.go:35`). |
 | `pkg/iterator.go` | `BinaryEntryIterator` interface and shared `iteratorBase` helpers. |
 | `pkg/iterator_skiplist.go`, `pkg/iterator_filesystem.go` | Iterator implementations for skiplists and live filesystem walks. |
 | `pkg/hwang_lin.go` | The Hwang-Lin merge of two sorted iterators (`pkg/hwang_lin.go:10`). |
@@ -148,7 +148,7 @@ O(n×m) and is the reason status on million-file trees is sub-second.
 
 ### 3. Skiplist entries carry a context tag
 
-The `skiplistWrapper` at `pkg/skiplist.go:39` is more than a sorted set —
+The `skiplistWrapper` at `pkg/skiplist.go:35` is more than a sorted set —
 each entry carries a context tag (`MainContext` / `CacheContext` /
 `ScanContext`, defined at `pkg/constants.go:11`). Merge policy keys off
 the tag: `MergeOurs` / `MergeTheirs` mean different things depending on

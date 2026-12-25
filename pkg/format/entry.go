@@ -13,11 +13,19 @@ var (
 
 	// Ensure Path field is exactly 8 bytes
 	_ = [1]struct{}{}[unsafe.Sizeof(Entry{}.Path)-8]
+
+	// Ensure the longest path, its NUL byte included, fills the largest entry
+	_ = [1]struct{}{}[unsafe.Sizeof(Entry{})+MaxPathLen+1-MaxEntrySize]
+	_ = [1]struct{}{}[MaxEntrySize%8]
 )
+
+// MaxPathLen is the longest path that an entry holds, and that Linux opens: its
+// limit of 4096 bytes counts the NUL byte.
+const MaxPathLen = 4095
 
 // MaxEntrySize is the largest Entry.Size, path and padding included, that a
 // reader accepts.
-const MaxEntrySize = 4096
+const MaxEntrySize = 4240
 
 // Entry represents a file entry in mmap'd memory (zero-copy).
 // All fields are in host byte order for direct access.
@@ -64,34 +72,6 @@ func (be *Entry) IsHashed() bool {
 // SetHashed marks this entry as hashed
 func (be *Entry) SetHashed() {
 	be.EntryFlags |= EntryFlagHashed
-}
-
-// validateLayout performs runtime validation of struct layout assumptions.
-// This should only be called in debug/development builds.
-func (be *Entry) validateLayout() {
-	// Path is the trailing declared field but NOT the last 8 bytes of the struct:
-	// there are 4 bytes of tail padding (Sizeof=144, Offsetof(Path)=132), and the
-	// variable-length path data is appended at Sizeof(Entry). Assert against the
-	// real field offset, not the historical (wrong) Sizeof-8 which panicked on
-	// every well-formed entry (task 24).
-	entryStart := uintptr(unsafe.Pointer(be))
-	pathFieldOffset := uintptr(unsafe.Pointer(&be.Path[0])) - entryStart
-	expectedOffset := unsafe.Offsetof(be.Path)
-
-	if pathFieldOffset != expectedOffset {
-		panic(fmt.Sprintf("Entry layout assumption violated: Path field at offset %d, expected %d",
-			pathFieldOffset, expectedOffset))
-	}
-
-	// Verify 8-byte alignment
-	if entryStart%8 != 0 {
-		panic(fmt.Sprintf("Entry not 8-byte aligned: address 0x%x", entryStart))
-	}
-
-	// Verify size is reasonable
-	if be.Size < uint32(unsafe.Sizeof(*be)) || be.Size > MaxEntrySize {
-		panic(fmt.Sprintf("Entry size %d is unreasonable", be.Size))
-	}
 }
 
 // RelativePath returns the relative path as string from mmap'd memory (zero-copy).
@@ -146,18 +126,6 @@ func (be *Entry) calculatePathLength() int {
 // ValidateEntry performs comprehensive validation of an Entry.
 // Used when extravalidation debug option is enabled.
 func (be *Entry) ValidateEntry() error {
-	// Validate layout assumptions
-	defer func() {
-		if r := recover(); r != nil {
-			// Silently recover: convert panic to error for graceful handling.
-			// validateLayout() may panic on malformed entries; we catch it
-			// so ValidateEntry() returns an error instead of crashing.
-			_ = r
-		}
-	}()
-
-	be.validateLayout()
-
 	// Validate size constraints
 	minSize := uint32(unsafe.Sizeof(*be))
 	if be.Size < minSize {
@@ -174,13 +142,9 @@ func (be *Entry) ValidateEntry() error {
 		return fmt.Errorf("entry has zero-length path")
 	}
 
-	expectedSize := int(minSize) + pathLen + 1 // +1 for null terminator
-	padding := (8 - (expectedSize % 8)) % 8
-	expectedSize += padding
-
-	if int(be.Size) != expectedSize {
-		return fmt.Errorf("entry size %d doesn't match calculated size %d (path_len=%d, padding=%d)",
-			be.Size, expectedSize, pathLen, padding)
+	if expectedSize := BESizeFromPathLen(pathLen); int(be.Size) != expectedSize {
+		return fmt.Errorf("entry size %d doesn't match calculated size %d (path_len=%d)",
+			be.Size, expectedSize, pathLen)
 	}
 
 	// Validate hash type

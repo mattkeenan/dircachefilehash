@@ -1,6 +1,7 @@
 package dircachefilehash
 
 import (
+	"bytes"
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -11,6 +12,8 @@ import (
 	"unsafe"
 
 	"github.com/google/vectorio"
+
+	"github.com/mattkeenan/dircachefilehash/pkg/format"
 )
 
 // TempIndexWriter handles iterative IoVec batch writing to temp index files
@@ -62,41 +65,6 @@ func NewTempIndexWriter(ms *MetaStore, tempPath string) (*TempIndexWriter, error
 		ms:             ms,
 		checksumWriter: checksumWriter, // Use new hasher instance
 	}, nil
-}
-
-// WriteIoVecBatch writes a batch of entries immediately using vectorio
-// Implements immediate batching - writes whatever entries are provided right now
-func (tiw *TempIndexWriter) WriteIoVecBatch(readyIoVecs []syscall.Iovec) error {
-	if tiw.file == nil {
-		return fmt.Errorf("temp index writer is closed")
-	}
-
-	// Write placeholder header if not already written
-	if !tiw.headerWritten {
-		if err := tiw.writePlaceholderHeader(); err != nil {
-			return fmt.Errorf("failed to write placeholder header: %w", err)
-		}
-		tiw.headerWritten = true
-	}
-
-	// Write entries using vectorio (even empty batches or single entries)
-	if len(readyIoVecs) > 0 {
-		// CRITICAL: Add each entry to checksum BEFORE writing to file
-		for _, iovec := range readyIoVecs {
-			// Convert IoVec to []byte for checksum calculation
-			entryBytes := unsafe.Slice((*byte)(unsafe.Pointer(iovec.Base)), int(iovec.Len)) //nolint:gosec // G115: iovec length = entry size, bounded on 64-bit
-			tiw.checksumWriter.Write(entryBytes)
-		}
-
-		if err := tiw.writeEntriesWithVectorIO(readyIoVecs); err != nil {
-			return fmt.Errorf("failed to write entries batch: %w", err)
-		}
-
-		// Update entry count
-		tiw.entryCount += uint32(len(readyIoVecs)) //nolint:gosec // G115: batch entry count, bounded by entries written
-	}
-
-	return nil
 }
 
 // writePlaceholderHeader writes initial header with zero entry count
@@ -231,13 +199,23 @@ func (tiw *TempIndexWriter) addHeaderToChecksum(header *indexHeader) {
 // The data slices are kept alive internally until writev() completes,
 // preventing the dangling-pointer class of bugs that afflicts raw Iovec usage.
 // Each element of entries must be a complete wire-format binaryEntry (as
-// produced by EntrySerialiser.Serialise).
+// produced by EntrySerialiser.Serialise). If one is larger than
+// format.MaxEntrySize, it fails and writes none of them.
 func (tiw *TempIndexWriter) WriteSerialised(entries [][]byte) error {
 	if tiw.file == nil {
 		return fmt.Errorf("temp index writer is closed")
 	}
 	if len(entries) == 0 {
 		return nil
+	}
+
+	// Before anything is written, so that no entry that a loader refuses gets out.
+	// Not RelativePath, which panics on the largest sizes.
+	for _, data := range entries {
+		if len(data) > format.MaxEntrySize {
+			path := bytes.TrimRight(data[format.MinEntrySize():], "\x00")
+			return fmt.Errorf("path %q is too long for the index: %d bytes, at most %d", path, len(path), format.MaxPathLen)
+		}
 	}
 
 	// Write placeholder header if not already written

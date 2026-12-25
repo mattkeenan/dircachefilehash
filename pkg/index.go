@@ -244,7 +244,7 @@ func validateHeaderChecksum(file *os.File, header *indexHeader, fileSize int64) 
 	// Entry data starts after the version-specific header
 	hdrSize := int64(headerSizeForVersion(header.Version))
 
-	// First: Hash entry data (matches TempIndexWriter.WriteIoVecBatch order)
+	// First: Hash entry data (matches TempIndexWriter.WriteSerialised order)
 	entryDataSize := fileSize - hdrSize
 	if entryDataSize > 0 {
 		// Read entry data
@@ -280,7 +280,7 @@ func (ms *MetaStore) calculateAndStoreHeaderChecksum(header *indexHeader, entryD
 
 	// IMPORTANT: Use same order as TempIndexWriter: entry data first, then header fields
 
-	// First: Hash entry data if any (matches TempIndexWriter.WriteIoVecBatch order)
+	// First: Hash entry data if any (matches TempIndexWriter.WriteSerialised order)
 	if entrySize > 0 {
 		hasher.Write(entryData[:entrySize])
 	}
@@ -876,7 +876,7 @@ func (ms *MetaStore) verifyHeaderChecksum(data []byte, header *indexHeader, rele
 	// IMPORTANT: Must match TempIndexWriter order: entry data first, then header fields
 	hasher.Reset()
 
-	// Hash entry data first (matches TempIndexWriter.WriteIoVecBatch)
+	// Hash entry data first (matches TempIndexWriter.WriteSerialised)
 	// Hashed in windows, dropping each behind, so validation does not leave
 	// the whole mapping resident.
 	hdrSize := headerSizeForVersion(header.Version)

@@ -4,8 +4,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
-	"unsafe"
 
 	zcsl "github.com/mattkeenan/zerocopyskiplist"
 )
@@ -188,50 +186,6 @@ func (sw *skiplistWrapper) Last() *binaryEntry {
 		return ref.GetBinaryEntry()
 	}
 	return nil
-}
-
-// ToIovecSlice generates Iovec slices for all items
-func (sw *skiplistWrapper) ToIovecSlice() []syscall.Iovec {
-	// Use CallbackToIovecSlice to ensure proper binaryEntryRef resolution
-	return sw.CallbackToIovecSlice(func(entry *binaryEntry, context string) bool {
-		return true // Include all entries
-	})
-}
-
-// ToContextIovecSlice generates Iovec slices for items matching the context
-func (sw *skiplistWrapper) ToContextIovecSlice(context string) []syscall.Iovec {
-	// Use CallbackToIovecSlice to ensure proper binaryEntryRef resolution
-	return sw.CallbackToIovecSlice(func(entry *binaryEntry, entryContext string) bool {
-		return entryContext == context
-	})
-}
-
-// ToNotContextIovecSlice generates Iovec slices for items not matching the context
-func (sw *skiplistWrapper) ToNotContextIovecSlice(context string) []syscall.Iovec {
-	// Use CallbackToIovecSlice to ensure proper binaryEntryRef resolution
-	return sw.CallbackToIovecSlice(func(entry *binaryEntry, entryContext string) bool {
-		return entryContext != context
-	})
-}
-
-// CallbackToIovecSlice generates Iovec slices for items that match the callback filter
-func (sw *skiplistWrapper) CallbackToIovecSlice(callback func(*binaryEntry, string) bool) []syscall.Iovec {
-	var iovecs []syscall.Iovec
-
-	// Iterate through all items and create IoVec entries for resolved binaryEntry pointers
-	sw.ForEach(func(entry *binaryEntry, context string) bool {
-		if callback(entry, context) {
-			// Create IoVec pointing to the resolved binaryEntry
-			iovec := syscall.Iovec{
-				Base: (*byte)(unsafe.Pointer(entry)),
-				Len:  uint64(entry.Size),
-			}
-			iovecs = append(iovecs, iovec)
-		}
-		return true // Continue iteration
-	})
-
-	return iovecs
 }
 
 // Stats returns statistics about the skiplist entries

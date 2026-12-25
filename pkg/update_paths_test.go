@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/mattkeenan/dircachefilehash/pkg/format"
 )
 
 // The TC numbers are those of task 42.
@@ -1012,14 +1014,38 @@ func TestUpdateRefusesBadReply(t *testing.T) {
 // TC-18: the longest name that an entry can hold survives being written and
 // loaded, and one that is a byte longer does not.
 func TestLongestNameLoads(t *testing.T) {
-	longest := longestName()
 	dir := t.TempDir()
+	fits := synthEntry(t, strings.Repeat("n", format.MaxPathLen), 1, false)
+	tooLong := synthEntry(t, strings.Repeat("n", format.MaxPathLen+1), 1, false)
 	withMS(t, dir, func(ms *MetaStore) {
-		for _, extra := range []int{0, 1} {
-			path := filepath.Join(dir, fmt.Sprintf("long%d.idx", extra))
-			writeIdx(t, ms, path, [][]byte{synthEntry(t, strings.Repeat("n", longest+extra), 1, false)})
-			if _, err := ms.loadIndexShared(path); (err == nil) != (extra == 0) {
-				t.Errorf("name of %d bytes: load error %v", longest+extra, err)
+		path := filepath.Join(dir, "written.idx")
+		writeIdx(t, ms, path, [][]byte{fits})
+		if _, err := ms.loadIndexShared(path); err != nil {
+			t.Errorf("the longest name: %v", err)
+		}
+
+		w, err := NewTempIndexWriter(ms, filepath.Join(dir, "refused.idx"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = w.Close() }()
+		if err := w.WriteSerialised([][]byte{fits, tooLong}); err == nil || w.GetEntryCount() != 0 {
+			t.Errorf("a byte more: %d entries written, error %v", w.GetEntryCount(), err)
+		}
+
+		// The writer makes no such file, but an older dcfh did.
+		for _, entry := range [][]byte{fits, tooLong} {
+			path := filepath.Join(dir, fmt.Sprintf("laid%d.idx", len(entry)))
+			if err := os.WriteFile(path, append(clearClean(layHeaderBytes(1)), entry...), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := ms.loadIndexShared(path)
+			if len(entry) <= format.MaxEntrySize {
+				if err != nil {
+					t.Errorf("the longest name, laid by hand: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "unreasonably large") {
+				t.Errorf("a byte more, laid by hand: %v", err)
 			}
 		}
 	})

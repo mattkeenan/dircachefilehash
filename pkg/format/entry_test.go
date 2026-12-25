@@ -6,12 +6,9 @@ import (
 )
 
 // TestEntry_PathLength_MatchesRelativePath pins calculatePathLength to the
-// canonical RelativePath offset and pins validateLayout against panicking on a
-// well-formed entry. Before task 24, calculatePathLength started its scan at
-// &be.Path[0] (Offsetof(Path)=132) rather than the path-data offset Sizeof=144,
-// over-counting by 12 bytes; and validateLayout asserted Offsetof(Path)==Sizeof-8
-// (136 != 132) so it panicked on every valid entry — swallowed by ValidateEntry's
-// recover, making ValidateEntry a no-op that always returned nil.
+// canonical RelativePath offset. Before task 24, calculatePathLength started its
+// scan at &be.Path[0] (Offsetof(Path)=132) rather than the path-data offset
+// Sizeof=144, over-counting by 12 bytes.
 func TestEntry_PathLength_MatchesRelativePath(t *testing.T) {
 	// Mixed mod-8 path lengths so the 12-byte over-count cannot be masked by the
 	// expectedSize padding arithmetic.
@@ -26,18 +23,7 @@ func TestEntry_PathLength_MatchesRelativePath(t *testing.T) {
 			t.Errorf("calculatePathLength(%q) = %d, want %d", path, got, len(path))
 		}
 
-		// validateLayout must not panic on a valid entry (Decision 4). Pin it
-		// directly rather than via ValidateEntry, whose recover() would mask a panic.
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					t.Errorf("validateLayout panicked on valid entry %q: %v", path, r)
-				}
-			}()
-			e.validateLayout()
-		}()
-
-		if err := e.ValidateEntry(); err != nil { // now a genuine pass, not swallowed panic
+		if err := e.ValidateEntry(); err != nil {
 			t.Errorf("ValidateEntry(%q) = %v, want nil", path, err)
 		}
 	}

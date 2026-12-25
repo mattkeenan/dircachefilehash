@@ -649,20 +649,6 @@ The first two can be filtered where the reply is read (`pkg/walker_wire.go`), wh
 
 Names that are not valid UTF-8, with `dcfh remote` only: the reply is JSON, and Go's encoder replaces each invalid byte with U+FFFD. The name is then recorded wrongly and cannot be hashed, so since Task 44 an update leaves the file out and warns about the wrong name. Two such names can become the same one, or change their order, and Task 42 makes the command fail on such a reply. Shell mode passes the bytes on as they are. A cure needs a new field in the protocol, which older remote programs do not send.
 
-## Task: A very long file path makes main.idx unloadable
-
-### UID: h8dKO4dp-oUROShDLHEEww
-### Task-Type: bugfix
-### Priority: Medium
-
-Found in Task 42 by reading the code, not tried.
-
-The loader refuses an index that has an entry larger than 4096 bytes (`validateEntryChaining` in `pkg/index.go`, and `pkg/format/codec.go`). Nothing that writes an index checks this. A path of about 3950 bytes relative to the repository, which Linux allows, makes such an entry. The update reports success, and the next command cannot load `main.idx`. An update without a path then starts from an empty index, and the old record is gone.
-
-Task 42 refuses such a name when it comes from a remote side. A local scan still accepts it.
-
-Decide: raise the limit to what Linux allows, or skip or refuse the file with a message. Whichever it is, the writer should not write an entry that the loader refuses.
-
 ## Task: A damaged cache.idx makes every status fail
 
 ### UID: XK8Bw8u6nd47nP2fkkePxA
@@ -728,3 +714,25 @@ ssh writes its own messages, such as the one about a changed host key, to the sa
 ### Priority: Low
 
 `pkg/algorithm_hash_manager.go` is a second hash pool that only its own tests use. It still drops the errors of hashing, which Task 44 stops in `pkg/hash_pool.go`. Remove it with its tests, and check `docs/ARCHITECTURE.md` and `docs/architecture-v0.7.md`, which name it. Look for helpers that only it calls.
+
+## Task: Remove the validation processors that no command uses
+
+### UID: OW8XC_xV8eqit-8O0H_s3g
+### Task-Type: chore
+### Priority: Low
+
+`pkg/recovery.go` holds `ValidationConfig`, `ValidationProcessor` and the wrappers `RecoveryValidationProcessor`, `IdxckValidationProcessor` and `DiagnosticValidationProcessor`. No command calls them; the only caller is `TestRecoveryValidationProcessor`. They keep a second set of checks for an entry, about 280 lines, that has to follow every change of the format (found in the design review of Task 45).
+
+Remove the group with its test. It is exported, so name it in the changelog.
+
+## Task: Remove the skiplist wrapper methods that nothing calls
+
+### UID: bVZGUBV7SYFRzYYwvO8eMA
+### Task-Type: chore
+### Priority: Low
+
+Found in the code review of Task 45. In `pkg/skiplist.go`, nothing in the repository calls these methods of `skiplistWrapper`, not even a test: `Delete`, `ForEachContext`, `Copy`, `First`, `Last`, `Stats`, `UpdateContext`, `FilterNotByContext`. That is about 60 lines.
+
+`Copy` is also wrong: it leaves `referencedIndices` nil, so an `Insert` into the copy would panic.
+
+`NewSkiplistWrapper` is exported, so another program could reach them. Name them in the changelog, as Task 45 did for the four that it removed.

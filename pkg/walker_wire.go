@@ -136,15 +136,16 @@ func (w *wireWalker) Walk(ctx context.Context, paths []string, sr *ScanRun, resu
 	if err := addReplyUnread(&sr.unread, resp, paths); err != nil {
 		return err
 	}
+	files := takeTooLong(&sr.unread, resp.Files, paths)
 
 	sr.linkTargets = make(map[string]string)
-	for _, meta := range resp.Files {
+	for _, meta := range files {
 		if meta.Kind == FileKindSymlink && targetIsExact(meta) {
 			sr.linkTargets[meta.Path] = meta.LinkTarget
 		}
 	}
 
-	for _, meta := range resp.Files {
+	for _, meta := range files {
 		if meta.Kind == FileKindDir {
 			continue
 		}
@@ -169,8 +170,8 @@ func targetIsExact(link FileMeta) bool {
 }
 
 // checkScanReply refuses a reply that main.idx could not hold: every name must
-// be a clean path below the root that fits into an entry, and come after the
-// one before.
+// be a clean path below the root, and come after the one before. Names that are
+// too long are for takeTooLong.
 func checkScanReply(files []FileMeta) error {
 	prev := ""
 	for _, f := range files {
@@ -192,8 +193,6 @@ func checkReplyName(name string) error {
 		return badReplyName(name, "not a clean path below the root")
 	case strings.ContainsRune(name, 0):
 		return badReplyName(name, "holds a NUL byte")
-	case BESizeFromPathLen(len(name)) > format.MaxEntrySize:
-		return badReplyName(name, "too long for an index entry")
 	}
 	return nil
 }
@@ -230,6 +229,22 @@ func addReplyUnread(unread *unreadPlaces, resp *ScanResponse, paths []string) er
 		}
 	}
 	return nil
+}
+
+// takeTooLong returns files without those whose path no entry can hold. Inside
+// paths, each that is not a directory becomes an unread place, as a file that a
+// local scan cannot open does; WireClient.ScanMetadata has refused those that may
+// have another name. It reuses the memory of files.
+func takeTooLong(unread *unreadPlaces, files []FileMeta, paths []string) []FileMeta {
+	return slices.DeleteFunc(files, func(f FileMeta) bool {
+		if len(f.Path) <= format.MaxPathLen {
+			return false
+		}
+		if f.Kind != FileKindDir && insidePaths(paths, f.Path) {
+			_ = unread.add(f.Path, placeNotSeen) // fails for the root only
+		}
+		return true
+	})
 }
 
 // wireHasher hashes one file per call via a HashFiles wire round trip.

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/mattkeenan/dircachefilehash/pkg/format"
 )
 
 // WireDriver is the invoker-side contract for issuing wire primitives.
@@ -87,7 +89,9 @@ func (c *WireClient) ServerInfo(ctx context.Context) (*ServerCaps, error) {
 // ScanMetadata asks the remote to walk its filesystem under the scan
 // root and return sorted file metadata. JSON puts U+FFFD for bytes that are not
 // UTF-8, so an unread place with that character may have another name on the
-// remote side, and would protect the wrong files. It fails the scan.
+// remote side, and would protect the wrong files. It fails the scan. So does a
+// file with that character whose path is too long for an entry, as takeTooLong
+// makes an unread place of it.
 func (c *WireClient) ScanMetadata(ctx context.Context, req ScanRequest) (*ScanResponse, error) {
 	var resp ScanResponse
 	if err := c.call(ctx, WireKindScanMetadata, req, &resp); err != nil {
@@ -96,6 +100,11 @@ func (c *WireClient) ScanMetadata(ctx context.Context, req ScanRequest) (*ScanRe
 	for _, place := range resp.Unread {
 		if strings.ContainsRune(place, '\uFFFD') {
 			return nil, badReplyName(place, "unread, but may not be the real name")
+		}
+	}
+	for _, f := range resp.Files {
+		if len(f.Path) > format.MaxPathLen && f.Kind != FileKindDir && strings.ContainsRune(f.Path, '\uFFFD') {
+			return nil, badReplyName(f.Path, "too long, and may not be the real name")
 		}
 	}
 	return &resp, nil

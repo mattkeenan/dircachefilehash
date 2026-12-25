@@ -4,6 +4,35 @@ Per-task record of changes to dircachefilehash, maintained through the CWF workf
 
 Pre-CWF history — organised by release version under Keep a Changelog / Semantic Versioning, plus the earlier rejected-design log — is preserved in [`docs/changelog-old.md`](docs/changelog-old.md).
 
+## Task 45: stop a long path making mainidx unloadable
+
+### Status: Complete (2026-12-25; about 0.6 active hours measured by CwF, estimate 0.7)
+### Impact: One file with a path of 3952 bytes or more no longer disables a repository: `update` reported success, but the `main.idx` that it wrote could not be loaded.
+
+### Changes
+- **Long paths**: every path that Linux can open, up to 4095 bytes, is recorded and loads again. An index that an older version wrote with such a path loads too.
+- **Longer paths**: a file whose path is too long to open gives a warning, its old entry stays, and the rest of the tree is recorded. A scan over ssh with such a name no longer fails.
+- **Writing**: no command writes an entry that the loader would refuse. `dcfhfix` reports the path and its length, and leaves the index as it is.
+- **`dcfhfix`**: entries with a long path are no longer skipped or dropped while another entry is repaired.
+- **Library**: `TempIndexWriter.WriteIoVecBatch` and `ValidationConfig.MaxPathLength` are removed, and four methods of the skiplist wrapper that returned iovecs.
+
+### Notable
+- An older `dcfh` still cannot load an index that has a path of 3952 bytes or more.
+- `dcfh remote` sends names as JSON, which replaces bytes that are not UTF-8. A file name over 4095 bytes that was changed in this way still fails the scan, because the real name is not known. `ssh+shell://` is not affected.
+
+### Retired Backlog Items
+#### A very long file path makes main.idx unloadable
+
+<!-- UID: h8dKO4dp-oUROShDLHEEww -->
+
+Found in Task 42 by reading the code, not tried.
+
+The loader refuses an index that has an entry larger than 4096 bytes (`validateEntryChaining` in `pkg/index.go`, and `pkg/format/codec.go`). Nothing that writes an index checks this. A path of about 3950 bytes relative to the repository, which Linux allows, makes such an entry. The update reports success, and the next command cannot load `main.idx`. An update without a path then starts from an empty index, and the old record is gone.
+
+Task 42 refuses such a name when it comes from a remote side. A local scan still accepts it.
+
+Decide: raise the limit to what Linux allows, or skip or refuse the file with a message. Whichever it is, the writer should not write an entry that the loader refuses.
+
 ## Task 44: stop files without a hash passing as success
 
 ### Status: Complete (2026-12-24; about 0.9 active hours measured by CwF, estimate 1.3)
