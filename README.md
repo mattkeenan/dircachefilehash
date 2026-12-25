@@ -1,9 +1,10 @@
 # dircachefilehash
 
 A fast directory-scanning, file-hashing, and duplicate-detection tool. `dcfh`
-maintains a compact, git-inspired binary index (SHA-1 content hashes plus full
-Unix metadata) so that integrity checks, change detection, and duplicate
-identification stay quick even on trees of tens of millions of files.
+maintains a compact, git-inspired binary index (content hashes plus full Unix
+metadata; SHA-256 by default, SHA-1 or SHA-512 by choice) so that integrity
+checks, change detection, and duplicate identification stay quick even on trees
+of tens of millions of files.
 
 ## Features
 
@@ -24,8 +25,8 @@ identification stay quick even on trees of tens of millions of files.
   the index, find duplicates, manage snapshots and configuration.
 - **`dcfhfind`** — a find(1)-style search tool for index files, with pattern,
   size, time, hash, and validity predicates and AND/OR/NOT expressions.
-- **`dcfhfix`** — a repair tool for damaged index files (header, entry, and
-  full-scan repair, with dry-run and backup support).
+- **`dcfhfix`** — an editor for index files: show, edit and remove entries, with
+  dry-run, backups and undo.
 
 ## Installation
 
@@ -73,22 +74,23 @@ those hashes to the cache index, so subsequent operations stay fast.
 |---------|---------|
 | `init <directory>` | Initialise a new dcfh repository. |
 | `status` | Show the status of files in the repository. |
-| `update [paths...]` | Update the index with current file states. |
+| `update [paths...]` | Update the index with current file states. Relative paths are read from the current directory. |
 | `dupes [paths...]` | Find and display duplicate files. |
 | `snapshot <subcommand>` | Create and manage index-state snapshots (`create`, `list`, `forget`, `remove`, `status`). |
 | `config [key] [value]` | Get and set repository configuration options. |
-| `diff <left-ref> <right-ref>` | Compare any two index references. |
+| `diff [<left>..<right> \| <left> <right>]` | Compare any two index references. Without arguments it does what `status` does. |
 | `subrepo <subcommand>` | Discover and manage nested repositories (`find`, `add`). |
 | `completion [bash\|zsh]` | Generate a shell completion script. |
 | `version` | Show version information. |
 
-Every command has detailed help: `dcfh <command> help` (or `--help`).
+Every command has detailed help: `dcfh <command> --help` or
+`dcfh help <command>`.
 
 ### Duplicate detection and dedupe
 
 `dcfh dupes` finds files with identical **content** (matched by hash, not by
 name) and supports size-, date-, and hardlink-aware selection — see
-`dcfh dupes help` for the full flag set.
+`dcfh dupes --help` for the full flag set.
 
 On Linux, `--fs-dedupe` goes a step further: after listing duplicates it asks
 the kernel, via `FIDEDUPERANGE`, to share the underlying extents copy-on-write
@@ -134,15 +136,18 @@ action surface.
 
 ## `dcfhfix`
 
-Targeted repair for corrupted index files:
+Shows and changes the entries of an index file:
 
 ```bash
-dcfhfix .dcfh/main.idx header --dry-run
-dcfhfix .dcfh/cache.idx entry --offset 1024
-dcfhfix .dcfh/scan-123.idx scan --backup
+dcfhfix main header show
+dcfhfix main entry show src/main.go
+dcfhfind main --name "*.tmp" --print0 | sed -z 's|^|./|' | xargs -0 -r dcfhfix main entry remove
+dcfhfix main fixes pop    # undo the last run of dcfhfix
 ```
 
-See [`cmd/dcfhfix/DESIGN.md`](cmd/dcfhfix/DESIGN.md) for the repair workflows.
+The index as it was before a change stays beside the new one as
+`main.idx.pre-fix-<UTC>`. Read the limits in
+[`cmd/dcfhfix/DESIGN.md`](cmd/dcfhfix/DESIGN.md) before you change an index.
 
 ## Global options
 
@@ -153,7 +158,8 @@ These persistent flags apply across `dcfh` commands:
 | `-o, --output` | Output format: `human` (default), `json`, `fdupes`. |
 | `-j, --json` | Shorthand for `--output=json`. |
 | `-v, --verbose` | Increase verbosity (repeat: `-v`, `-vv`, `-vvv`). |
-| `--symlinks` | Directory-symlink handling: `none` (default), `all`, `internal`, `external`. |
+| `-D, --debug` | Debug options, comma-separated. |
+| `--symlinks` | Directory-symlink handling: `none` (default), `all`, `internal`, `external`, `internal,strict`, `external,strict`. |
 | `-s, --follow-symlinks` | Alias for `--symlinks=all`. |
 | `-w, --hash-workers` | Number of concurrent hash workers (`0` = config default). |
 | `-f, --filehash` | Hash-algorithm override (e.g. `default:sha256`). |

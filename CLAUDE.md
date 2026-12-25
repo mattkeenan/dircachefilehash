@@ -4,11 +4,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-**dircachefilehash** is a Go CLI tool and library for directory scanning, file hashing, and duplicate detection. It maintains a git-compatible binary index format with SHA-1 hashes for efficient file integrity checking and change detection.
+**dircachefilehash** is a Go CLI tool and library for directory scanning, file hashing, and duplicate detection. It maintains a git-inspired binary index with content hashes (SHA-256 by default, SHA-1 or SHA-512 by configuration) for efficient file integrity checking and change detection.
 
 ## ⚠️ CRITICAL REMINDER: STATUS COMMAND HASHES FILES ⚠️
 
-**NEVER FORGET**: The `dcfh status` command DOES hash files and writes results to `cache.idx` for performance optimization. This is NOT optional - it's a core architectural requirement.
+**NEVER FORGET**: The `dcfh status` command DOES hash files and writes results to `cache.idx` for performance optimisation. This is NOT optional - it's a core architectural requirement.
 
 **WRONG**: "Status is metadata-only", "Status shouldn't hash", "Status is read-only"
 **CORRECT**: Status hashes changed files and caches results for future operations
@@ -67,7 +67,7 @@ DCFH_VERSION_OVERRIDE=v0.6.5 make build
 
 This is useful for:
 - Local development on branches that diverged from older tags
-- Testing version-specific behavior
+- Testing version-specific behaviour
 - Creating meaningful version strings for local builds
 
 The override:
@@ -86,9 +86,9 @@ go test -v ./pkg/...  # verbose output
 ### CLI Usage
 
 **Daily Operations (`dcfh`)**:
-- `dcfh init <dir>` - Initialize repository in directory
+- `dcfh init <dir>` - Initialise repository in directory
 - `dcfh status` - Show file status (modified/added/deleted)
-- `dcfh update [paths...]` - Update index with current state
+- `dcfh update [paths...]` - Update index with current state. Relative paths are read from the current directory, for an ssh repository from its root. Only the named paths are scanned, and one that names nothing, on disk or in the main index, is an error
 - `dcfh dupes` - Find duplicate files
 - `dcfh snapshot <subcommand>` - Create and manage index state snapshots (create, list, forget, remove, status)
 - `dcfh config` - Get and set repository configuration options
@@ -97,7 +97,7 @@ go test -v ./pkg/...  # verbose output
 - `dcfh completion [bash|zsh]` - Generate a shell completion script
 - `dcfh remote <root>` - Hidden SSH audit-mode endpoint (machine-invoked over ssh, not an end-user command)
 
-Global options: `--json`, `--verbose`, `--version`, `--dry-run`, `--hash-workers`, `--symlinks`
+Global options: `--output`, `--json`, `--verbose`, `--debug`, `--version`, `--dry-run`, `--filehash`, `--hash-workers`, `--meta-dir`, `--symlinks`
 
 **Symlink Modes** (`--symlinks`):
 - `none` - Don't follow any directory symlinks (default)
@@ -107,15 +107,17 @@ Global options: `--json`, `--verbose`, `--version`, `--dry-run`, `--hash-workers
 - `internal,strict` - Only follow if ALL symlinks in chain are internal
 - `external,strict` - Only follow if ALL symlinks in chain are external
 
-**Specialized Tooling (`dcfhfind`)**:
+**Specialised Tooling (`dcfhfind`)**:
 ```bash
 dcfhfind [starting-points...] [expressions]
 
-# Starting points: main, cache, scan, all, /path/to/index.idx
+# Starting points: main, cache, all, /path/to/index.idx
 # Tests: --name, --path, --size, --mtime, --hash, --valid, --corrupt
-# Actions: --print, --ls, --printf, --validate, --checksum
+# Actions: --print, --print0, --ls, --printf, --validate, --checksum
 # Operators: --and, --or, --not, \( \)
 ```
+
+`cmd/dcfhfind/DESIGN.md` has the full lists.
 
 Examples:
 ```bash
@@ -126,39 +128,38 @@ dcfhfind cache --size +100M --ls
 
 **Index Repair (`dcfhfix`)**:
 ```bash
-dcfhfix <index-file> [options]
+dcfhfix <index> <command> <subcommand> [args...]
 
+# Index: main, cache, /path/to/index.idx
 # Commands:
-# header - Fix index header issues
-# entry - Fix specific entry issues
-# scan - Scan and fix all issues
+# header show
+# entry show|edit|append|remove
+# fixes list|pop|discard|clear - the backup stack
 
-# Options: --dry-run, --backup, --verbose
+# Options: --dry-run, --backup=false, --force --edit-in-place, --format, --quiet, --verbose=N
 ```
 
 Examples:
 ```bash
-dcfhfix .dcfh/main.idx header --dry-run
-dcfhfix .dcfh/cache.idx entry --offset 1024
-dcfhfix .dcfh/scan-123.idx scan --backup
+dcfhfix main header show
+dcfhfix main entry edit mode 0644 README.md --dry-run
+dcfhfix main fixes list
 ```
+
+Some edits lose data or leave an index that does not load, `header edit` among them: read the warnings in `cmd/dcfhfix/DESIGN.md` first.
 
 ### Help System
-All commands have comprehensive help documentation:
 ```bash
-dcfh <command> help        # Command-specific help
-dcfh <command> --help      # Alternative help syntax
-dcfh --help               # Global help and command overview
+dcfh <command> --help      # Command-specific help
+dcfh help <command>        # The same
+dcfh --help                # Global help and command overview
 ```
 
-Examples:
-- `dcfh init help` - Repository initialization guidance
-- `dcfh snapshot help` - Snapshot management operations
-- `dcfh config help` - Configuration options and examples
+`dcfh <command> help` works only for `snapshot`; `dcfh update help` takes `help` as a path.
 
 ## Security Review
 
-Two distinct, complementary mechanisms guard this repo. They are not interchangeable.
+Three distinct, complementary mechanisms guard this repo. They are not interchangeable.
 
 ### 1. Static analysis: `gosec` via golangci-lint
 
@@ -171,72 +172,49 @@ Two distinct, complementary mechanisms guard this repo. They are not interchange
 
 Setting `gosec.excludes` activates gosec's **full** ruleset — measure findings through `golangci-lint run ./...`, never standalone `gosec`.
 
-### 2. Changeset review: CWF `cwf-security-reviewer-changeset` agent
+### 2. Review by the CWF agents
 
-For non-trivial changes, run the CWF security-review phase against the task's changeset. The CWF implementation-exec step (`/cwf-implementation-exec`) invokes the `cwf-security-reviewer-changeset` agent automatically and records the verdict in `f-implementation-exec.md`. This is a semantic review of the diff (FR4 threat categories: injection, secrets, auth, env-var handling, prompt-injection surface) — distinct from gosec's pattern matching, and distinct from the generic `/security-review` built-in.
+Six reviewers read the changeset of a task: security, best-practice, improvements, robustness, misalignment and privacy (`.claude/agents/cwf-*-reviewer-changeset.md`). `/cwf-implementation-exec` launches all six, `/cwf-testing-exec` security, best-practice and privacy. Six counterparts (`cwf-plan-reviewer-*`) read the plans before that. Their reports are kept in the task's `changeset-reviews/` and `plan-reviews/`. The security reviewer judges the meaning of the diff (FR4 threat categories: injection, secrets, auth, env-var handling, prompt-injection surface) — distinct from gosec's pattern matching, and distinct from the generic `/security-review` built-in.
 
-**Apply both**: gosec is the always-on syntactic floor; the CWF changeset review is the per-task semantic check.
+### 3. Git hooks
+
+`git config core.hooksPath .githooks` turns them on:
+
+- `pre-commit` runs CWF's part first, the privacy check of the staged text included. With Go or module files staged it then repairs them (`go fix`, `gofmt`), refuses files that are staged only in part, and runs `make -k fix-check lint vulncheck test-race`. CI runs the same targets, and `lint-config`.
+- `commit-msg` runs the privacy check on the message.
+- `post-checkout` keeps CWF's task stack in step with the branch.
+
+The privacy check looks for local knowledge: private names, paths, hosts and accounts.
+
+**Apply all three**: gosec is the always-on syntactic floor, the reviewers are the per-task semantic check, and the hooks run the privacy check on every commit and the syntactic checks when Go or module files are staged.
 
 ## Architecture
 
-### Command Separation (v0.0.14+)
-
-Starting with v0.0.14, the CLI interface has been separated into distinct tools:
-
-**`dcfh` - Daily Operations**:
-- `init` - Initialize repository
-- `status` - Show file status
-- `update` - Update index with current state  
-- `dupes` - Find duplicate files
-- `snapshot` - Snapshot management
-- `config` - Configuration management
-- `version` - Version information
-
-**`dcfhfind` - Find-Style Search Tool**:
-- Unix find(1)-style interface for searching index files
-- Pattern matching, size/time filtering, validation checks
-- Complex expressions with AND/OR/NOT operators
-- Multiple output formats and actions
-
-**`dcfhfix` - Index Repair Tool**:
-- Targeted repair for corrupted index files
-- Fix index headers (signatures, versions, flags, checksums)
-- Repair individual binaryEntry structures
-- Backup creation and dry-run modes
-- Integration with validation tools
-
-This separation provides:
-- **Focused daily workflow** with `dcfh` for common operations
-- **Powerful search capabilities** with `dcfhfind` for finding files
-- **Specialized repair tools** with `dcfhfix` for fixing corruption
-- **Familiar Unix interface** for advanced users
-- **Reduced complexity** in the main `dcfh` command
-
 ### Layered Architecture Overview
 
-The codebase is organized in distinct layers, from low-level utilities to high-level workflows:
+The main files, from low-level utilities to high-level workflows. Not listed: `pkg/format/`, which owns the on-disk layout of header and entries, and the wire layer that drives ssh repositories (`pkg/repo*.go`, `pkg/walker*.go`, `pkg/wire*.go`, `pkg/ssh_auth.go`). `docs/ARCHITECTURE.md` §2 has the fuller list.
 
 **Layer 1: Foundation**
-- `pkg/binary_entry.go` - `binaryEntry` struct + methods, `binaryEntryRef`, build-time layout assertions
+- `pkg/binary_entry.go` - `binaryEntryRef`, and `binaryEntry` as an alias of `format.Entry`
 - `pkg/time_encoding.go` - Wall-time encoding (`timeWall`, `timeFromWall`, `encodeWallTime`)
 - `pkg/filenames.go` - Timestamped index filenames + `PathToSlug`
 - `pkg/human_size.go` - `ParseHumanSize` / `FormatHumanSize` / `FormatHumanRate`
 - `pkg/constants.go` - Constants used by external consumers (e.g., cmd/dcfh.go)
 - `pkg/hash.go` - Hash algorithms, file hashing, symlink-target hashing
 - `pkg/index.go` - Binary index file internals and binaryEntry management
-- `pkg/index_loading.go` - Memoised index loading (main/cache/merged) into skiplists
+- `pkg/index_loading.go` - Memoised index loading; `main.idx` is streamed in order, main+cache views are skiplists
 
 **Layer 2: Data Structures & Algorithms**
-- `pkg/skiplist.go` - Zero-copy skip list wrapper with context-aware operations and vectorio integration
-- `pkg/ignore.go` - Ignore pattern matching (.dcfhignore support)
+- `pkg/skiplist.go` - Zero-copy skip list wrapper with context-aware operations
+- `pkg/ignore.go` - Ignore pattern matching (`.dcfh/ignore`)
 - `pkg/scan.go` - Directory walk (recursive DFS, sorted path queue, scan-time --ignore filter)
 - `pkg/scan_types.go` - Scan-pipeline types (`scannedPath`, `mockFileInfo`)
 - `pkg/scan_symlinks.go` - --symlinks policy engine (mode parsing, chain checks, follow decisions)
 - `pkg/hwang_lin.go` - Hwang-Lin comparison driver
 
 **Layer 3: Pipelines/Workflows**
-- `pkg/pipeline.go` - Channel-based pipeline scaffolding (comparison → hash → reorder → write)
-- `pkg/pipeline_status.go` - Status pipeline (cache refresh, dirty detection)
+- `pkg/pipeline.go` - Types of the channel pipeline (comparison → hash → reorder → write)
+- `pkg/pipeline_status.go` - Status pipeline (cache refresh)
 - `pkg/pipeline_update.go` - Update pipeline (atomic main-index replacement)
 - `pkg/metastore.go` - Main MetaStore API and factory functions
 
@@ -245,35 +223,23 @@ The codebase is organized in distinct layers, from low-level utilities to high-l
 - `pkg/update.go` - Update operations (`dcfh update` command)
 - `pkg/dupes.go` - Duplicate file detection (`dcfh dupes` command)
 - `pkg/snapshot.go` - Snapshot management (`dcfh snapshot` commands)
-- `pkg/recovery.go` - Index recovery and validation (`dcfh index recover` commands)
+- `pkg/recovery.go` - Entry validation, and the snapshot taken before a repair
+- `pkg/fix_run.go` - Index repair (`dcfhfix`), with the other `pkg/fix_*.go`
 - (Note: `init` functionality is in `pkg/metastore.go` as `NewMetaStore`)
 
-**Layer 5: CLI Interface** (separated into daily-use and specialized tooling)
-
-**Daily-Use Commands** (`cmd/dcfh/`):
-- `dcfh.go` - Main entry point and command routing
-- `common.go` - Shared utilities, output formatting, and main help system
-- `init.go` - Repository initialization (`dcfh init` command)
-- `status.go` - Status checking (`dcfh status` command)
-- `update.go` - Index updating (`dcfh update` command)
-- `dupes.go` - Duplicate detection (`dcfh dupes` command)
-- `snapshot.go` - Snapshot operations (`dcfh snapshot` subcommands: create, list, remove, etc.)
-- `config.go` - Configuration management (`dcfh config` command)
-- `version.go` - Version information (`dcfh version` command)
-- `options.go` - Command-line option parsing system
-
-**Specialized Tooling** (`cmd/dcfhfind/`):
-- `main.go` - Find-style interface entry point
-- `DESIGN.md` - Comprehensive specification for find(1)-style operations
-- Index management and diagnostic operations (Unix find syntax for dcfh repositories)
+**Layer 5: CLI Interface**
+- `cmd/dcfh/` - One file per command, beside `dcfh.go` (entry point), `root.go` (root command, global flags, signals) and `common.go` (shared utilities, output)
+- `cmd/dcfhfind/` - find(1)-style search; `DESIGN.md` is the reference
+- `cmd/dcfhfix/` - Index repair; `DESIGN.md` is the reference
 
 ### Layer 1: Foundation Components
 
-**Binary entry** (`pkg/binary_entry.go`):
-- `binaryEntry` struct (mmap-resident on-disk layout) + `binaryEntryRef` (offset-based handle)
+**Binary entry** (`pkg/format/entry.go`):
+- `Entry` struct (mmap-resident on-disk layout) with build-time layout assertions; `binaryEntry` in `pkg/` is its alias
+- `binaryEntryRef` (`pkg/binary_entry.go`) - offset-based handle to an entry in a loaded index
 - Flag methods: `IsDeleted` / `SetDeleted` / `ClearDeleted` / `IsHashed` / `SetHashed`
-- Path access: `RelativePath` (zero-copy unsafe), `RelativePathModern` (Go 1.17+ `unsafe.Slice` variant)
-- Validation: `validateLayout`, `ValidateEntry`, build-time layout assertions
+- Path access: `RelativePath` (zero-copy unsafe)
+- Validation: `ValidateEntry`
 - Sizing: `EntrySize`, `BESizeFromPathLen`
 - Hash helpers: `HashString`, `IsHashEmpty`
 
@@ -290,8 +256,8 @@ The codebase is organized in distinct layers, from low-level utilities to high-l
 **Constants** (`pkg/constants.go`):
 - Index format constants: `HeaderSize`, `ChecksumSize`, hash type constants
 - Index flags: `IndexFlagSparse`, `IndexFlagClean` (completion tracking)
-- Context identifiers: `MainContext`, `CacheContext`, `ScanContext`, `TempContext`
-- File naming: `MainIndex`, `CacheIndex`, `TempIndex` patterns
+- Context identifiers: `MainContext`, `CacheContext`, `ScanContext`
+- File naming: `MainIndex`, `CacheIndex`
 
 **File Hashing** (`pkg/hash.go`):
 - `HashAlgorithm` registry covering SHA-1/SHA-256/SHA-512
@@ -300,33 +266,27 @@ The codebase is organized in distinct layers, from low-level utilities to high-l
 - `(*MetaStore).GetCurrentHashType()` / `GetCurrentHashAlgorithm()` - resolve algorithm from config + flags
 
 **Index Internals** (`pkg/index.go`):
-- Binary format structs: `IndexHeader`, `MmapIndex`
-- **Two I/O patterns** (v0.7):
-  - **Main/Cache indices**: Read-only mmap via `loadIndexShared()`
-  - **Temp indices**: Pure vectorio via `TempIndexWriter` / `WriteSkiplistWithVectorIO()`
-- Memory mapping: loading, checksum verification, clean flag management
-- Vectorio operations: `WriteMainIndexWithVectorIO()`, `WriteSkiplistWithVectorIO()`
+- `indexHeader` (alias of `format.Header`), `mmapIndexFile`
+- Memory mapping: loading, checksum verification, clean flag
 
 ### I/O Design and File Access Patterns
 
 **CRITICAL ARCHITECTURAL PRINCIPLE - Index File Lifecycle**:
 
-The pipeline atomically replaces main/cache indices on disk. As of v0.7
-there are two on-disk index file types:
+The pipeline atomically replaces main/cache indices on disk. There are two
+on-disk index file types:
 
 **1. Main & Cache Indices** (Stable Read-Only):
 - **Access**: Memory-mapped with `PROT_READ` via the shared loader (`loadIndexShared`)
 - **Lifecycle**: Persistent files representing the current stable state
-- **Usage**: Read existing index data into skiplist structures for comparison
+- **Usage**: `main.idx` is streamed in order for the comparison; main+cache views are skiplists over the mapping
 - **Files**: `main.idx`, `cache.idx`
 
 **2. Temp Indices** (Transient Write-Only):
-- **Access**: Pure vectorio via `TempIndexWriter.WriteSerialised()` /
-  `WriteSkiplistWithVectorIO()` — never mmap'd for writing
+- **Access**: Pure vectorio via `TempIndexWriter.WriteSerialised()` — never
+  mmap'd for writing
 - **Lifecycle**: Written once, becomes new main/cache via atomic rename
-- **Purpose**: Single bulk write of the merged entry set
-- **Atomicity**: Ensures replacement is a single rename
-- **Selection**: Main indices exclude deleted entries, cache indices include them
+- **Files**: `main-<UTC>.idx`, `cache-<UTC>.idx`
 
 **v0.7 in-memory scan entries**: New entries discovered during a scan
 are heap-allocated `BEScanEntry` values flowing through pipeline
@@ -334,96 +294,50 @@ channels. There are no mmap-backed scan-*.idx files in v0.7 — that
 machinery (mremap-grown writable mmaps) was removed because it was
 no longer load-bearing once the channel pipeline shipped.
 
-**Scan workflow** (channel pipeline):
-1. **Walk**: Stream filesystem entries (sorted) via the Walker
-2. **Compare**: Hwang-Lin against `main.idx` alone; the cache only supplies hashes
-3. **Hash**: Pipeline workers fill in `BEScanEntry.Hash` lazily
-4. **Serialise**: `EntrySerialiser.Serialise` produces wire bytes
-5. **Write**: `TempIndexWriter.WriteSerialised` → atomic rename
-
 ### Binary Index Format Details
 
 **Index Structure**:
-- Header: "dcfh" signature, version, entry count, flags (including `IndexFlagClean`)
-- Entries: 8-byte aligned binary entries with file metadata + SHA-1 hash
-- Footer: SHA-1 checksum of entire file content
+- Header: "dcfh" signature, version, entry count, flags (including `IndexFlagClean`), and a checksum over the rest of the file
+- Entries: 8-byte aligned binary entries with file metadata + content hash
+- Hashes and checksum use the configured algorithm; there is no footer
 
 **Entry Types**:
 - Regular entries: Active files with current metadata
 - Deleted entries: Marked with deletion flag, retained for tracking
-- Sparse entries: Used in cache indices for partial updates
 
 ### Key Design Patterns
 
-- **Zero-copy operations**: Skip list reuses existing entries when unchanged
-- **Atomic updates**: Temporary files with atomic rename for index writes
-- **Context-aware merging**: Different merge strategies for main/cache/scan contexts
+- **Zero-copy operations**: Existing entries are reused from the mapping when unchanged
+- **Context-aware merging**: Skiplist entries are tagged main, cache or scan; the cache is laid over main
 - **Hwang-Lin algorithm**: Efficient comparison of sorted file lists
-- **Pure file I/O**: No dependencies on external libraries for core operations
-- **Main Index Integrity**: Main index is ONLY updated on complete success - partial/interrupted operations accumulate in cache index to preserve work without compromising consistency
+- **Main Index Integrity**: `main.idx` is replaced only on complete success. A cancelled or failed `update` discards its temp file; if only the rename fails, the finished file is kept and named in a warning
+- **Unreadable files and directories**: What a scan cannot read keeps its entry in `main.idx`, with a warning; it does not count as deleted (`pkg/unread.go`, `pkg/hash_pool.go`)
+- **Interrupts**: The first SIGINT, SIGTERM or SIGPIPE cancels the run, which ends with an error; a second one exits at once with status 130 (`cmd/dcfh/root.go`)
+- **Bounded memory**: At most 65,536 entries are on their way through a pipeline; the scan waits at that limit (`pkg/reorder_buffer.go`)
 
 ### Data Flow (v0.7 Channel Pipeline)
 
-1. **Scan**: Walk directory tree, streaming files as found (sorted order)
-2. **Compare**: Hwang-Lin against `main.idx` alone; the cache only supplies hashes
+1. **Scan**: The `Walker` streams the files of the tree in sorted order
+2. **Compare**: Hwang-Lin against `main.idx` alone; the cache only supplies hashes. The sink (`comparison_sink.go`) emits the entries
 3. **Pipeline Entry**: Construct heap `BEScanEntry` for new/modified files
 4. **Hash**: Workers fill `BEScanEntry.Hash` via `SetHash` (heap, no mmap)
 5. **Serialise**: `EntrySerialiser.Serialise` produces wire-format bytes
 6. **Write**: `TempIndexWriter.WriteSerialised` writes the temp index
 7. **Rename**: Atomic rename promotes the temp file to main/cache
 
-### Hash Worker Synchronization (v0.6.5+)
-
-**Shutdown Coordination**:
-- Hash workers track current job and send interruption signals on shutdown
-- Monitor goroutine blocks on channels without busy-waiting (no default case)
-- Shutdown sequence ensures all jobs are accounted for (completed or interrupted)
-- 60-second timeout prevents indefinite blocking during worker shutdown
-
-**Key Patterns**:
-1. **Worker Pattern**: Track `currentJob` and send completion signal even on interruption
-2. **Monitor Pattern**: No default case in select statement to avoid busy-waiting
-3. **Shutdown Pattern**: Close hash job channel, wait with timeout, then close completion channel
-4. **Timeout Pattern**: Use goroutine wrapper with `time.After()` for bounded waits
-
-**Design Principles**:
-- Workers must exit immediately on shutdown request
-- All jobs must be signaled as complete (success or interruption)
-- Workflows must continue even if workers don't exit cleanly
-- Channel closing serves as broadcast mechanism to multiple goroutines
-
-### Scan Workflow Integration (v0.7)
-
-**Key Integration Points**:
-- `pipeline_update.go` / `pipeline_status.go`: Pipeline scaffolding
-- `hwang_lin.go`: Comparison driver that emits PipelineEntries
-- `BEScanEntry`: Heap-allocated entry produced for new/modified files
-- `EntrySerialiser.Serialise`: Wire-format bytes for the writer
-- `TempIndexWriter.WriteSerialised`: Single bulk write of merged entries
-
 ### Memory Protection and Locking Mechanism
 
-The `mmapIndexFile.mutex` RWMutex is still acquired on every entry
-access (`GetBinaryEntry`, serialisation, etc.). In v0.7 it is
-**defensive rather than load-bearing**: the dynamically-growing
-mremap'd scan-index path that originally motivated the locking has
-been removed, so the writer side of the lock has no producer in
-production code.
+The `mmapIndexFile.mutex` RWMutex is acquired on every entry access
+(`GetBinaryEntry`, serialisation, etc.). Mappings no longer grow while they are
+read, so its one writer is `mmapIndexFile.Cleanup()`: it takes the write lock to
+coordinate munmap with any in-flight readers (refcount-driven).
 
-The locks are kept for two reasons:
-1. The `mmapIndexFile.Cleanup()` path takes the write lock to
-   coordinate munmap with any in-flight readers (refcount-driven).
-2. Removing every reader-side `mutex.RLock` would touch many files
-   and isn't justified by current performance pressure.
+New code that mmaps or unmaps an index file should go through this path; new
+code that simply reads through `binaryEntryRef.GetBinaryEntry()` does not need
+to think about it.
 
-Treat the locking as a no-op-in-practice guard. New code that mmaps
-or unmaps an index file should still go through this path; new code
-that simply reads through `binaryEntryRef.GetBinaryEntry()` does not
-need to think about mremap.
-
-The `--index-lock-timeout` flag and `[performance] index_lock_timeout`
-config knob are kept for compatibility but rarely fire under normal
-operation.
+The `--index-lock-timeout` flag and the `[performance] index_lock_timeout`
+config key are accepted, but nothing reads the value.
 
 ## Critical Reasoning Patterns for AI Development
 
@@ -433,12 +347,12 @@ operation.
 
 **Real Example from BinaryEntryInterface Development**:
 
-**The Short-Circuit**: When encountering a byte order mismatch in test index file creation, I immediately jumped to using `writeSkiplistWithVectorIO()` - a complex function requiring skiplist creation, vectorio operations, and multiple locks - just to create a test index file.
+**The Short-Circuit**: When encountering a byte order mismatch in test index file creation, I immediately jumped to using `writeSkiplistWithVectorIO()` (since deleted) - a complex function requiring skiplist creation, vectorio operations, and multiple locks - just to create a test index file.
 
 **The Simple Solution**: The existing `SetHeaderForWritableIndex()` method creates proper headers with correct byte order, version, and checksum fields in 2 lines of code:
 ```go
 var header indexHeader
-header.SetHeaderForWritableIndex(signature, version, entryCount, flags, checksumType)
+header.SetHeaderForWritableIndex(signature, entryCount, flags, checksumType)
 ```
 
 **The Lesson**: "The best part is no part" applies to reasoning itself:
@@ -450,10 +364,10 @@ header.SetHeaderForWritableIndex(signature, version, entryCount, flags, checksum
 **Recognition Patterns for Short-Circuiting**:
 - Immediately jumping to complex solutions without exploring simpler options
 - Writing multiple lines of setup code when a single function call exists
-- Ignoring user requests (like documentation) in favor of "fixing the immediate issue"
+- Ignoring user requests (like documentation) in favour of "fixing the immediate issue"
 - Not checking if the problem has already been solved elsewhere in the codebase
 
-**The Meta-Problem**: Even when explicitly told to document this pattern, I initially ignored the request and went straight to fixing the version number - demonstrating the same short-circuiting behavior I was supposed to be documenting!
+**The Meta-Problem**: Even when explicitly told to document this pattern, I initially ignored the request and went straight to fixing the version number - demonstrating the same short-circuiting behaviour I was supposed to be documenting!
 
 **Corrective Approach**:
 1. **Pause and survey** - what existing functions solve similar problems?
@@ -461,27 +375,16 @@ header.SetHeaderForWritableIndex(signature, version, entryCount, flags, checksum
 3. **Follow user instructions completely** before diving into implementation
 4. **Document patterns** when explicitly requested, don't defer for "more urgent" work
 
-This reasoning pattern is fundamental to effective development and must be consciously applied to avoid falling into local optimization traps.
+This reasoning pattern is fundamental to effective development and must be consciously applied to avoid falling into local optimisation traps.
 
 ## Development Notes
 
 ### Branch Management and AI Tools
 
-**Branch Naming Convention**:
-- `local-*` branches are for local development and may include AI tools and files
-- GitHub branches (`main`, `staging`, `dev`) should NOT include AI-specific tools and files
-- This ensures smooth collaboration with other contributors who may use different development tools
+`main` is the trunk. Task branches start from it and are merged back fast-forward only, so its history stays linear. It carries the CWF and Claude files, `CLAUDE.md` included; the former `local-*` branches are retired.
 
-**Local Development Branches**:
-- Can include Claude-specific files (CLAUDE.md, etc.)
-- Can include AI-generated development tools and utilities
-- Should be regularly synced with main using cherry-pick or rebase
-- Never push `local-*` branches to GitHub
-- BACKLOG.md is for general repository use but AI references should be cleaned when squashing to public branches
-
-**GitHub Branches**:
-- Must not contain AI-specific tools or references
-- Should have clean commit messages without AI tool mentions
+Commit messages:
+- Clean, without AI tool mentions
 - Focus on the code changes themselves, not the tools used to create them
 
 ### Code Style and Language
@@ -497,37 +400,45 @@ This reasoning pattern is fundamental to effective development and must be consc
 - organised (not organized)
 
 ### Dependencies
-- **Go 1.26.0** floor, **go1.27.5** toolchain, with minimal external dependencies (floor raised from 1.24.3 by tcell, task 11; to 1.26.0 by `golang.org/x/net` v0.60.0, task 32)
-- **github.com/mattkeenan/zerocopyskiplist v0.9.0** - Zero-copy skiplist with vectorio integration
-- **github.com/google/vectorio** - Efficient bulk I/O operations via `writev()`
+- **Go 1.26.0** floor, **go1.27.5** toolchain, with minimal external dependencies (floor set by `golang.org/x/net`)
+- **github.com/mattkeenan/zerocopyskiplist v0.9.0** - Zero-copy skiplist
+- **github.com/google/vectorio** - Bulk writes of index entries via `writev()` (`TempIndexWriter`)
 - **golang.org/x/sys/unix** - System calls for mmap and file operations
 - **github.com/gdamore/tcell/v2** - Terminal UI for the `--interactive-tree` post-run viewer (`dcfh status`/`update`); the stack gdu uses
 - **golang.org/x/term** - TTY detection for the interactive-tree guard
+- **github.com/spf13/cobra**, **viper** - Commands, flags and flag defaults of `dcfh`
+- **github.com/go-ini/ini** - `.dcfh/config`
+- **github.com/go-git/go-git/v5** - gitignore patterns for `.dcfh/ignore` and `dcfhfind --name`
 
 ### Constraints and Design Rules
 
 **Development Anti-Patterns (Learn from Repeated Mistakes)**:
 - **Shell command suffixes**: Do **NOT** use `; echo "exit: $?"` in Bash tool commands. It causes blocking and unnecessary permissions checks.
 - **Repeated Similar Errors**: If you encounter the same class of errors multiple times (e.g., offset calculation bugs, checksum errors), this indicates a fundamental approach problem. Stop and redesign the approach rather than fixing individual instances.
-- **Manual Offset Calculations**: Never manually calculate struct field offsets (e.g., `offset+4`, `offset+28`). Use `unsafe.Offsetof()` and centralized field accessors.
+- **Manual Offset Calculations**: Never manually calculate struct field offsets (e.g., `offset+4`, `offset+28`). Use `unsafe.Offsetof()` and centralised field accessors.
 - **Unsafe Data Access in Repair Tools**: Repair tools must assume data is corrupted. Always validate bounds, alignment, and reasonableness before accessing any field.
 - **Reimplementing Existing Functionality**: Before creating new functions (especially for core operations like index writing, checksum calculation, or file management), ALWAYS check if equivalent functionality already exists in the codebase. Use existing battle-tested functions instead of creating potentially buggy parallel implementations.
 - **Conflicting Implementations**: When new code requirements seem to conflict with existing functionality patterns, ASK THE USER for clarification rather than assuming a different approach is needed. The existing patterns are usually correct and should be followed.
-- **Goroutine Synchronization Errors**: 
+- **Goroutine Synchronisation Errors**:
   - Never use busy-wait loops (default case in select with channels)
-  - Always signal job completion/interruption, even during shutdown
-  - Use bounded waits (timeouts) instead of indefinite blocking
-  - Track current work items in workers for proper cleanup signaling
-  - Close channels in proper sequence to avoid deadlocks
+  - Every blocking send, receive and wait also selects on the context
+  - Do not wait for a worker that may be stuck in a `read()`; leave its output channel open instead. This is safe only because the process then ends: a long-lived caller would leak the worker (`pkg/hash_pool.go`)
+  - Close a stage's output once, after its workers have ended and only if none failed (`pkg/hash_pool.go`)
 
 **Critical Constraints (Must Be Enforced)**:
-1. **Single Entry Writing Path**: `TempIndexWriter` is the only writer of
-   binaryEntries to disk. Heap `BEScanEntry` values flow through the pipeline
-   and are serialised via `EntrySerialiser.Serialise` before write.
+1. **Single Entry Writing Path**: The entries of a new `main.idx` or
+   `cache.idx` are written by `TempIndexWriter` (`pkg/temp_index_writer.go`)
+   only, serialised via `EntrySerialiser.Serialise`. Two repairs copy existing
+   bytes with plain writes instead: `dcfhfix header edit` (`pkg/fix_header.go`)
+   and `fixes pop` (`pkg/fix_backup.go`). Snapshots and backups are plain file
+   copies.
 2. **File Type Separation**:
    - Main/Cache: Read-only mmap
    - Temp: Pure vectorio (no mmap)
-3. **Temp Index Flow**: Only vectorio → atomic rename for final index writing
+3. **Replace by rename**: An existing index is never written in place, only
+   replaced by an atomic rename, since a loaded mapping reads its pages again
+   from the file. Only a missing `main.idx` is created in place
+   (`createEmptyIndex` in `pkg/index.go`).
 4. **Filtering**: Main indices exclude deleted entries, cache indices include them
 
 ### System Requirements
@@ -555,95 +466,6 @@ This reasoning pattern is fundamental to effective development and must be consc
 1. **Multiple separate mmap files per entry** - Created 100K+ mmaps, caused 90GB memory leak
 2. **Immediate munmap after each append** - Broke concurrent hash workers accessing the memory
 
-## Recent Development Work
-
-### Help System (v0.0.13)
-**Status**: Complete
-**Description**: Comprehensive help system improvements providing professional CLI experience
-
-**Features Implemented**:
-- **Complete Help Coverage**: All commands now have detailed help functions
-  - `dcfh init help` - Repository initialization guidance
-  - `dcfh status help` - File status checking with output categories
-  - `dcfh update help` - Index updating with performance tips
-  - `dcfh dupes help` - Duplicate detection with format explanations
-  - `dcfh index recover help` - Comprehensive recovery documentation
-  - `dcfh config help` - Configuration management
-- **Recovery Documentation**: Detailed help for all 3 recovery modes and 4 strategies
-- **Standardized Integration**: Consistent help flag checking (`help`, `-h`, `--help`)
-- **Professional Content**: Usage patterns, examples, performance guidance, tips
-
-**Architecture Notes**:
-- Current implementation functional but has boilerplate code duplication
-- Future refactor needed for context-aware help system
-- Help content scattered across multiple functions (technical debt)
-
-**Technical Debt Identified**:
-1. **Boilerplate**: Repetitive help flag checking across all commands
-2. **No Context Awareness**: Help system doesn't understand command hierarchy
-3. **Manual Formatting**: Hardcoded fmt.Fprintf calls instead of templates
-4. **No Discovery**: Missing "did you mean?" and subcommand listing features
-
-### Snapshot System (v0.0.12)
-**Status**: Complete
-**Description**: restic-style snapshot management for index state preservation
-
-**Features Implemented**:
-- **Snapshot Operations**: create, list, remove, forget (retention policies)
-- **Output Formats**: Single-line (default) and detailed verbose formats
-- **Integration**: Full CLI integration with JSON, dry-run, and verbose support
-- **Retention Policies**: Configurable time-based snapshot cleanup
-
-### Recovery System (v0.0.11-v0.0.12)
-**Status**: Complete
-**Description**: Comprehensive index recovery and validation system
-
-**Recovery Modes**:
-1. **Auto-recovery**: Try multiple strategies automatically
-2. **Comprehensive with Preservation**: Merge all available index data
-3. **Specific File Recovery**: Recover from designated index file
-
-**Recovery Strategies** (tried in order):
-1. Comprehensive state preservation (merge all data)
-2. Cache index recovery (cache.idx only)
-3. Scan file recovery (scan-*.idx files)
-4. Main index recovery (main.idx only)
-
-**Safety Features**:
-- Pre-recovery snapshots created in `.dcfh/recovery/` before operations
-- Validation filtering removes corrupted entries
-- Atomic index replacement via temp files and rename
-- Backup creation for all modified index files
-
-### File Organization Refactor (v0.0.10-v0.0.11)
-**Status**: Complete
-**Description**: Split monolithic cmd/dcfh.go into focused command files
-
-**Benefits Achieved**:
-- **Maintainability**: Each command in separate file
-- **Focused Responsibility**: Clear separation of concerns
-- **Easier Development**: Smaller, focused files for command implementation
-- **Better Testing**: Command-specific test organization
-
-### Hash Worker Live Lock Fix (v0.6.5+)
-**Status**: Complete
-**Description**: Fixed critical live lock issues during hash worker shutdown
-
-**Problems Solved**:
-- **Live Lock**: Monitor goroutines were spinning indefinitely waiting for hash jobs
-- **Missing Signals**: Workers exited without signaling job completion/interruption
-- **Indefinite Blocking**: `wg.Wait()` could block forever on stuck workers
-
-**Implementation**:
-- **Worker Tracking**: Hash workers track current job and send interruption signals
-- **Channel Coordination**: Proper channel closing sequence (jobs → wait → completions)
-- **60-Second Timeout**: Bounded wait prevents workflow from getting stuck
-- **No Busy-Wait**: Removed default case from monitor select statement
-
-**Impact**:
-- Graceful shutdown without CPU spinning
-- Workflows continue even with stuck workers
-- Consistent behavior across scan and update paths
 <!-- CWF-PREAMBLE-START -->
 > **CWF (Coding with Files) is installed in this project.**
 > - Invoke CwF phases using the `Skill` tool (e.g. `Skill("cwf-task-plan")`). Do not manually read or follow SKILL.md instructions directly.

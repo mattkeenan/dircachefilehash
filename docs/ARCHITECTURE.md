@@ -5,8 +5,8 @@ written for contributors and library callers who want a working mental
 model in a single sitting. For specific subsystems and migration history,
 see the deep-dive docs listed in §5.
 
-For known rough edges in this architecture, see
-`ARCHITECTURE-IMPROVEMENTS.md`.
+For the system metaphor, and a record of rough edges that were found and
+resolved, see `ARCHITECTURE-IMPROVEMENTS.md`.
 
 ---
 
@@ -38,72 +38,79 @@ elided for brevity.
 
 | File | Role |
 |------|------|
-| `pkg/constants.go` | Index format constants, context tag constants, file naming patterns. |
+| `pkg/format/` | The on-disk layout of header and entries, with its versions (`entry.go`, `header.go`, `transcode.go`). |
+| `pkg/constants.go` | Index format constants, context tag constants, file names. |
 | `pkg/hash.go` | Hash algorithm registry, `HashFile` / `HashFileInterruptible`, symlink-target hashing. |
-| `pkg/index.go` | Binary index format, `mmapIndexFile`, header read/write, mmap lifecycle, vectorio writes. |
-| `pkg/index_loading.go` | Memo'd shared mmap loading (see §3 metaphor 5). |
-| `pkg/binary_entry.go` | `binaryEntry` struct, methods, `binaryEntryRef`, build-time layout assertions, `BESizeFromPathLen`. |
+| `pkg/index.go` | Loading and checking an index file, `mmapIndexFile`, mmap lifecycle, creating an empty index. |
+| `pkg/index_value.go` | `Index` — one loaded index file: mapping, entry handles, stat identity. |
+| `pkg/index_loading.go` | Memo'd shared mmap loading (see §3 metaphor 5), and the iterators over `main.idx` and main+cache. |
+| `pkg/io_seam.go` | The file operations of index writes (`fsRename`, `fsSync`, ...), replaceable in tests. |
+| `pkg/binary_entry.go` | `binaryEntryRef`, and `binaryEntry` as an alias of `format.Entry`. |
 | `pkg/time_encoding.go` | `timeWall` / `timeFromWall` / `encodeWallTime` — custom 1885-epoch wall-time format. |
 | `pkg/filenames.go` | `MetaStore.GenerateTimestampedFileName` / `ScanForTimestampedCacheFiles` / `CleanupTimestampedCacheFiles`, plus `PathToSlug`. |
 | `pkg/human_size.go` | `ParseHumanSize`, `FormatHumanSize`, `FormatHumanRate`. |
-| `pkg/verbose.go` | Debug flags / verbose level. |
-| `pkg/config.go` | `.dcfh/config` parsing and the validators (`ValidateHashAlgorithm` etc., `pkg/config.go:469`). |
-| `pkg/ignore.go` | `.dcfhignore` matching. |
+| `pkg/verbose.go`, `pkg/api.go` | Debug flags / verbose level, and their public functions. |
+| `pkg/config.go` | `.dcfh/config` parsing and the validators (`ValidateHashAlgorithm` etc.). |
+| `pkg/ignore.go` | `.dcfh/ignore` matching. |
 
 ### Layer 2 — Entry abstractions & algorithms
 
 | File | Role |
 |------|------|
-| `pkg/binary_entry_interface.go` | `BinaryEntryInterface`: the v0.7 abstraction over the entry storage modes — three concrete implementations plus one conceptual read/write mode that is no longer implemented. Full per-mode comment at `pkg/binary_entry_interface.go:16`. |
+| `pkg/binary_entry_interface.go` | `BinaryEntryInterface`: the v0.7 abstraction over the entry storage modes — three concrete implementations plus one conceptual read/write mode that is no longer implemented. The comment on the interface describes each mode. |
 | `pkg/binary_entry_skiplist.go` | `BESkiplistEntry` — entries living inside a loaded mmap'd index. |
-| `pkg/binary_entry_scan.go` | `BEScanEntry` — heap-allocated entries created during a filesystem scan (`pkg/binary_entry_scan.go:28`). |
-| `pkg/binary_entry_index_file_mmap.go` | `BEIndexFileMmapEntry` — entries read via mmap, used by `dcfhfind` and recovery. |
-| `pkg/skiplist.go` | `skiplistWrapper`: the zerocopyskiplist wrapper with context-tagged entries (`pkg/skiplist.go:35`). |
+| `pkg/binary_entry_scan.go` | `BEScanEntry` — heap-allocated entries created during a filesystem scan. |
+| `pkg/binary_entry_index_file_mmap.go` | `BEIndexFileMmapEntry` — entries read via mmap, the third storage mode. |
+| `pkg/skiplist.go` | `skiplistWrapper`: the zerocopyskiplist wrapper with context-tagged entries. |
 | `pkg/iterator.go` | `BinaryEntryIterator` interface and shared `iteratorBase` helpers. |
-| `pkg/iterator_skiplist.go`, `pkg/iterator_filesystem.go` | Iterator implementations for skiplists and live filesystem walks. |
-| `pkg/hwang_lin.go` | The Hwang-Lin merge of two sorted iterators (`pkg/hwang_lin.go:10`). |
+| `pkg/iterator_skiplist.go`, `pkg/iterator_filesystem.go`, `pkg/iterator_sorted_refs.go` | Iterator implementations for skiplists, live filesystem walks, and sorted index files; the last one also lays one iterator over another. |
+| `pkg/hwang_lin.go` | The Hwang-Lin merge of two sorted iterators. |
 | `pkg/reorder_buffer.go` | Restores sorted order after parallel hashing — keys on `PipelineEntry.SeqNum`. Gives out the numbers, and holds the scan back at its limit. |
-| `pkg/hash_pool.go` | Bounded worker pool that drains hash jobs onto entries. |
-| `pkg/entry_serialiser.go` | Serialises entries onto disk via vectorio. |
+| `pkg/hash_pool.go` | Bounded worker pool that drains hash jobs onto entries. A file that cannot be read keeps its old entry. |
+| `pkg/entry_serialiser.go` | Turns an entry of any storage mode into its on-disk bytes. |
 
 ### Layer 3 — Pipelines
 
 | File | Role |
 |------|------|
-| `pkg/pipeline.go` | `PipelineEntry` and the channel scaffolding shared by both pipelines. |
-| `pkg/pipeline_status.go` | The four-stage status pipeline (`pkg/pipeline_status.go:9`). |
-| `pkg/pipeline_update.go` | The four-stage update pipeline (`pkg/pipeline_update.go:9`); main-index rename at `pkg/pipeline_update.go:193`. |
-| `pkg/comparison_sink.go` | The two sinks: `scanWriteSink` (canonical write) and `diffComparisonSink` (delta capture). Distinction documented at `pkg/comparison_sink.go:1`. |
+| `pkg/pipeline.go` | `PipelineEntry` and the interfaces shared by both pipelines. |
+| `pkg/pipeline_status.go` | The four-stage status pipeline. |
+| `pkg/pipeline_update.go` | The four-stage update pipeline, and the main-index rename (`promoteMainIndex`). |
+| `pkg/comparison_sink.go` | The two sinks: `scanWriteSink` (canonical write) and `diffComparisonSink` (delta capture). |
 | `pkg/callback.go` | `HwangLinCallback` — the per-row hook interface the merge fires for added / modified / deleted paths. The active implementation is `sinkCallbackAdapter` in `pkg/comparison_sink.go`. |
 | `pkg/diff.go` | `Diff()` — the engine `Repo.DiffRefs` (and `Repo.Diff`, a thin alias over it for main..fs-scan) runs. Also owns open order and the return-boundary `strings.Clone` that lets a result outlive `Close`. |
 | `pkg/openref.go` | `OpenRef()` / `openRefSkiplist()`, the `IndexRef` type vocabulary (main / cache / cache+main / fs-scan / snapshot / scan / file) and `CanonicalName`. Every arm is memo-backed. |
 | `pkg/temp_index_writer.go` | `TempIndexWriter` — the write-only target the pipeline drains into before the atomic rename. |
-| `pkg/algorithm_hash_manager.go` | Cookie-based hash submission + completion ordering. |
 | `pkg/metastore.go` | The `MetaStore` struct definition, constructors, and high-level helpers (`CreateMetaStore`). |
-| `pkg/scan.go` | Filesystem walk + symlink traversal + scan-supporting types (`scannedPath`, `hashJobStart`). |
+| `pkg/scan.go` | Filesystem walk. |
+| `pkg/scan_types.go`, `pkg/scan_symlinks.go`, `pkg/scan_context.go` | Types of the walk, the `--symlinks` policy, and `ScanRun`, the state of one run. |
 | `pkg/unread.go` | `unreadPlaces`: what a scan could not look at, and the judgement of its errors. |
 
 ### Layer 4 — Core operations
 
 | File | Role |
 |------|------|
-| `pkg/status.go` | `Status(ctx, flags, filter)` — `pkg/status.go:49`. |
-| `pkg/update.go` | `Update(ctx, flags, paths...)` — `pkg/update.go:13`. |
-| `pkg/dupes.go` | `FindDuplicates`. |
+| `pkg/status.go` | `refreshFsScanCache`: scans the filesystem and writes `cache.idx`. The comparison of `status` is in `pkg/diff.go`. |
+| `pkg/update.go` | `runUpdateCollecting`: updates everything, or only the named paths. |
+| `pkg/dupes.go` | `runFindDuplicates`. |
+| `pkg/fsdedupe/` | Sharing the extents of duplicates, behind `dupes --fs-dedupe`. |
 | `pkg/snapshot.go` | Snapshot create / list / prune / delete. |
-| `pkg/recovery.go` | Index recovery and validation (1200+ lines; mid-migration to v0.7 — see improvements doc). |
+| `pkg/recovery.go` | Entry validation, and the snapshot taken before a rebuild. |
+| `pkg/fix_*.go` | Index repair: `RunFix` (`fix_run.go`) edits header and entries, manages the backup stack, and rebuilds `main.idx` from several indices (`fix_recovery.go`; no command calls that yet). |
 | `pkg/filter.go`, `pkg/filter_run.go`, `pkg/flat_filter.go` | The filter predicate tree used by `Repo.Filter` and `dcfhfind`. |
-| `pkg/dcfhfind_support.go` | Support functions used by `cmd/dcfhfind`. |
+| `pkg/dcfhfind_support.go` | Support functions used by `cmd/dcfhfind` and `cmd/dcfhfix`. |
+| `pkg/treeview.go` | The tree behind `--interactive-tree`. |
 
 ### Layer 5 — Wire / extension
 
 This layer is what makes the same code drive both local and SSH-attached
-repositories. CLAUDE.md's older five-layer description does not name it.
+repositories.
 
 | File | Role |
 |------|------|
-| `pkg/repo.go` | The `Repo` interface (`pkg/repo.go:154`), `OpenRepo` (`pkg/repo.go:322`), `CreateRepo` (`pkg/repo.go:345`), and the request/response types. |
-| `pkg/repo_local.go` | `localRepo` — the local implementation; currently delegates to `MetaStore.Status` / `.Update`. |
+| `pkg/repo.go` | The `Repo` interface, `OpenRepo`, `CreateRepo`, repository addresses, and the request/response types. `pkg/example_repo_test.go` has runnable examples. |
+| `pkg/repo_local.go` | `localRepo`, and `repoCore`, which holds the methods of both implementations. |
+| `pkg/repo_wire.go` | `wireRepo` — the implementation for ssh repositories. |
 | `pkg/walker.go` | `Walker` and `Hasher` interfaces — the swap point that turns a local pipeline into a remote one. |
 | `pkg/walker_local.go` | Local filesystem implementations of `Walker` / `Hasher`. |
 | `pkg/walker_wire.go` | RPC-backed implementations that hash on the remote host. |
@@ -117,21 +124,22 @@ repositories. CLAUDE.md's older five-layer description does not name it.
 These are the load-bearing mental models. If you understand only this
 section you can read most of the code.
 
-### 1. Three index file types, three lifecycles
+### 1. Index roles and their lifecycles
 
-dcfh distinguishes three on-disk index roles. Each has its own access
-mode and lifetime:
+Each index role has its own access mode and lifetime:
 
 | Type | Access | Lifetime |
 |------|--------|----------|
 | **Main** (`main.idx`) | Read-only mmap | Persistent. |
 | **Cache** (`cache.idx`, `cache-{ts}.idx`) | Read-only mmap (post-write) | Persistent; rewritten as a side-effect of `status`, and by copying after an `update` with paths. |
-| **Scan** (in v0.7) | Heap-allocated `BEScanEntry` | In-memory only; never hits disk. |
-| **Temp** (`*.tmp.{pid}.idx`) | Write-only via vectorio, no mmap | Created during a write, atomically renamed in place. |
+| **Scan** | Heap-allocated `BEScanEntry` | In-memory only; never hits disk. |
+| **Temp** (`main-{ts}.idx`, `cache-{ts}.idx`) | Write-only via vectorio, no mmap | Created during a write, then atomically renamed to `main.idx` or `cache.idx`. |
 
-Canonical references: the per-mode comment block at
-`pkg/binary_entry_interface.go:16` and the index lifecycle in
-`pkg/index.go:66`.
+A `cache-{ts}.idx` that a failed run leaves behind is laid over `cache.idx` by
+the next load. A `main-{ts}.idx` stays if its rename failed, and then the
+warning names it. A run that is killed, by a second Ctrl-C for example, leaves
+one too. That one is incomplete and can load as an empty index, so only use a
+file that a warning named.
 
 The v0.7 scan path is heap-allocated. There are no mmap-backed
 scan-`*.idx` files — that machinery (mremap-grown writable mmaps) was
@@ -140,22 +148,24 @@ shipped.
 
 ### 2. Hwang-Lin merge of sorted streams
 
-Most operations reduce to "merge two sorted streams, one row at a time,
-fire a callback per (left, right, both) row." That's `hwangLin` at
-`pkg/hwang_lin.go:10`. The three direct callers are `Status`, `Update`,
-and `FindDuplicates`. The algorithm gives O(n+m) instead of the naive
-O(n×m) and is the reason status on million-file trees is sub-second.
+Comparisons reduce to "merge two sorted streams, one row at a time,
+fire a callback per (left, right, both) row." That's `hwangLin` in
+`pkg/hwang_lin.go`. Its direct callers are the two pipelines and `Diff`.
+The algorithm gives O(n+m) instead of the naive O(n×m). `dupes` does not
+compare two streams; it groups the entries of one view by hash.
 
 ### 3. Skiplist entries carry a context tag
 
-The `skiplistWrapper` at `pkg/skiplist.go:35` is more than a sorted set —
+The `skiplistWrapper` in `pkg/skiplist.go` is more than a sorted set —
 each entry carries a context tag (`MainContext` / `CacheContext` /
-`ScanContext`, defined at `pkg/constants.go:11`). Merge policy keys off
-the tag: `MergeOurs` / `MergeTheirs` mean different things depending on
-which contexts are colliding. Mixing contexts in a single skiplist is
-the normal case, not an error: a "merged main+cache" view is one
-skiplist with both tags present, and the tag tells the writer which
-entries to propagate to disk.
+`ScanContext`, defined in `pkg/constants.go`). Mixing contexts in a single
+skiplist is the normal case, not an error: a "merged main+cache" view is
+one skiplist with both tags present, the cache laid over main with
+`MergeTheirs`, and the tag tells where an entry came from.
+
+Not every read builds a skiplist. `main.idx` is written in order, so
+`mainIterator` streams it from the mapping and drops the pages behind it.
+Only a file that is out of order goes through a skiplist first.
 
 ### 4. The pipeline is four channel-connected stages
 
@@ -164,10 +174,9 @@ entries to propagate to disk.
    (Hwang-Lin)    (workers)    (SeqNum)     (vectorio + rename)
 ```
 
-Both `pipeline_status.go` and `pipeline_update.go` (`:9` in each) build
-this graph. The hash stage runs concurrently — typically 2 workers
-saturate commodity NVMe; more thrashes the IO scheduler. Because hash
-order isn't deterministic, every `PipelineEntry` carries a `SeqNum`
+Both `pipeline_status.go` and `pipeline_update.go` build this graph. The
+hash stage runs concurrently — typically 2 workers saturate commodity
+NVMe; more thrashes the IO scheduler. Because hash order isn't deterministic, every `PipelineEntry` carries a `SeqNum`
 that the reorder buffer (`pkg/reorder_buffer.go`) uses to restore
 sorted order before the write stage. The write stage drains into a
 `TempIndexWriter` that is atomically renamed at the end (metaphor 7).
@@ -179,41 +188,43 @@ repository pile up behind it.
 
 ### 5. Memo'd mmap loading
 
-`loadIndexShared` at `pkg/index_loading.go:33` returns the same
-`*mmapIndexFile` for repeated calls on the same path, keyed on a stat
-tuple. If the on-disk file changes (size, inode, mtime), the cache
-entry is *moved* to an orphan list rather than unmapped immediately —
-because outstanding skiplist entries may still hold pointers into the
-old mapping. The orphan list is drained at `MetaStore.Close()`.
+`loadIndexShared` in `pkg/index_loading.go` returns the same `*Index` for
+repeated calls on the same path. If the on-disk file changes (device,
+inode, size, mtime), the old one is *moved* to an orphan list rather than
+unmapped immediately — because outstanding entries may still hold pointers
+into the old mapping. The orphan list is drained at `MetaStore.Close()`.
 
-This is the only correct way to load an index from inside the package.
-Direct mmap callers are a bug.
+This is the way to load an index for a comparison or a view. New code
+does not mmap an index file itself.
 
-### 6. RWMutex on every mmap (defensive)
+### 6. RWMutex on every mmap
 
-`mmapIndexFile` carries an RWMutex that is still acquired on every entry
-access (`GetBinaryEntry`, serialisation, etc.). In v0.7 it is
-**defensive rather than load-bearing**: the dynamically-growing,
-`mremap`'d scan-index path that originally motivated the locking has
-been removed, so the writer side of the lock has no producer in
-production code.
+`mmapIndexFile` carries an RWMutex that is acquired on every entry access
+(`GetBinaryEntry`, serialisation, etc.). Mappings no longer grow while they
+are read, so its one writer is `mmapIndexFile.Cleanup()`: it takes the write
+lock to coordinate `munmap` with any in-flight readers (refcount-driven).
 
-The locks are kept for two reasons: `mmapIndexFile.Cleanup()` takes the
-write lock to coordinate `munmap` with any in-flight readers
-(refcount-driven), and removing every reader-side `RLock` would touch
-many files without a current performance justification. Treat the
-locking as a no-op-in-practice guard — new code that mmaps or unmaps an
-index should still go through this path; new code that merely reads
-through `binaryEntryRef.GetBinaryEntry()` need not think about `mremap`.
+New code that mmaps or unmaps an index should go through this path; new code
+that merely reads through `binaryEntryRef.GetBinaryEntry()` need not think
+about it.
 
 ### 7. Atomic index replacement via temp + rename
 
-Writes never mutate `main.idx` or `cache.idx` in place. The pipeline
-drains into a `*.tmp.*` file via `TempIndexWriter`, and the last action
-before the operation completes is a single `os.Rename`. POSIX
+Writes never mutate an existing `main.idx` or `cache.idx` in place. The
+pipeline drains into a timestamped file via `TempIndexWriter`, and the last
+action before the operation completes is a single rename. POSIX
 guarantees that's atomic on the same filesystem, so a reader either
-sees the old file in full or the new file in full. Canonical sites:
-`pkg/pipeline_update.go:193` (main), `pkg/status.go:144` (cache).
+sees the old file in full or the new file in full. Loaded mappings rely on
+this too: pages that were dropped are read again from the old file.
+Canonical sites: `promoteMainIndex` in `pkg/pipeline_update.go`,
+`promoteCacheIndex` in `pkg/status.go`.
+
+`dcfhfix` replaces an index by rename as well. Its entry edits use
+`TempIndexWriter`; `header edit` and `fixes pop` copy the bytes with plain
+writes.
+
+A cancelled or failed update discards the new file. If only the rename
+fails, the file is kept and the update ends with a warning.
 
 ### 8. Status writes cache.idx
 
@@ -232,40 +243,38 @@ scans nothing outside them, so it writes `cache.idx` again by copying the
 entries outside, and leaves out those inside.
 
 A path that is missing from the scan counts as deleted, unless the scan could
-not look there (`pkg/unread.go`). Then `update` keeps the entry of `main.idx`,
-and `status` writes `cache.idx` without an entry for that path, which means
-"as in `main.idx`".
+not look there or could not hash the file (`pkg/unread.go`). Then `update`
+keeps the entry of `main.idx`, and `status` writes `cache.idx` without an entry
+for that path, which means "as in `main.idx`".
 
-The comment at `pkg/pipeline_status.go:9` says it explicitly: "the
-resulting cache file IS the status." Anyone who edits the status path
-under the assumption that it's read-only will subtly break the cache
-guarantee.
+Anyone who edits the status path under the assumption that it's read-only
+will subtly break the cache guarantee.
 
 ---
 
 ## §4 Repo, Walker, Hasher
 
-`Repo` (`pkg/repo.go:154`) is the transport-neutral surface. Every CLI
-command goes through it. There are two implementations:
+`Repo` in `pkg/repo.go` is the transport-neutral surface. The commands of
+`dcfh` and `dcfhfind` go through it; `dcfhfix` calls `RunFix`, the function
+behind `Repo.Fix`, on the index file that the user names. There are two
+implementations, which share their methods in `repoCore`:
 
-- `localRepo` (`pkg/repo_local.go`) — wraps a `MetaStore`. Its
-  methods delegate to the package verbs (`Diff`, `runUpdate`, …)
-  rather than implementing fresh logic, so for now `Repo` and
-  `MetaStore` are two public faces of the same code.
-- A future colocated wrapper (Phase 3 in the migration plan) will proxy
-  the full interface for SSH-attached repositories without dragging the
-  whole `MetaStore` across the wire.
+- `localRepo` (`pkg/repo_local.go`) — a working tree on this machine.
+- `wireRepo` (`pkg/repo_wire.go`) — a working tree on an ssh server. It
+  adds the ssh session. Its `.dcfh` is local, so `Filter`, `Groups` and
+  `Fix` need no connection.
+
+The methods delegate to the package verbs (`Diff`, `runUpdateCollecting`,
+…), which work on a `MetaStore` (the `.dcfh` directory) and a `ScanRun`
+(the state of one run).
 
 The swap point that turns a local pipeline into a remote one is the
 `Walker` / `Hasher` pair at `pkg/walker.go`. A `Walker` produces
 sorted (path, stat) tuples; a `Hasher` produces content hashes. The
 local implementations (`walker_local.go`) read the filesystem directly;
 the wire implementations (`walker_wire.go`) RPC out to a `dcfh remote`
-process running on the server. The pipeline doesn't know which it has.
-
-The Phase 1b Filter primitive (`Repo.Filter`) has landed. The
-symmetric Fix primitive (recovery / dcfhfix migration) is deferred and
-tracked in `BACKLOG.md`.
+process running on the server, or run standard tools there over
+`ssh+shell://`. The pipeline doesn't know which it has.
 
 ---
 
@@ -273,11 +282,12 @@ tracked in `BACKLOG.md`.
 
 | Doc | When to read it |
 |-----|-----------------|
-| [`architecture-v0.7.md`](architecture-v0.7.md) | The v0.6→v0.7 migration plan: what changed, why, what's still in flight. (Historical.) |
+| [`architecture-v0.7.md`](architecture-v0.7.md) | The v0.6→v0.7 migration plan: what changed and why. (Historical.) |
 | [`streaming-iterator-architecture.md`](streaming-iterator-architecture.md) | How `BinaryEntryInterface` and the iterator hierarchy were designed. (Historical.) |
 | [`design.md`](design.md) | Earlier design notes; superseded by this doc + `architecture-v0.7.md` for current behaviour. (Historical.) |
-| [`cmd/dcfhfind/DESIGN.md`](../cmd/dcfhfind/DESIGN.md) | The find(1)-style predicate + action surface, including the filter expression grammar. |
-| [`cmd/dcfhfix/DESIGN.md`](../cmd/dcfhfix/DESIGN.md) | Recovery-tool spec: header / entry / scan repair workflows, backup stack semantics. |
+| [`cmd/dcfhfind/DESIGN.md`](../cmd/dcfhfind/DESIGN.md) | Reference of `dcfhfind`: starting points, tests, actions, output formats. |
+| [`cmd/dcfhfix/DESIGN.md`](../cmd/dcfhfix/DESIGN.md) | Reference of `dcfhfix`: header and entry commands, their limits, the backup stack. |
+| [`ssh-shell-mode.md`](ssh-shell-mode.md) | Auditing a host over ssh without `dcfh` on it, and how host keys are kept. |
 | [`CLAUDE.md`](../CLAUDE.md) | Operational guide for AI assistants and contributors. Authoritative on conventions, anti-patterns, and the locking design. |
 | [`BACKLOG.md`](../BACKLOG.md) | Open work items. |
-| [`ARCHITECTURE-IMPROVEMENTS.md`](ARCHITECTURE-IMPROVEMENTS.md) | Known rough edges in the architecture described here. |
+| [`ARCHITECTURE-IMPROVEMENTS.md`](ARCHITECTURE-IMPROVEMENTS.md) | The system metaphor, and a record of rough edges that were found and resolved. |

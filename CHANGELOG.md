@@ -4,6 +4,27 @@ Per-task record of changes to dircachefilehash, maintained through the CWF workf
 
 Pre-CWF history — organised by release version under Keep a Changelog / Semantic Versioning, plus the earlier rejected-design log — is preserved in [`docs/changelog-old.md`](docs/changelog-old.md).
 
+## Task 47: bring the docs up to date with the code
+
+### Status: Complete (2026-12-25; about 0.6 active hours measured by CwF, estimate 2.0)
+### Impact: The docs describe the tools as they are again: names, options and examples were checked against the code and the built programs.
+
+### Changes
+- **Corrected**: `README.md`, `CLAUDE.md`, `docs/README.md`, `docs/ARCHITECTURE.md`, `docs/ARCHITECTURE-IMPROVEMENTS.md`, `docs/ssh-shell-mode.md` and the `DESIGN.md` of `dcfhfind` and `dcfhfix`, against the changes since Task 17.
+- **`dcfhfix`**: the examples use the current `header`, `entry` and `fixes` commands, with warnings about the edits that lose entries.
+- **`dcfhfind`**: the reference lists the tests, actions and options that exist, and the option orders that crash.
+- **`CLAUDE.md`**: 651 lines became 473; what `docs/ARCHITECTURE.md` or the code says better is gone.
+
+### Notable
+- No code changed. Faults found on the way are backlog entries; two of them lose index entries in `dcfhfix`.
+
+### Retired Backlog Items
+#### Refresh stale sections of CLAUDE.md
+
+<!-- UID: L2ishs89WDnnFwn_Nfn-Sw -->
+
+Doc-only. (1) The dcfhfix examples still document the pre-28.2 surface (scan/header example syntax); the shipped surface is the header|entry|fixes families, so match dcfhfix --help (Task 28). (2) The Security Review section describes one cwf-security-reviewer-changeset agent. Since CwF v2.0.328 six changeset lenses run after implementation-exec (security, best-practice, improvements, robustness, misalignment, privacy), and six plan lenses run too. .githooks/pre-commit also runs CwF hook parts, and there are new commit-msg and post-checkout hooks. Describe these, and the privacy gate once it is enabled (Task 35).
+
 ## Task 46: stop update accepting paths it cannot use
 
 ### Status: Complete (2026-12-25; about 0.7 active hours measured by CwF, estimate 0.7)

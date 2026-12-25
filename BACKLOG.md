@@ -539,15 +539,6 @@ In Task 34.4 the status-at-10 %-changed peak (≈400–420 MiB, 0.75× `main.idx
 
 Confirm with a heap profile taken just before output (or by comparing `--json` against plain output), then stream the JSON arrays instead of materialising them. Expected saving ≈100 MiB at 10 % changed, growing with the number of changes.
 
-## Task: Refresh stale sections of CLAUDE.md
-
-### UID: L2ishs89WDnnFwn_Nfn-Sw
-### Task-Type: chore
-### Priority: Medium
-### Identified in: Task 28 retrospective; Task 35
-
-Doc-only. (1) The dcfhfix examples still document the pre-28.2 surface (scan/header example syntax); the shipped surface is the header|entry|fixes families, so match dcfhfix --help (Task 28). (2) The Security Review section describes one cwf-security-reviewer-changeset agent. Since CwF v2.0.328 six changeset lenses run after implementation-exec (security, best-practice, improvements, robustness, misalignment, privacy), and six plan lenses run too. .githooks/pre-commit also runs CwF hook parts, and there are new commit-msg and post-checkout hooks. Describe these, and the privacy gate once it is enabled (Task 35).
-
 ## Task: Migrate task docs to v2.2
 
 ### UID: 72aIPtikcC5O4RX_W7KlYA
@@ -735,3 +726,179 @@ Found by the reviewers of Task 46 by reading the code, not tried. `normaliseDupe
 - On an ssh repository the root is a URI, so every path argument fails.
 
 Task 46 gives `update` a helper that reads paths from the real current directory. Use it in `dupes` too, and read the paths from the remote root on an ssh repository, as `update` does.
+
+## Task: Give each architecture fact one home and shorten CLAUDE.md
+
+### UID: OmPc7973SU9ZSXd4Rdog9g
+### Task-Type: chore
+### Priority: Low
+
+CLAUDE.md repeats much of docs/ARCHITECTURE.md: the file layers, the index file lifecycles, the pipeline and the locking section. Both copies have to be corrected each time, and Task 47 found both out of date. Every session loads the whole of CLAUDE.md, about 600 lines, where the usual advice is 200 at most.
+
+Task 47 corrected both copies in place, because it was asked to update the docs and not to restructure them.
+
+Decide: replace the repeated sections of CLAUDE.md with a link to docs/ARCHITECTURE.md, and keep in CLAUDE.md only what every session needs (commands, constraints, anti-patterns)? The cost is one more file to read for a session that needs the file map. The rest of "Recent Development Work", a history of v0.0.10 to v0.6.5, could go at the same time.
+
+Since Task 47 the file has fewer than 500 lines, and "Recent Development Work" is gone. The question of the repeated sections stands.
+
+## Task: dcfhfix: a path that starts with a dash is read as an option
+
+### UID: I6fG0X7o_kvXJztMUMxjbQ
+### Task-Type: bugfix
+### Priority: Medium
+
+`ParsedOptions.Parse` (cmd/dcfhfix/options.go) reads every argument that starts with `-` as an option, wherever it stands, and has no `--` terminator (`--` itself is an unknown option). A file in the root of a scanned tree can therefore set options when its name comes from `dcfhfind --print0 | xargs -0 dcfhfix ...`: `--backup=false` switches the backup off, `--force` with `--edit-in-place` drops the `.pre-fix` copy, and `-n` turns the repair into a dry run (seen in Task 47).
+
+Accept `--` as the end of the options. Until then the docs put `./` in front of each name, which `dcfhfix` accepts. Check whether `dcfh update` and `dcfhfind` have the same gap.
+
+## Task: dcfhfind, dcfhfix: decide which designed features to build
+
+### UID: 1V1eycSTpAESDEnTJFhp8Q
+### Task-Type: discovery
+### Priority: Low
+
+The two DESIGN.md files listed these as if they existed. Task 47 took them out of the docs; no backlog entry asked for any of them. Keep what is wanted as its own entry and drop the rest.
+
+`dcfhfind`, not accepted by the tool: tests `--regex --missing --perm --type --xtype --xdev --dev --in-index --index-clean`; actions `--fls --delete --update-hash --export --extract`; `--prune --quit --mindepth --follow`; printf directives `%P %b %k %M %U %G %T@ %Tk %C@ %Ck %F %D %n %Z`. Further ideas: `--interactive`, `--batch FILE`, `--stats`, `--export-csv`, `--export-json`, index merging, plugins for tests, actions and formats.
+
+`dcfhfind`, accepted without effect: `--maxdepth N` is parsed and ignored, and `--fix` only prints what it would do.
+
+`dcfhfind --help` still offers `--missing`, `--perm`, `--type`, `--maxdepth` and `--fix`. The first three end in "unknown expression". Correct the help whatever is decided.
+
+`dcfhfix`: `header edit json` and `entry edit json` answer "not yet implemented", though its help gives examples of them. Further ideas: paths from stdin, JSON arrays, transactions, field templates, conditional edits, an audit trail.
+
+### Colocated repositories
+`docs/ARCHITECTURE.md` and the metaphor text in `docs/ARCHITECTURE-IMPROVEMENTS.md` announced a third kind of repository ("Phase 3"), one that keeps its metadata beside the files on the remote host and passes the whole `Repo` interface over ssh. Nothing in the code or the backlog asks for it. Task 47 takes it out of both docs. Keep it as a feature request or drop it.
+
+## Task: dcfhfind crashes when a global option comes before a test
+
+### UID: 1ERkPANfC0ifZkHn9H5A7Q
+### Task-Type: bugfix
+### Priority: Medium
+
+`dcfhfind main --warn --name f` and `dcfhfind main --repo DIR --name f` stop with a nil pointer panic in `AndExpression.Evaluate` (`pkg/filter.go`). `dcfhfind main --name f --repo DIR` works.
+
+The likely cause: in `cmd/dcfhfind/main.go` the parser returns a nil expression for a global option, and the implicit "and" then joins that nil with the test that follows. `--maxdepth`, `--nowarn` and `--tz` return nil by the same route and were not tried in front of a test, except `--tz` before `--start-date`, which worked in one run; check each of them.
+
+`--tz` has to come before the date tests that it applies to, so an order that avoids the crash is not always open to the user.
+
+Fix: leave the option out of the expression tree. Test each global option before a test, between two tests, after a test and next to `--not`, `--or` and brackets.
+
+Found in Task 47 while checking the docs.
+
+An action in front of a test crashes in the same way, tried in Task 47: `dcfhfind main --print --name a` and `dcfhfind main --name a --print --or --name b`. So does `--tz UTC --name a --start-date 2026-01-01`. Leave actions out of the tree too.
+
+`isTestExpression` in `cmd/dcfhfind/main.go` does not list `--min-size`, `--max-size`, `--start-date` and `--end-date`, so the implicit "and" does not bind them: `--name a --or --name b --min-size 1M` means "(a or b) and size", and `\( --name a --min-size 1 \)` fails with "expected ')'". Add them, then remove the cautions from `cmd/dcfhfind/DESIGN.md`.
+
+Test `--tz` next to `--and` as well. By the parser, `--name a --or --name b --and --tz UTC --start-date D` means "(a or b) and date", and `--tz UTC --and --start-date D` crashes. A zone in the date itself (`2026-01-01Z`) works everywhere, so `--tz` could also be read before the expression is parsed.
+
+## Task: dcfhfix entry edit on dev, ino, hash or hash_type removes the entry
+
+### UID: d11ORcBnUKr-i0RX5Ou5-A
+### Task-Type: bugfix
+### Priority: High
+
+`dcfhfix main entry edit dev 1 a` prints a warning ("unsupported field: dev"), then "no matching entries found", exits 1, and writes `main.idx` without the entry for `a`. The same happens with `ino`, `hash` and `hash_type`. With names piped in from `dcfhfind`, every selected entry goes. `fixes pop` brings them back. Reproduced in Task 47 for all four fields.
+
+The command checks the field against `entryFieldValidators` in `cmd/dcfhfix/main.go`, which accepts these four. `ApplyFieldFix` in `pkg/fix_validated_entry.go` does not know them, and `processSingleEntry` in `pkg/fix_entry_workflow.go` then discards the entry as damaged. A dry run says "Would edit".
+
+### Fix
+- Refuse a field that cannot be edited before anything is read or written, from one list that both sides use; or implement the four fields.
+- An edit that fails must never discard the entry it was asked to change.
+- Correct the `entry` help text, which offers `dev`, `ino` and `hash`.
+
+### No path matches
+`dcfhfix main entry remove nosuch` exits 1 with "no matching entries found", but by then it has written the index again, left a `.pre-fix-<UTC>` file and added a backup. The next `fixes pop` takes back this empty step, not the last real one. It should stop before it writes.
+
+## Task: dcfhfix cannot repair a damaged index header
+
+### UID: w2_W0Hb2KSJsCycedrlB4g
+### Task-Type: bugfix
+### Priority: Medium
+
+Tried in Task 47 on throwaway repositories:
+
+- `dcfhfix main header edit version 3`, or `checksum_type 1`, on a good index: the command reports success, and afterwards every command refuses the index with "checksum mismatch". `ApplyHeaderEdit` in `pkg/fix_header.go` does not compute the checksum again; the help text says that the checksum is "auto-calculated on save". `flags 0` works only because it clears the clean flag, which switches the check off.
+- With a damaged signature in the file, `header edit signature dcfh` refuses: "invalid signature: xxxx". So the one edit that would repair it is not possible.
+- After that, `dcfhfix main header show` on the same file crashed with SIGSEGV ("unexpected fault address"). A repair tool has to read a damaged file safely; find out which access is not checked.
+
+What header editing is for has to be decided first: a repair writes the right value for the file at hand, so most fields leave the user nothing to choose. The writer in `pkg/fix_header.go` is also a second one beside `TempIndexWriter`, which `CLAUDE.md` calls the only one.
+
+`fixes pop` restores the index in the first case.
+
+## Task: A shared ssh connection bypasses dcfh's own known_hosts
+
+### UID: 6f42lfcZMAqaxF9tpY8UbA
+### Task-Type: bugfix
+### Priority: Medium
+
+`docs/ssh-shell-mode.md` recommends `ControlMaster auto` with a `ControlPath` for all hosts. `sshAuthOpts` in `pkg/ssh_auth.go` sets `UserKnownHostsFile` and `StrictHostKeyChecking`, but no `ControlPath`. So dcfh uses the socket that the user's own ssh sessions use. While such a connection is open, ssh makes no new key exchange, and dcfh's own `known_hosts` is not looked at. The other way round, a connection that dcfh opened, with a host key accepted at first contact, serves the user's own ssh.
+
+Both keep the host keys of dcfh and of interactive ssh less apart than the doc promises. Found by reading (Task 47), not tried against a host.
+
+Possible fix: give dcfh its own `ControlPath`, for example below its config directory, which also makes the ssh setting in the doc unnecessary for speed. Consider the length limit of socket paths and who removes old sockets. Task 47 corrects the doc to say what happens now.
+
+## Task: Decide how the docs are kept in step with the code
+
+### UID: Seecr5YsOzctS3-CUFIX4A
+### Task-Type: discovery
+### Priority: Low
+
+Between Task 17 and Task 47, 30 task commits went in before anybody compared the docs with the code. By then `CLAUDE.md` named functions and a recovery system that no longer existed.
+
+Task 47 used a throwaway script that looks up every name, file and option that the current docs mention, and checks links and line references. It gives false alarms, so it needs a list of exceptions. Decide between:
+- keeping the script and its list in the repository, as a make target or a check in CI;
+- repeating the comparison by hand from time to time, starting from the commit that `docs/README.md` names as last checked;
+- neither.
+
+## Task: Correct wrong help texts and comments found in Task 47
+
+### UID: 5qZX3O8MfIiFTYjstO8gYw
+### Task-Type: chore
+### Priority: Low
+
+Task 47 changed no Go file. These texts are wrong:
+
+- `dcfhfix` help calls the backup stack "FIFO". `fixes pop` takes the latest backup first.
+- `dcfhfix` help suggests `header edit flags 0` and `flags 0x0001`. Both clear the clean flag, and an index without it is loaded without a checksum check. The examples should go, or say so.
+- `dcfh` offers `--index-lock-timeout`, and the config has `index_lock_timeout`. The value is checked and stored (`ms.indexLockTimeout`), but nothing reads it. Remove both, or mark them as without effect.
+- Comments name the ignore file `.dcfhignore` (`pkg/wire.go`). It is `.dcfh/ignore`.
+- `dcfhfix` with `--dry-run` says "Would edit" for a field or a path that the real run refuses.
+
+The wrong field names in the `entry` help belong to `d11ORcBnUKr-i0RX5Ou5-A`, the JSON forms and the `dcfhfind` options to `1V1eycSTpAESDEnTJFhp8Q`.
+
+## Task: dcfhfind --printf replaces directives inside file names
+
+### UID: lSYee-8UnLl7oj6nEXJPJw
+### Task-Type: bugfix
+### Priority: Low
+
+The `--printf` action (`pkg/filter.go`) puts the values into the format one directive after the other, in the random order of a map. A directive inside a value that is already in place, such as a file name, is then replaced too.
+
+Tried: a file `odd%sname` came out as `odd2name` in 2 of 5 runs. A name with a backslash and an `n` is probably changed in the same way.
+
+Fix: go through the format once, from left to right. `cmd/dcfhfind/DESIGN.md` warns of this and needs the warning removed. Found in Task 47.
+
+## Task: dcfhfind exits with status 0 when an index cannot be loaded
+
+### UID: eDq8U0TCi1_S3TGV2lYOLQ
+### Task-Type: bugfix
+### Priority: Medium
+
+`RunFilter` (`pkg/filter_run.go`) turns the error of loading an index into a warning and returns no error, so `dcfhfind` exits with status 0. With `--nowarn` nothing is printed at all. A damaged index then looks like one without a match, also in `dcfhfind all --corrupt --validate`, which is meant to find damage.
+
+Tried in Task 47 with two changed bytes in `main.idx`.
+
+Decide: go on with the other indices, as now, but end with a status other than 0. Then correct "Security Considerations" in `cmd/dcfhfind/DESIGN.md`.
+
+## Task: dcfhfix entry commands drop unreadable entries of a damaged index
+
+### UID: tw79jSmDuZd7503NCT1riw
+### Task-Type: bugfix
+### Priority: High
+
+`entry edit`, `append` and `remove` write the whole index anew and leave out every entry that they cannot read, up to 100 (`pkg/fix_entry_workflow.go`). After an entry with a wrong size, the walk can lose its place, and all entries behind it are gone as well.
+
+Tried in Task 47: an index of six entries, the size of the third one damaged, then `entry edit mode 0600 a`. Exit status 0, two entries left. `entry remove nothing` drops them too, although it fails because no path matches. The warnings go to stderr and `-q` hides them. The `.pre-fix` file and the backup still hold the old index.
+
+Decide: refuse to write when entries would be lost, unless an option allows it, and write nothing at all when no path matches. Then correct the warning in `cmd/dcfhfix/DESIGN.md`.

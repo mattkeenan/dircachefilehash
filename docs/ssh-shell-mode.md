@@ -24,18 +24,26 @@ you can't upload binaries.
 
 Every audit primitive spawns its own ssh connection in shell mode. Without
 connection reuse the audit pays ssh handshake cost (50–500 ms) *per file* in
-the hashing phase. Enable OpenSSH connection sharing in `~/.ssh/config`:
+the hashing phase. Enable OpenSSH connection sharing in `~/.ssh/config`, with
+an alias that only dcfh uses:
 
 ```
-Host *
-    ControlMaster auto
-    ControlPath   ~/.ssh/cm-%r@%h:%p
+Host audit-myhost
+    HostName       myhost.example.org
+    ControlMaster  auto
+    ControlPath    ~/.ssh/dcfh-%C
     ControlPersist 60s
 ```
 
 After the first connection, subsequent ssh invocations reuse the multiplexed
-channel and complete in ~5 ms. If you already use this pattern for git,
-nothing else is needed.
+channel and complete in ~5 ms. The address is then
+`ssh+shell://user@audit-myhost/path`.
+
+Put the block before any `Host *` block: ssh takes the first value it finds.
+`ssh -G audit-myhost` shows the `controlpath` that applies. Do not share it
+with your own ssh sessions, and do not use the alias by hand: whoever opens the
+shared connection decides which `known_hosts` file is checked (see
+[Host-key TOFU](#host-key-tofu)).
 
 ## Limitations
 
@@ -58,10 +66,10 @@ nothing else is needed.
   what the permissions allow, or a directory that is removed during the scan.
   `find` goes through ignored directories too, so the ignore file does not
   help against such an error.
-- **No hash cache.** The shell variant is inherently stateless on the remote
-  side (each RPC is a fresh ssh invocation). For repeated scans of a large
-  tree, prefer `ssh://` with `--remote-cache` if that's available.
-- **Ignores are applied invoker-side.** All `.dcfhignore` filtering happens
+- **Nothing is kept on the remote side.** Each RPC is a fresh ssh invocation.
+  The hashes are in the local `.dcfh`, as with `ssh://`, so a repeated scan
+  hashes only what has changed.
+- **Ignores are applied invoker-side.** All `.dcfh/ignore` filtering happens
   after the remote returns its listing, costing bandwidth on very-wide
   repositories with many ignored entries.
 
@@ -77,7 +85,9 @@ alias in the address.
 
 dcfh keeps its ssh host fingerprints in `~/.config/dcfh/known_hosts`,
 separate from `~/.ssh/known_hosts`, so interactive ssh and automated
-audit runs cannot poison each other. First contact records the host's
+audit runs cannot poison each other. That holds only if they do not share a
+connection: over one that is already open, ssh checks no host key, and dcfh
+sets no `ControlPath` of its own. First contact records the host's
 key; a later run against the same host whose key has changed fails
 loudly (ssh exits 255, dcfh surfaces the error). This applies to both
 `ssh://` and `ssh+shell://`.
@@ -91,8 +101,11 @@ remote's authorised keys via your normal ssh workflow.
 Check the remote meets the shell-mode requirements before your first audit:
 
 ```sh
-ssh host 'find --version | head -1; sha256sum --version | head -1'
+ssh -o ControlPath=none host 'find --version | head -1; sha256sum --version | head -1'
 ```
+
+`ControlPath=none` keeps this check from opening a connection that dcfh would
+then reuse without a look at its own `known_hosts`.
 
 Both lines should start with `find (GNU findutils)` / `sha256sum (GNU
 coreutils)`.

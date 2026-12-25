@@ -1,15 +1,8 @@
 # Architecture improvements
 
-This is a finding-grade list of rough edges in the architecture described
-in `ARCHITECTURE.md`. It is **not** a plan. Each item names a specific
-mismatch between the metaphors we tell ourselves and what the code
-actually does, plus enough evidence to act on.
-
-How to use this doc: these are candidate seeds for `BACKLOG.md`. Pick one,
-investigate, decide whether to fix / accept / re-document, then either
-open a backlog entry or leave a `### Notes` against the existing one.
-
-Items are ordered by observed risk, not effort.
+The system metaphor, and a record of rough edges that were found in the
+architecture described in `ARCHITECTURE.md` and resolved. Open work is in
+`BACKLOG.md`.
 
 ---
 
@@ -21,9 +14,8 @@ Items are ordered by observed risk, not effort.
 > two maps, query a map, freeze a map, repair a map.**
 
 That is the entire mental model. Everything else is plumbing. The
-metaphor holds across local, ssh-attached, and (Phase 3) colocated
-repos because *where the territory lives* is independent of *what
-operations on maps mean*.
+metaphor holds across local and ssh-attached repos because *where the
+territory lives* is independent of *what operations on maps mean*.
 
 ### Taxonomy
 
@@ -31,7 +23,7 @@ operations on maps mean*.
 |---|---|---|---|
 | **Repo** / **RootDir** / **working tree** / **territory** | The directory tree being tracked. Same thing — three names because they show up in different contexts. | On disk, possibly on another machine via ssh. | `Repo` interface (verbs); `RootDir` field on `MetaStore` (state) |
 | **`.dcfh` directory** / **MetaDir** | A folder of maps, plus config and ignore patterns. *Always* on the local filesystem — even an ssh-attached repo has a local `.dcfh`. | One per Repo. | `MetaDir` field on `MetaStore` |
-| **Map** / **Cache** / **Index** / **`.idx` file** | A sorted list of `(path, fstat, hash)` records — a snapshot of the territory at one moment. One file = one map. | Inside `.dcfh`. | `mmapIndexFile`; records reached via `binaryEntryRef` |
+| **Map** / **Cache** / **Index** / **`.idx` file** | A sorted list of `(path, fstat, hash)` records — a snapshot of the territory at one moment. One file = one map. | Inside `.dcfh`. | `Index`, over an `mmapIndexFile`; records reached via `binaryEntryRef` |
 | **`main.idx`** | The canonical clean map. Deleted entries excluded. | Inside `.dcfh`. | `IndexFile` field; `mainIndex` |
 | **`cache.idx`** | The sparse delta map — in-progress work. Deletions retained. | Inside `.dcfh`. | `CacheFile` field; `cacheIndex` |
 | **Snapshot** | A map filed under a stable name for later reference. | Inside `.dcfh/snapshots/`. | `SnapshotRepository` |
@@ -42,18 +34,13 @@ operations on maps mean*.
 | Verb | Meaning under the metaphor | CLI |
 |---|---|---|
 | **Diff** | Compare a map (default: `main.idx`) to the territory. | `dcfh status` |
-| **DiffRefs** | Compare two maps. | (internal; see `pkg/diff.go`) |
+| **DiffRefs** | Compare two maps. | `dcfh diff` |
 | **Apply** | Redraw the maps from the territory. | `dcfh update` |
 | **Groups** | Query a map for places with identical hashes. | `dcfh dupes` |
 | **Filter** | Highlight regions of one or more maps. | `dcfhfind` |
 | **Snapshots.Create / List / Prune / Delete** | File / list / cull / discard maps. | `dcfh snapshot ...` |
 | **Config.Get / Set** | Read / write the folder's settings. | `dcfh config` |
-| **Fix** *(deferred)* | Repair a damaged map without redrawing it from the territory. | `dcfhfix` |
-
-Where the metaphor predicts but the code currently disagrees, that's
-either a finding in this doc (item 11) or a deferred work item (item
-12). The metaphor is the lens; the items below are what you see
-through it.
+| **Fix** | Repair a damaged map without redrawing it from the territory. | `dcfhfix` |
 
 ---
 
@@ -71,10 +58,10 @@ through it.
 - **Status**: closed. The legacy callback path (`UpdateCallback`, `performScanToSkiplist`, `pkg/callback_update.go`) has been deleted; the `main.idx` temp+rename contract is owned by `pkg/pipeline_update.go`: `promoteMainIndex` does the rename (a failed rename retains the temp and is reported as an update warning) and `discardMainIndexTemp` removes the temp on failure.
 - **Note**: deleting the legacy path also removed the FATAL `os.Exit(1)` scaffolding inside `RecoverFromIndexWithFixes` and `RecoverWithStatePreservation`; those wrappers now return clean "v0.7 pipeline-based recovery not yet implemented" errors so `AutoRecover`'s strategy chain can fall through. See item 4.
 
-## 4. ~~`recovery.go` is half-migrated to v0.7~~ — **resolved (cleanup); rewrite deferred**
+## 4. ~~`recovery.go` is half-migrated to v0.7~~ — **resolved**
 
 - **Status**: cleanup pass complete. The original "dead helpers" list was already mostly resolved by the item-1 cleanup (`loadIndexWithCleanCopyingAndFixes`, `processRecoveryEntry`, `analyzeEntryForFixes`, etc. were deleted then; `isValidHashType` is in fact live, called from `validateEntryLogical`). What remained was a v0.6-shaped orchestration shell with no production caller — `AutoRecover`, `RecoverFromIndex`, `RecoverFromIndexWithFixes` (stub), `RecoverFromScanFiles` (referenced v0.6 `scan-*.idx` files that don't exist), `RecoverWithStatePreservation` (stub), `CreateEmptyMainIndex` (had an `os.Exit(1)` landmine), the strategy-chain helpers (`tryRecoveryStrategy`, `tryRecoverSource`, `anyIndexExists`), and the supporting `loadIndexWithProcessor` / `findScanIndexFiles` / `ScanFileInfo` in `pkg/update.go`. All of that has been deleted. `pkg/recovery.go` is now just the validation/processor framework plus the snapshot helpers used by idxck (down from 626 to 431 lines).
-- **Note**: the actual v0.7 recovery write path is intentionally **deferred** — it lands alongside the Fix primitive in BACKLOG Phase 1b-2. Recovery (rebuild `main.idx` from available indices) is conceptually a Fix batch, and `dcfhfix` is the v0.7 user-facing repair surface; designing them together is the right shape. See the BACKLOG entry for scope, including the auto-fix mode that becomes safe-by-default once `dcfhfix` writes to a new index file rather than overwriting.
+- **Note**: the v0.7 recovery write path landed with the Fix primitive (Task 28): `runRecoveryRebuild` in `pkg/fix_recovery.go` rebuilds `main.idx` from the available indices. It is reachable through `Repo.Fix` only; no command calls it.
 
 ## 5. ~~`scan.go` identity crisis (711 lines)~~ — **resolved**
 
@@ -90,7 +77,7 @@ through it.
 
 ## 8. ~~`PathEntryIterator` is dead but still exported~~ — **resolved**
 
-- **Status**: closed. The `PathEntryIterator` interface at `pkg/iterator.go:7-34` (a v0.6 holdover that returned the unexported `*binaryEntry`, so external implementers couldn't use it anyway) has been deleted. `BinaryEntryIterator` is now the only iterator surface in `pkg/iterator.go`. `ARCHITECTURE.md`'s description of the file was updated to drop the holdover note. References in `architecture-v0.6.md` / `architecture-v0.7.md` / `.claude/sessions/` were left alone — they are migration history and fall under the doc-sprawl prune-pass observation below.
+- **Status**: closed. The `PathEntryIterator` interface at `pkg/iterator.go:7-34` (a v0.6 holdover that returned the unexported `*binaryEntry`, so external implementers couldn't use it anyway) has been deleted. `BinaryEntryIterator` is now the only iterator surface in `pkg/iterator.go`. `ARCHITECTURE.md`'s description of the file was updated to drop the holdover note. References in `architecture-v0.6.md` / `architecture-v0.7.md` / `.claude/sessions/` were left alone — they are migration history.
 
 ## 9. ~~Context dispatch is duplicated across nine files~~ — **resolved**
 
@@ -101,9 +88,9 @@ through it.
 
 - **Status**: closed. The deprecated `IndexEntry binaryEntryRef` field has been removed; `hashJobStart` now holds only `Entry BinaryEntryInterface` (plus the `ScannedPath` fallback used for symlink-mode detection). The struct has moved to `pkg/algorithm_hash_manager.go` next to its consumer.
 
-## 11. ~~`DirectoryCache` mixed three roles the metaphor keeps separate~~ — **partially resolved (Stages 1+2+5); Stages 3+4 deferred**
+## 11. ~~`DirectoryCache` mixed three roles the metaphor keeps separate~~ — **resolved**
 
-- **Resolved in this pass**:
+- **Resolved in the first pass**:
   - **Stage 1 (peer Repo impls)**: `wireRepo` is now a real peer of
     `localRepo` in `pkg/repo_wire.go`. The shared verb machinery
     lives on an embedded `repoCore` so neither pretends to be the
@@ -132,51 +119,22 @@ through it.
       colliding with the existing merge-tag string constants
       `MainContext` / `CacheContext` / `ScanContext`.
 
-- **Still outstanding**:
-  - **Stage 3 — verbs still live on `MetaStore`**. `Status`,
-    `Update`, `FindDuplicates`, `OpenRef`, `Diff` (free function)
-    remain methods/free functions taking `(*MetaStore, *ScanRun)`.
-    The peer impls now wrap them through `repoCore` rather than
-    being them, but the verb code itself hasn't moved onto the repo
-    impls. Splitting that is its own design call (do verbs become
-    methods on `repoCore`, or stay as free functions taking
-    `(MetaStore, ScanRun)`?) and is deferred until the post-this-PR
-    shape is in front of us.
-  - **Stage 4 — first-class `Index` type**. `mmapIndexFile` (mmap'd
-    bytes) and `binaryEntryRef` (record handles) are still separate.
-    Consolidation is independent of the Repo split and sequenced
-    after Stage 3.
-  - **Item 12 (Fix verb)** — `dcfhfix` and recovery still go through
-    `MetaStore` directly. Tracked under item 12 below;
-    `BACKLOG.md` Phase 1b-2 is the schedule.
+- **Resolved since**:
+  - **Stage 3 (verbs off `MetaStore`)**: the verbs are free functions
+    taking a `*MetaStore` and a `*ScanRun` (`Diff`, `OpenRef`,
+    `runUpdateCollecting`, `runFindDuplicates`), called by `repoCore`.
+  - **Stage 4 (first-class `Index` type)**: `Index` in
+    `pkg/index_value.go` holds the mapping, the record handles and the
+    stat identity of one loaded file.
+  - **Fix verb**: `Repo.Fix` (Task 28).
 
 - **`cmd/` was untouched**: `cmd/dcfh`, `cmd/dcfhfind`, `cmd/dcfhfix`
   reach the cache only through the `Repo` interface, so no consumer
   changes were required.
 
-## 12. No `Repo.Fix` primitive
-
-- **Reality**: `dcfhfix` and recovery still go through `MetaStore` directly. The deferred Fix primitive is the only currently-tracked path to closure (see the Phase 1b-2 entry in `BACKLOG.md`).
-- **Why it matters**: As long as recovery isn't behind `Repo`, an SSH-attached repo can't be repaired remotely — the wire protocol has no Fix verb. That's a footgun for the audit-mode story (Phase 2).
-
 ---
 
 ## Broader observations
-
-**CLAUDE.md's layer model is missing Layer 5.** The wire / extension
-subsystem (`pkg/repo*.go`, `pkg/walker*.go`, `pkg/wire*.go`,
-`pkg/ssh_auth.go` — ~13 files) doesn't appear in CLAUDE.md's five-layer
-description at all. Contributors reading CLAUDE.md as the architectural
-reference will not realise that subsystem exists. Updating CLAUDE.md is
-out of scope here, but worth doing.
-
-**Doc sprawl.** With this doc plus `ARCHITECTURE.md`, the package now
-has at least five "where do I learn the system" entry points: this
-file, `ARCHITECTURE.md`, `pkg/doc.go`, `architecture-v0.7.md`,
-`streaming-iterator-architecture.md`, plus `design.md`. The first two
-are the canonical going-forward; the older three are migration / design
-history. After this lands, a prune pass to mark or archive the older
-docs is overdue.
 
 **Items 1, 2, 5, 10 share a root cause** — all four were remnants of the
 v0.6 mmap-scan subsystem that v0.7 superseded but didn't remove.
