@@ -151,7 +151,7 @@ The index as it was before a change stays beside the new one as
 
 ## Global options
 
-These persistent flags apply across `dcfh` commands:
+These persistent flags apply across `dcfh` commands, `--dry-run` only to some:
 
 | Flag | Meaning |
 |------|---------|
@@ -163,7 +163,7 @@ These persistent flags apply across `dcfh` commands:
 | `-s, --follow-symlinks` | Alias for `--symlinks=all`. |
 | `-w, --hash-workers` | Number of concurrent hash workers (`0` = config default). |
 | `-f, --filehash` | Hash-algorithm override (e.g. `default:sha256`). |
-| `--dry-run` | Show what would be done without doing it. |
+| `--dry-run` | Show what would be done without doing it. Only `dupes`, `snapshot forget`, `snapshot remove` and `update` take it; all other commands refuse it. |
 | `--meta-dir` | Use an external `.dcfh` directory instead of auto-discovery. |
 
 ## Documentation

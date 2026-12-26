@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
+	"strings"
 	"syscall"
 
 	"github.com/spf13/cobra"
@@ -33,6 +35,10 @@ var (
 	cachedRepoRoot string
 	cachedMetaDir  string
 )
+
+// dryRunCommands take --dry-run. All others refuse it, a new one included: a
+// command that ignored the option would change files in what looks like a trial.
+var dryRunCommands = []string{cmdDupes, "snapshot forget", "snapshot remove", cmdUpdate}
 
 // registerRootPersistentFlags installs the root persistent flag
 // dialect on pf, binding each flag to its package-level global. Used
@@ -84,7 +90,7 @@ func registerRootPersistentFlagsBound(pf *pflag.FlagSet, t *rootPersistentTarget
 	pf.BoolVarP(t.SymlinksShortAll, "follow-symlinks", "s", false, "follow symlinked directories (alias for --symlinks=all)")
 	pf.IntVarP(t.HashWorkers, "hash-workers", "w", 0, "number of concurrent hash workers (0=use config default)")
 	pf.IntVar(t.IndexLockTimeout, "index-lock-timeout", 0, "timeout in seconds for index memory locks (0=use config default)")
-	pf.BoolVar(t.DryRun, "dry-run", false, "show what would be done without actually doing it")
+	pf.BoolVar(t.DryRun, "dry-run", false, "show what would be done without actually doing it (only with: "+strings.Join(dryRunCommands, ", ")+")")
 	pf.StringVar(t.GlobalMetaDir, "meta-dir", "", "path to an external .dcfh directory (overrides auto-discovery)")
 }
 
@@ -119,11 +125,19 @@ var rootCmd = &cobra.Command{
 	},
 }
 
-// finaliseRootFlags applies post-parse normalisation: --json/-s
-// aliasing, output-format validation, debug/verbose plumbing,
-// --meta-dir resolution, and viper-driven config defaults. Expects
-// every root persistent flag global to already hold its parsed value.
+// finaliseRootFlags refuses --dry-run where it does not work, then
+// applies post-parse normalisation: --json/-s aliasing, output-format
+// validation, debug/verbose plumbing, --meta-dir resolution, and
+// viper-driven config defaults. Expects every root persistent flag
+// global to already hold its parsed value.
 func finaliseRootFlags(cmd *cobra.Command) error {
+	// First, so that a refusal touches no repository.
+	path := cmd.CommandPath()
+	name := strings.TrimPrefix(path, cmd.Root().Name()+" ")
+	if flagDryRun && name != "help" && !slices.Contains(dryRunCommands, name) {
+		return fmt.Errorf("--dry-run does not work with '%s', only with: %s", path, strings.Join(dryRunCommands, ", "))
+	}
+
 	if flagJSON && flagOutput != "human" {
 		return fmt.Errorf("cannot use both --json and --output flags together")
 	}

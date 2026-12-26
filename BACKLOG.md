@@ -851,16 +851,22 @@ Refuse such a path in `ParseEntryFromJSON`. Found by reading in the review of Ta
 
 Hand the writer down to `collectForEdit`, which also changes two calls in `pkg/fix_entry_edit_test.go`. The helper `captureStd` in `pkg/fix_strict_test.go` can then go.
 
-## Task: dcfh init, config and snapshot create ignore --dry-run
+## Task: Keep the tests of cmd/dcfh away from the checkout's own index
 
-### UID: RzCLN7JdbLWjIDqYITr0vA
+### UID: UUszquvWdYr1UBVD9pHQZg
 ### Task-Type: bugfix
 ### Priority: Medium
 
-The help of the global option says "show what would be done without actually doing it". Tried on 2026-12-25, before Task 50:
+`TestResticStyleForgetFlags` in `cmd/dcfh/dcfh_test.go` runs `snapshot forget` in the process of the test, in `cmd/dcfh`. It expects that there is no repository. In a checkout that has a `.dcfh` at its root, the command finds it and applies the retention policy to real snapshots. `findDcfhRepo` also keeps what it found, so a later test in the same process works on the checkout as well, whatever its current directory is. In Task 51 a new test replaced the checkout's `main.idx` that way.
 
-- `dcfh --dry-run init .` creates the `.dcfh` folder
-- `dcfh --dry-run config verbose.level 2` changes the config file
-- `dcfh --dry-run snapshot create` creates a snapshot
+Suggested: run these tests in an empty temporary directory, and let `resetFlags` clear `cachedRepoRoot` and `cachedMetaDir`. The test of Task 51 clears them itself until then.
 
-Task 50 mends `update` alone. For these, either say what would be done or refuse the option. A command that does not know the option should not take it in silence, so a check in one place for all commands may be the smaller change.
+## Task: `snapshot remove --dry-run` reports snapshots that do not exist as removable
+
+### UID: Yotq68uZhajEk-q3OinDFA
+### Task-Type: bugfix
+### Priority: Low
+
+`dcfh snapshot remove --dry-run <id>` counts every ID that it is given as removable, without looking whether there is such a snapshot (`cmd/dcfh/snapshot.go`). It can say "Would remove 1 snapshot(s)" for an ID for which the real run fails.
+
+Found by reading in a review of Task 51, not tried. Suggested: look the ID up in a dry run too, and give the error of the real run.

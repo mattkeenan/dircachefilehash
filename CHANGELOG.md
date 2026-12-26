@@ -4,6 +4,34 @@ Per-task record of changes to dircachefilehash, maintained through the CWF workf
 
 Pre-CWF history — organised by release version under Keep a Changelog / Semantic Versioning, plus the earlier rejected-design log — is preserved in [`docs/changelog-old.md`](docs/changelog-old.md).
 
+## Task 51: make every dcfh command honour or refuse dry run
+
+### Status: Complete (2026-12-26; about 0.5 active hours measured by CwF, estimate 0.8)
+### Impact: A `dcfh` command that cannot do a dry run refuses `--dry-run`. `init`, `config` and `snapshot create` used to take the option and write.
+
+### Changes
+- **`--dry-run`**: works with `dupes`, `snapshot forget`, `snapshot remove` and `update`. Every other command ends with an error that names these four, before it looks for a repository. That includes `status` and `diff`, which write `cache.idx`.
+- **New commands**: refuse the option until they are put on the list in `cmd/dcfh/root.go`.
+- **Help and `README.md`**: name the four commands.
+
+### Notable
+- A script that passes `--dry-run` to another command now fails; before, the option had no effect there.
+
+### Retired Backlog Items
+#### dcfh init, config and snapshot create ignore --dry-run
+
+<!-- UID: RzCLN7JdbLWjIDqYITr0vA -->
+
+The help of the global option says "show what would be done without actually doing it". Tried on 2026-12-25, before Task 50:
+
+- `dcfh --dry-run init .` creates the `.dcfh` folder
+- `dcfh --dry-run config verbose.level 2` changes the config file
+- `dcfh --dry-run snapshot create` creates a snapshot
+
+Task 50 mends `update` alone. For these, either say what would be done or refuse the option. A command that does not know the option should not take it in silence, so a check in one place for all commands may be the smaller change.
+
+<!-- Note: Every command but dupes, snapshot forget, snapshot remove and update refuses the option. -->
+
 ## Task 50: make dcfh dry run update leave mainidx alone
 
 ### Status: Complete (2026-12-25; about 0.7 active hours measured by CwF, estimate 0.8)
