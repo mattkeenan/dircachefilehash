@@ -4,6 +4,16 @@ Per-task record of changes to dircachefilehash, maintained through the CWF workf
 
 Pre-CWF history — organised by release version under Keep a Changelog / Semantic Versioning, plus the earlier rejected-design log — is preserved in [`docs/changelog-old.md`](docs/changelog-old.md).
 
+## Task 52: update docs for changes since last release
+
+### Status: Complete (2026-12-26; about 0.3 active hours measured by CwF, estimate 0.9)
+### Impact: The docs match the code again after Tasks 48 to 51, and no longer offer a command that always fails.
+
+### Changes
+- **`README.md`, `CLAUDE.md`**: `dcfh subrepo add` is gone from the lists of commands, since it is not implemented, and `subrepo find` is described by what it looks for.
+- **`CLAUDE.md`**: says that a command refuses `--dry-run` unless it is in `dryRunCommands`.
+- **`docs/README.md`**: names both checks of the docs, with commit, date and what the second one left out.
+
 ## Task 51: make every dcfh command honour or refuse dry run
 
 ### Status: Complete (2026-12-26; about 0.5 active hours measured by CwF, estimate 0.8)

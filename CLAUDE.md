@@ -93,11 +93,11 @@ go test -v ./pkg/...  # verbose output
 - `dcfh snapshot <subcommand>` - Create and manage index state snapshots (create, list, forget, remove, status)
 - `dcfh config` - Get and set repository configuration options
 - `dcfh diff [<left>..<right> | <left> <right>]` - Compare any two index references (`main`, `cache`, `cache+main`, `fs-scan`/`filesystem`, `snapshot:<id-or-tag>`, `<path>.idx`). Bare `dcfh diff` ≡ `dcfh diff main..filesystem` ≡ `dcfh status`, byte-for-byte (shared `runDiffLike` route). Takes the same filter flags, `--print`/`--ignore` scope markers and `--interactive-tree` as `status`. `..` ranges are CLI-only and keyword-only (no `/`; exactly one `..`) — not a `dcfhfind`, `--vs` or wire concept
-- `dcfh subrepo <subcommand>` - Discover and manage nested repositories (find, add)
+- `dcfh subrepo find` - List the directories in the tree that contain a `.git` directory
 - `dcfh completion [bash|zsh]` - Generate a shell completion script
 - `dcfh remote <root>` - Hidden SSH audit-mode endpoint (machine-invoked over ssh, not an end-user command)
 
-Global options: `--output`, `--json`, `--verbose`, `--debug`, `--version`, `--dry-run`, `--filehash`, `--hash-workers`, `--meta-dir`, `--symlinks`
+Global options: `--output`, `--json`, `--verbose`, `--debug`, `--version`, `--dry-run`, `--filehash`, `--hash-workers`, `--meta-dir`, `--symlinks`. `--dry-run` is refused by every command that is not in `dryRunCommands` (`cmd/dcfh/root.go`)
 
 **Symlink Modes** (`--symlinks`):
 - `none` - Don't follow any directory symlinks (default)

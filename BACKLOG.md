@@ -769,6 +769,8 @@ Task 47 used a throwaway script that looks up every name, file and option that t
 - repeating the comparison by hand from time to time, starting from the commit that `docs/README.md` names as last checked;
 - neither.
 
+Task 52 needed the script again, a day after Task 47. It found no new fault. What it missed was a command that exists and always fails, `dcfh subrepo add`; a second throwaway script that ran each documented command once in a temporary repository showed that. So the decision is about two scripts.
+
 ## Task: Correct wrong help texts and comments found in Task 47
 
 ### UID: 5qZX3O8MfIiFTYjstO8gYw
@@ -870,3 +872,17 @@ Suggested: run these tests in an empty temporary directory, and let `resetFlags`
 `dcfh snapshot remove --dry-run <id>` counts every ID that it is given as removable, without looking whether there is such a snapshot (`cmd/dcfh/snapshot.go`). It can say "Would remove 1 snapshot(s)" for an ID for which the real run fails.
 
 Found by reading in a review of Task 51, not tried. Suggested: look the ID up in a dry run too, and give the error of the real run.
+
+## Task: Decide whether to build `dcfh subrepo add` or remove it
+
+### UID: Ot4dx2LdQUFlBLF4VFRaAA
+### Task-Type: discovery
+### Priority: Low
+
+`dcfh subrepo add <path>` always fails with "not yet implemented" (`cmd/dcfh/subrepo.go`), and the help of `subrepo` offers it as "Register a subrepo for delegated hashing". Task 52 took it out of `README.md` and `CLAUDE.md`.
+
+`subrepo find` shows every directory it finds as "(inactive)", a state that only `add` could change. It looks for a `.git` directory, so it does not list submodules and linked worktrees, which have a `.git` file.
+
+Decide between:
+- building `add`, and saying first what delegated hashing is to do;
+- removing `add` and the "(inactive)" column. The JSON field `active` goes with them.

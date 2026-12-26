@@ -79,7 +79,7 @@ those hashes to the cache index, so subsequent operations stay fast.
 | `snapshot <subcommand>` | Create and manage index-state snapshots (`create`, `list`, `forget`, `remove`, `status`). |
 | `config [key] [value]` | Get and set repository configuration options. |
 | `diff [<left>..<right> \| <left> <right>]` | Compare any two index references. Without arguments it does what `status` does. |
-| `subrepo <subcommand>` | Discover and manage nested repositories (`find`, `add`). |
+| `subrepo find` | List the directories in the tree that contain a `.git` directory. |
 | `completion [bash\|zsh]` | Generate a shell completion script. |
 | `version` | Show version information. |
 

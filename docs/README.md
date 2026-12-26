@@ -7,8 +7,10 @@ old record, kept for context). The historical documents of the first table also
 carry a banner at the top.
 
 The current documents, the root [`README.md`](../README.md) and
-[`CLAUDE.md`](../CLAUDE.md) included, were last checked against the code of
-`main` at `4d677099`, on 2026-12-25.
+[`CLAUDE.md`](../CLAUDE.md) included, were last checked in full against the code
+of `main` at `4d677099`, on 2026-12-25. What changed after that, and the names
+and commands in them, were checked at `0f7970fa`, on 2026-12-26, except for the
+examples of `dcfhfind` and what needs an ssh server, a terminal or reflinks.
 
 ## Architecture & design
 
